@@ -1,0 +1,1 @@
+export const MAX_NESTED_REPEATED_FIELD_DEPTH = 64;
