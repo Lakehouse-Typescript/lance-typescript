@@ -504,16 +504,20 @@ and random-access I/O primitives.
   columns automatically use dictionary MiniBlocks when their aligned buffers
   and serialized page metadata are smaller. Variable string/binary FullZip and
   MiniBlock values compare FSST candidates by complete serialized page size,
-  including dictionary entries, List MiniBlocks, and Struct leaves. Struct values use unpacked child
-  columns, with recursive Struct paths, nullable primitive children, and
+  including dictionary entries, List MiniBlocks, and Struct leaves. Nested
+  primitive FullZip leaves compare plain values with eligible FSST and
+  configured or automatically selected LZ4/Zstandard per-value candidates by
+  complete serialized page size, with automatic General compression for values
+  at least 32 KiB. Struct values use unpacked child columns, with recursive
+  Struct paths, nullable primitive children, and
   nullable Struct parents represented through definition levels. Stable 2.2
   Map fields write unordered primitive scalar keys with primitive, nested
   primitive-list, recursive Struct, or List-of-Struct values with primitive
   leaves through Map and List repetition/definition levels. Map values can
   contain Lists of recursively nested Maps, preserving nullable Map and List
-  rows. Recursive Map chains can also end in Struct values with direct or
-  nested Struct primitive leaves, preserving nullable Struct values in stable
-  2.2 and Planar 2.3 pages. Map value Structs support recursive Struct and List paths to primitive
+  rows. Recursive Map chains can also end in Struct values with direct primitive
+  leaves or nested Struct/List/Map primitive paths, preserving nullable Struct
+  values in stable 2.2 and Planar 2.3 pages. Map value Structs support recursive Struct and List paths to primitive
   leaves through 64 repeated layers, preserving nullable
   Structs and Lists and empty Lists. Map value Structs can also contain nested
   Maps through Struct and List paths with primitive key and value leaves.
@@ -741,9 +745,8 @@ and random-access I/O primitives.
 - Continue Lance 2.0 encoding-tree coverage across more array variants,
   nullable compositions across additional array variants, remaining V1
   nested-type reads, and broader dictionary compression trees.
-- Add Lists and Maps beneath recursive Map Struct values, and extend recursive
-  Map page coverage across additional nested array compositions and compression
-  trees.
+- Extend recursive Map page coverage across additional nested array
+  compositions and compression trees.
 - Extend eager compaction index remapping to remaining index families and
   additional segment versions.
 - Extend chunked output into index storage writes, and add page sizing and

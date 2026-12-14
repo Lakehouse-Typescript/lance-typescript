@@ -558,6 +558,7 @@ interface LanceRecursiveMapNode {
   readonly childMapListFields?: readonly LanceManifest['fields'][number][];
   readonly valueLeaf?: LanceManifest['fields'][number];
   readonly valueStructLeaves?: readonly LanceMapStructLeafPath[];
+  readonly valueStructNestedLeaves?: readonly LanceListStructPrimitivePath[];
   readonly childMap?: LanceRecursiveMapNode;
 }
 
@@ -567,6 +568,7 @@ interface LanceRecursiveMapLeafPath {
   readonly listFields: readonly LanceManifest['fields'][number][];
   readonly repeatedFields: readonly LanceManifest['fields'][number][];
   readonly structFields: readonly LanceManifest['fields'][number][];
+  readonly interleavedContainers?: readonly LanceManifest['fields'][number][];
 }
 
 interface LanceListMapEntryLayer {
@@ -587,6 +589,7 @@ function recursiveMapNode(
   parentPath: readonly LanceManifest['fields'][number][] = [],
   allowMapsInValueLists = false,
   parentRepeatedPath: readonly LanceManifest['fields'][number][] = [],
+  parentContainers: readonly LanceManifest['fields'][number][] = [],
 ): LanceRecursiveMapNode {
   if (field.kind !== 'repeated' || field.logicalType !== 'map') {
     throw new LanceError('CORRUPT_FILE', 'Recursive Map values require nested Map fields');
@@ -614,30 +617,34 @@ function recursiveMapNode(
   }
   const path = [...parentPath, field];
   const repeatedPath = [...parentRepeatedPath, field];
+  const containers = [...parentContainers, field, entries];
   let childMap: LanceRecursiveMapNode | undefined;
   let childMapListFields: LanceManifest['fields'][number][] | undefined;
   let valueListFields: LanceManifest['fields'][number][] | undefined;
   let valueLeaf: LanceManifest['fields'][number] | undefined;
   let valueStructLeaves: readonly LanceMapStructLeafPath[] | undefined;
+  let valueStructNestedLeaves: readonly LanceListStructPrimitivePath[] | undefined;
   if (value.kind === 'repeated' && value.logicalType === 'map') {
     if (repeatedPath.length >= MAX_NESTED_REPEATED_FIELD_DEPTH) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Recursive Map nesting exceeds the supported depth');
     }
-    childMap = recursiveMapNode(value, fields, path, allowMapsInValueLists, repeatedPath);
+    childMap = recursiveMapNode(value, fields, path, allowMapsInValueLists, repeatedPath, containers);
   } else if (value.kind === 'parent' && value.logicalType === 'struct') {
     if (isBlobField(value)) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Recursive Map Blob values require a packed Blob scan path');
-    }
-    if (recursiveMapStructHasUnsupportedChildren(value, fields)) {
-      throw new LanceError('UNSUPPORTED_FEATURE', 'Recursive Map Struct values support nested Structs with primitive leaves');
     }
     valueStructLeaves = mapStructLeafPaths(value, fields, {
       skipBlobFields: true,
       allowFixedSizeListLeaves: true,
     });
-    if (valueStructLeaves.length === 0) {
+    valueStructNestedLeaves = listStructPrimitiveLeafPaths(value, fields, containers, {
+      allowFixedSizeListLeaves: true,
+      allowNestedMaps: true,
+    });
+    if (valueStructLeaves.length === 0 && valueStructNestedLeaves.length === 0) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Recursive Map Struct values require primitive leaves');
     }
+    if (valueStructLeaves.length === 0) valueStructLeaves = undefined;
   } else if (value.kind === 'leaf') {
     if (!isSupportedRecursiveMapValueLeafType(value.logicalType)) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Recursive Map values require supported primitive or FixedSizeList leaves');
@@ -675,6 +682,7 @@ function recursiveMapNode(
           path,
           allowMapsInValueLists,
           [...repeatedPath, ...valueListFields],
+          [...containers, ...valueListFields],
         );
         valueListFields = undefined;
         break;
@@ -704,6 +712,8 @@ function recursiveMapNode(
     ...(childMapListFields === undefined ? {} : { childMapListFields }),
     ...(valueLeaf === undefined ? {} : { valueLeaf }),
     ...(valueStructLeaves === undefined ? {} : { valueStructLeaves }),
+    ...(valueStructNestedLeaves === undefined || valueStructNestedLeaves.length === 0
+      ? {} : { valueStructNestedLeaves }),
     ...(childMap === undefined ? {} : { childMap }),
   };
 }
@@ -718,14 +728,24 @@ function recursiveMapLeafPaths(node: LanceRecursiveMapNode): LanceRecursiveMapLe
   }];
   if (node.childMap !== undefined) {
     leaves.push(...recursiveMapLeafPaths(node.childMap));
-  } else if (node.valueStructLeaves !== undefined) {
-    for (const path of node.valueStructLeaves) {
+  } else if (node.valueStructLeaves !== undefined || node.valueStructNestedLeaves !== undefined) {
+    for (const path of node.valueStructLeaves ?? []) {
       leaves.push({
         field: path.field,
         mapFields: node.path,
         listFields: [],
         repeatedFields: node.repeatedPath,
         structFields: path.ancestors,
+      });
+    }
+    for (const path of node.valueStructNestedLeaves ?? []) {
+      leaves.push({
+        field: path.field,
+        mapFields: node.path,
+        listFields: path.containers.filter((container) => container.kind === 'repeated'),
+        repeatedFields: node.repeatedPath,
+        structFields: [],
+        interleavedContainers: path.containers,
       });
     }
   } else {
@@ -756,7 +776,8 @@ function recursiveMapEntryLayers(
       role,
     });
     if (role === 'key' || current.childMap === undefined) {
-      const matchesValueLeaf = current.valueStructLeaves?.some((path) => path.field.id === leaf.id) ??
+      const matchesValueLeaf = (current.valueStructLeaves?.some((path) => path.field.id === leaf.id) ?? false) ||
+        (current.valueStructNestedLeaves?.some((path) => path.field.id === leaf.id) ?? false) ||
         leaf.id === (current.valueLeaf ?? current.value).id;
       if (role === 'value' && !matchesValueLeaf) {
         throw new LanceError('CORRUPT_FILE', 'Recursive Map leaf does not match its schema path');
@@ -775,15 +796,107 @@ function recursiveMapSchemaFields(node: LanceRecursiveMapNode): LanceManifest['f
     node.key,
     ...(node.childMap === undefined
       ? node.valueStructLeaves === undefined
-        ? node.valueListFields === undefined
-          ? [node.value]
-          : [...node.valueListFields, node.valueLeaf!]
-        : [node.value, ...node.valueStructLeaves.flatMap((path) => [...path.ancestors, path.field])]
+        ? node.valueStructNestedLeaves === undefined
+          ? node.valueListFields === undefined
+            ? [node.value]
+            : [...node.valueListFields, node.valueLeaf!]
+          : [node.value, ...node.valueStructNestedLeaves.flatMap((path) => [...path.containers, path.field])]
+        : [
+          node.value,
+          ...node.valueStructLeaves.flatMap((path) => [...path.ancestors, path.field]),
+          ...(node.valueStructNestedLeaves?.flatMap((path) => [...path.containers, path.field]) ?? []),
+        ]
       : [
         ...(node.childMapListFields ?? []),
         ...recursiveMapSchemaFields(node.childMap),
       ]),
   ];
+}
+
+function normalizeRecursiveMapNestedLeafRow(
+  row: LanceScanValue,
+  path: LanceRecursiveMapLeafPath,
+  fields: readonly LanceManifest['fields'][number][],
+  preserveRecursiveMapValues = false,
+  containersOverride?: readonly LanceManifest['fields'][number][],
+): LanceScanValue {
+  const containers = containersOverride ?? path.interleavedContainers;
+  if (containers === undefined) return row;
+  const recursiveMapIds = new Set(path.mapFields.map((candidate) => candidate.id));
+  const childrenByParent = new Map<number, LanceManifest['fields'][number][]>();
+  for (const field of fields) {
+    if (field.parentId === undefined) continue;
+    const children = childrenByParent.get(field.parentId) ?? [];
+    children.push(field);
+    childrenByParent.set(field.parentId, children);
+  }
+  const asStruct = (value: LanceScanValue, fieldId: number): LanceScanStruct => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value) || value instanceof Uint8Array) {
+      throw new LanceError('CORRUPT_FILE', `Nested Map field ${fieldId} does not decode as a Struct`);
+    }
+    return value as LanceScanStruct;
+  };
+  const walk = (value: LanceScanValue, containerIndex: number): LanceScanValue => {
+    if (value === null) return null;
+    if (containerIndex === containers.length) return value;
+    const container = containers[containerIndex]!;
+    const child = containers[containerIndex + 1] ?? path.field;
+    if (container.kind === 'repeated') {
+      if (container.logicalType === 'map') {
+        if (!Array.isArray(value)) {
+          throw new LanceError('CORRUPT_FILE', `Nested Map field ${container.id} does not decode as entries`);
+        }
+        const entries = childrenByParent.get(container.id)?.[0];
+        const entryChildren = entries === undefined ? [] : childrenByParent.get(entries.id) ?? [];
+        const mapValue = entryChildren[1];
+        if (entries === undefined || mapValue === undefined || mapValue.name !== 'value') {
+          throw new LanceError('CORRUPT_FILE', `Nested Map field ${container.id} has invalid entries metadata`);
+        }
+        if (recursiveMapIds.has(container.id)) {
+          return value.map((entry) => {
+            const entryRecord = asStruct(entry, entries.id);
+            const entriesValue = Object.prototype.hasOwnProperty.call(entryRecord, entries.name)
+              ? entryRecord[entries.name]!
+              : entry;
+            const entriesRecord = asStruct(entriesValue, entries.id);
+            const mapValueRecord = entriesRecord[mapValue.name];
+            if (mapValueRecord === undefined) {
+              throw new LanceError('CORRUPT_FILE', `Nested Map entry ${entries.id} is missing its value`);
+            }
+            const nestedValue = walk(mapValueRecord, containerIndex + 2);
+            return preserveRecursiveMapValues ? { [mapValue.name]: nestedValue } : nestedValue;
+          });
+        }
+        return value.map((entry) => {
+          const entryRecord = asStruct(entry, entries.id);
+          const entriesValue = Object.prototype.hasOwnProperty.call(entryRecord, entries.name)
+            ? entryRecord[entries.name]!
+            : entry;
+          const entriesRecord = asStruct(entriesValue, entries.id);
+          const mapChild = containers[containerIndex + 2] ?? path.field;
+          const mapChildValue = entriesRecord[mapChild.name];
+          if (mapChildValue === undefined) {
+            throw new LanceError('CORRUPT_FILE', `Nested Map entry ${entries.id} is missing child ${mapChild.name}`);
+          }
+          return { [mapChild.name]: walk(mapChildValue, containerIndex + 2) };
+        });
+      }
+      if (container.logicalType !== 'list' && container.logicalType !== 'large_list') {
+        throw new LanceError('CORRUPT_FILE', `Repeated field ${container.id} is not a List or Map`);
+      }
+      if (!Array.isArray(value)) {
+        throw new LanceError('CORRUPT_FILE', `List field ${container.id} does not decode as an array`);
+      }
+      return value.map((item) => walk(item, containerIndex + 1));
+    }
+    const record = asStruct(value, container.id);
+    const childValue = record[child.name];
+    if (childValue === undefined) {
+      throw new LanceError('CORRUPT_FILE', `Struct field ${container.id} is missing child ${child.name}`);
+    }
+    return { [child.name]: walk(childValue, containerIndex + 1) };
+  };
+  return walk(row, 0);
 }
 
 function recursiveMapPathValue(
@@ -875,8 +988,12 @@ function assembleRecursiveMapValue(
   let valueRow: LanceScanValue | undefined;
   let structValueRows: LanceScanValue[] | undefined;
   if (node.childMap === undefined) {
-    if (node.valueStructLeaves !== undefined) {
-      structValueRows = node.valueStructLeaves.map((path) =>
+    const structPaths = [
+      ...(node.valueStructLeaves ?? []),
+      ...(node.valueStructNestedLeaves ?? []),
+    ];
+    if (structPaths.length > 0) {
+      structValueRows = structPaths.map((path) =>
         recursiveMapPathValue(leafValues.get(path.field.id), entryIndices));
       if (structValueRows.some((row) => !Array.isArray(row) || row.length !== keyRow.length)) {
         throw new LanceError('CORRUPT_FILE', 'Nested Map key and Struct value columns have different entry counts');
@@ -977,21 +1094,6 @@ function mapStructLeafPaths(
   return paths;
 }
 
-function recursiveMapStructHasUnsupportedChildren(
-  field: LanceManifest['fields'][number],
-  fields: readonly LanceManifest['fields'][number][],
-): boolean {
-  for (const child of structChildFields(field, fields)) {
-    if (child.kind === 'leaf') continue;
-    if (child.kind === 'parent' && child.logicalType === 'struct' && !isBlobField(child)) {
-      if (recursiveMapStructHasUnsupportedChildren(child, fields)) return true;
-      continue;
-    }
-    return true;
-  }
-  return false;
-}
-
 function listStructBlobLeafPaths(
   field: LanceManifest['fields'][number],
   fields: readonly LanceManifest['fields'][number][],
@@ -1032,7 +1134,10 @@ function listStructPrimitiveLeafPaths(
   field: LanceManifest['fields'][number],
   fields: readonly LanceManifest['fields'][number][],
   outerLists: readonly LanceManifest['fields'][number][],
-  options: { readonly allowFixedSizeListLeaves?: boolean } = {},
+  options: {
+    readonly allowFixedSizeListLeaves?: boolean;
+    readonly allowNestedMaps?: boolean;
+  } = {},
 ): readonly LanceListStructPrimitivePath[] {
   const paths: LanceListStructPrimitivePath[] = [];
   const visit = (
@@ -1144,7 +1249,9 @@ function listStructPrimitiveLeafPaths(
             throw new LanceError('UNSUPPORTED_FEATURE', 'Nested Map fields require supported primitive keys');
           }
         }
-        visit(entries, currentAncestors, [...currentContainers, child], depth + 1);
+        if (options.allowNestedMaps) {
+          visit(entries, currentAncestors, [...currentContainers, child], depth + 1);
+        }
       }
     }
   };
@@ -1769,6 +1876,10 @@ interface LanceListLeafPath {
   readonly field: LanceManifest['fields'][number];
   readonly structFields: readonly LanceManifest['fields'][number][];
   readonly mapEntry?: LanceListMapEntryPath;
+  readonly recursiveMapNested?: {
+    readonly plan: LanceRecursiveMapNode;
+    readonly path: LanceRecursiveMapLeafPath;
+  };
   readonly listFields?: readonly LanceManifest['fields'][number][];
   readonly interleavedContainers?: readonly LanceManifest['fields'][number][];
   readonly sparseStructuralContainers?: readonly LanceManifest['fields'][number][];
@@ -2017,11 +2128,20 @@ function listLeafPaths(
         const mapLeafPaths = recursiveMapLeafPaths(mapPlan);
         const outerListFields = [...lists];
         const deepestRepeatedPath = mapLeafPaths.reduce(
-          (deepest, path) => path.repeatedFields.length > deepest.length ? path.repeatedFields : deepest,
+          (deepest, path) => {
+            const repeated = path.interleavedContainers === undefined
+              ? path.repeatedFields
+              : path.interleavedContainers.filter((container) => container.kind === 'repeated');
+            return repeated.length > deepest.length ? repeated : deepest;
+          },
           [] as readonly LanceManifest['fields'][number][],
         );
         const repeatedDepth = mapLeafPaths.reduce(
-          (deepest, path) => Math.max(deepest, path.repeatedFields.length),
+          (deepest, path) => Math.max(
+            deepest,
+            path.interleavedContainers?.filter((container) => container.kind === 'repeated').length ??
+              path.repeatedFields.length,
+          ),
           0,
         );
         if (outerListFields.length + repeatedDepth > MAX_NESTED_REPEATED_FIELD_DEPTH) {
@@ -2031,6 +2151,16 @@ function listLeafPaths(
         return {
           lists,
           leaves: mapLeafPaths.map((leafPath) => {
+            if (leafPath.interleavedContainers !== undefined) {
+              const interleavedContainers = [...outerListFields, ...leafPath.interleavedContainers];
+              return {
+                field: leafPath.field,
+                structFields: [],
+                listFields: interleavedContainers.filter((container) => container.kind === 'repeated'),
+                interleavedContainers,
+                recursiveMapNested: { plan: mapPlan, path: leafPath },
+              };
+            }
             const mapFields = recursiveMapEntryLayers(mapPlan, leafPath.field);
             return {
               field: leafPath.field,
@@ -2202,6 +2332,23 @@ function wrapListMapLeafValue(value: LanceScanValue, path: LanceListLeafPath): L
   return wrap(value, 0);
 }
 
+function normalizeListLeafRow(
+  value: LanceScanValue,
+  path: LanceListLeafPath,
+  fields: readonly LanceManifest['fields'][number][],
+): LanceScanValue {
+  if (path.recursiveMapNested !== undefined) {
+    return normalizeRecursiveMapNestedLeafRow(
+      value,
+      path.recursiveMapNested.path,
+      fields,
+      true,
+      path.interleavedContainers,
+    );
+  }
+  return wrapListMapLeafValue(value, path);
+}
+
 function mergeListLeafValues(left: LanceScanValue, right: LanceScanValue): LanceScanValue {
   if (left === null || right === null) {
     if (left !== right) {
@@ -2292,7 +2439,7 @@ async function* streamDecodedListLeafRows(
     if (BigInt(rows.length) !== page.numRows) {
       throw new LanceError('CORRUPT_FILE', 'List child levels do not match the page row count');
     }
-    yield* rows.map((row) => wrapListMapLeafValue(row, path));
+    yield* rows.map((row) => normalizeListLeafRow(row, path, reader.schema.fields));
   }
 }
 
@@ -2384,7 +2531,7 @@ async function decodeSelectedListLeafRows(
       for (const row of selectedRows.keys()) {
         if (row < pageStart || row >= pageEnd) continue;
         const localOffset = Number(row - pageStart);
-        values.set(row, wrapListMapLeafValue(rows[localOffset]!, path));
+        values.set(row, normalizeListLeafRow(rows[localOffset]!, path, reader.schema.fields));
         for (const [fieldId, rowValidities] of outerStructValidities) {
           let fieldValues = validities.get(fieldId);
           if (fieldValues === undefined) {
@@ -6692,22 +6839,33 @@ export class LanceDataset {
           }
         }
 
+        const manifestFields = this.manifest.fields;
         const streamRows = (
           columnIndex: number,
           path: LanceRecursiveMapLeafPath,
         ) =>
           (async function* (): AsyncIterable<LanceScanValue> {
             for await (const page of reader.streamPrimitiveColumnLevels(columnIndex, path.field.logicalType)) {
-              const rows = decodeListPage(page, path.repeatedFields, path.field, {
-                mapEntriesStruct: true,
-                structFields: path.structFields,
-                ...(path.structFields.length === 0 ? {} : { decodeStructItems: true }),
-                outerStructFields,
-              });
+              const rows = path.interleavedContainers === undefined
+                ? decodeListPage(page, path.repeatedFields, path.field, {
+                  mapEntriesStruct: true,
+                  structFields: path.structFields,
+                  ...(path.structFields.length === 0 ? {} : { decodeStructItems: true }),
+                  outerStructFields,
+                })
+                : decodeInterleavedLeafPage(
+                  page,
+                  interleavedLeafPath(
+                    path.field,
+                    [...outerStructFields].reverse().concat(path.interleavedContainers),
+                  ),
+                );
               if (BigInt(rows.length) !== page.numRows) {
                 throw new LanceError('CORRUPT_FILE', 'Recursive Map levels do not match the page row count');
               }
-              yield* rows;
+              yield* path.interleavedContainers === undefined
+                ? rows
+                : rows.map((row) => normalizeRecursiveMapNestedLeafRow(row, path, manifestFields));
             }
           })();
         const iterators = leafPaths.map((path, index) =>
@@ -8324,6 +8482,8 @@ export class LanceDataset {
         lists: path.repeatedFields,
         structFields: path.structFields,
         decodeStructItems: path.structFields.length > 0,
+        ...(path.interleavedContainers === undefined
+          ? {} : { interleavedContainers: path.interleavedContainers }),
       }))
       : [
         { field: key, lists: [field], structFields: [], decodeStructItems: false },
@@ -8435,7 +8595,16 @@ export class LanceDataset {
           },
           signal,
         );
-        rowsByLeaf.set(path.field.id, path.nestedMapStruct
+        const recursivePath = recursiveMapPlan === undefined ? undefined : recursivePaths[pathIndex];
+        rowsByLeaf.set(path.field.id, recursivePath?.interleavedContainers !== undefined
+          ? {
+            values: new Map([...decoded.values].map(([row, rowValue]) => [
+              row,
+              normalizeRecursiveMapNestedLeafRow(rowValue, recursivePath, this.manifest.fields),
+            ])),
+            validities: decoded.validities,
+          }
+          : path.nestedMapStruct
           ? {
             values: new Map([...decoded.values].map(([row, rowValue]) => [
               row,

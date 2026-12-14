@@ -92,14 +92,24 @@ function recursiveMapLeafPaths(node: WritableRecursiveMapNode): WritableRecursiv
   }];
   if (node.childMap !== undefined) {
     leaves.push(...recursiveMapLeafPaths(node.childMap));
-  } else if (node.valueStructLeaves !== undefined) {
-    for (const path of node.valueStructLeaves) {
+  } else if (node.valueStructLeaves !== undefined || node.valueStructNestedPrimitives !== undefined) {
+    for (const path of node.valueStructLeaves ?? []) {
       leaves.push({
         field: path.field,
         mapFields: node.path,
         listFields: [],
         repeatedFields: node.repeatedPath,
         structFields: path.ancestors,
+      });
+    }
+    for (const path of node.valueStructNestedPrimitives ?? []) {
+      leaves.push({
+        field: path.field,
+        mapFields: node.path,
+        listFields: path.containers.filter((container) => container.kind === 'repeated'),
+        repeatedFields: node.repeatedPath,
+        structFields: [],
+        interleavedContainers: path.containers,
       });
     }
   } else {
@@ -115,9 +125,17 @@ function recursiveMapLeafPaths(node: WritableRecursiveMapNode): WritableRecursiv
 }
 
 function recursiveMapRepeatedDepth(node: WritableRecursiveMapNode): number {
-  return node.childMap === undefined
+  const nestedPrimitiveDepth = (node.valueStructNestedPrimitives ?? []).reduce(
+    (depth, path) => Math.max(
+      depth,
+      path.containers.filter((container) => container.kind === 'repeated').length,
+    ),
+    0,
+  );
+  const valueDepth = node.childMap === undefined
     ? node.repeatedPath.length + (node.valueListFields?.length ?? 0)
     : recursiveMapRepeatedDepth(node.childMap);
+  return Math.max(valueDepth, nestedPrimitiveDepth);
 }
 
 function recursiveMapEntryValues(
@@ -827,6 +845,7 @@ interface WritableRecursiveMapNode {
   readonly childMapListFields?: readonly LanceFieldDescriptor[];
   readonly valueLeaf?: LanceFieldDescriptor;
   readonly valueStructLeaves?: readonly WritableStructLeaf[];
+  readonly valueStructNestedPrimitives?: readonly WritableNestedPrimitivePath[];
   readonly valueBlob?: LanceFieldDescriptor;
   readonly childMap?: WritableRecursiveMapNode;
 }
@@ -837,6 +856,7 @@ interface WritableRecursiveMapLeaf {
   readonly listFields: readonly LanceFieldDescriptor[];
   readonly repeatedFields: readonly LanceFieldDescriptor[];
   readonly structFields: readonly LanceFieldDescriptor[];
+  readonly interleavedContainers?: readonly LanceFieldDescriptor[];
 }
 
 interface WritableStructList {
@@ -1516,6 +1536,7 @@ function assertSchema(
     parentPath: readonly LanceFieldDescriptor[],
     allowMapsInValueLists = false,
     parentRepeatedPath: readonly LanceFieldDescriptor[] = [],
+    parentContainers: readonly LanceFieldDescriptor[] = [],
   ): WritableRecursiveMapNode => {
     if (mapField.kind !== 'repeated' || mapField.logicalType !== 'map') {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Recursive Map values require nested Map fields');
@@ -1543,6 +1564,7 @@ function assertSchema(
     assertPrimitiveType(key);
     const path = [...parentPath, mapField];
     const repeatedPath = [...parentRepeatedPath, mapField];
+    const containers = [...parentContainers, mapField, entries];
     if (repeatedPath.length > MAX_NESTED_REPEATED_FIELD_DEPTH) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Recursive Map nesting exceeds the supported depth');
     }
@@ -1552,14 +1574,16 @@ function assertSchema(
     let valueLeaf: LanceFieldDescriptor | undefined;
     let valueBlob: LanceFieldDescriptor | undefined;
     let valueStructLeaves: WritableStructLeaf[] | undefined;
+    let valueStructNestedPrimitives: WritableNestedPrimitivePath[] | undefined;
     if (value.kind === 'repeated' && value.logicalType === 'map') {
-      childMap = collectRecursiveMap(value, path, allowMapsInValueLists, repeatedPath);
+      childMap = collectRecursiveMap(value, path, allowMapsInValueLists, repeatedPath, containers);
     } else if (value.kind === 'parent' && value.logicalType === 'struct' && isBlobDescriptorField(value)) {
       validatePackedStructChildren(value);
       valueBlob = value;
     } else if (value.kind === 'parent' && value.logicalType === 'struct') {
       valueStructLeaves = collectStructLeaves(value, []);
-      if (valueStructLeaves.length === 0) {
+      valueStructNestedPrimitives = collectNestedPrimitivePaths(value, containers, true);
+      if (valueStructLeaves.length === 0 && valueStructNestedPrimitives.length === 0) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Recursive Map Struct values require primitive leaves');
       }
     } else if (value.kind === 'leaf') {
@@ -1607,6 +1631,7 @@ function assertSchema(
             path,
             allowMapsInValueLists,
             [...repeatedPath, ...valueListFields],
+            [...containers, ...valueListFields],
           );
           valueListFields = undefined;
           break;
@@ -1636,6 +1661,8 @@ function assertSchema(
       ...(childMapListFields === undefined ? {} : { childMapListFields }),
       ...(valueLeaf === undefined ? {} : { valueLeaf }),
       ...(valueStructLeaves === undefined ? {} : { valueStructLeaves }),
+      ...(valueStructNestedPrimitives === undefined || valueStructNestedPrimitives.length === 0
+        ? {} : { valueStructNestedPrimitives }),
       ...(valueBlob === undefined ? {} : { valueBlob }),
       ...(childMap === undefined ? {} : { childMap }),
     };
@@ -2216,6 +2243,7 @@ function assertSchema(
                 for (const ancestor of path.ancestors) representedFields.add(ancestor.id);
               }
             } else representedFields.add((node.valueLeaf ?? node.value).id);
+            markNestedPrimitivePaths(node.valueStructNestedPrimitives ?? []);
           } else {
             markRecursiveMapFields(node.childMap);
           }
@@ -2268,6 +2296,7 @@ function assertSchema(
                 for (const ancestor of path.ancestors) representedFields.add(ancestor.id);
               }
             } else representedFields.add((node.valueLeaf ?? node.value).id);
+            markNestedPrimitivePaths(node.valueStructNestedPrimitives ?? []);
           } else markRecursiveMapFields(node.childMap);
         };
         markRecursiveMapFields(root.listMapFields.recursiveMap);
@@ -4966,6 +4995,7 @@ function makeNestedBlobFullZipPage(
 function makeNestedPrimitiveFullZipPage(
   rootValue: LancePrimitiveColumnValue,
   path: WritableNestedPrimitivePath,
+  compressionEncoders?: LanceCompressionEncoders,
 ): ReturnType<typeof makeConstantPage> {
   const listFields = path.containers.filter((field) => field.kind === 'repeated');
   if (listFields.length < 2 || listFields.length > MAX_NESTED_REPEATED_FIELD_DEPTH) {
@@ -4985,7 +5015,6 @@ function makeNestedPrimitiveFullZipPage(
     ? variableOffsetBits(path.field.logicalType)
     : path.field.logicalType === 'bool' ? 8 : primitiveBitWidth(path.field.logicalType);
   const variable = isVariableWidthType(path.field.logicalType);
-  const valuePrefixBytes = variable ? valueBits / 8 : 0;
 
   const visit = (containerIndex: number, value: unknown, repetition: number): void => {
     if (containerIndex === path.containers.length) {
@@ -5131,8 +5160,6 @@ function makeNestedPrimitiveFullZipPage(
     throw new LanceError('UNSUPPORTED_FEATURE', 'Interleaved primitive levels exceed the FullZip control word width');
   }
   const controlWordBytes = controlBits === 0 ? 0 : controlBits <= 8 ? 1 : controlBits <= 16 ? 2 : 4;
-  const encodedValues: Array<Uint8Array | undefined> = [];
-  let dataLength = 0;
   let visibleCount = 0;
   for (const event of events) {
     let definition = 0;
@@ -5160,75 +5187,162 @@ function makeNestedPrimitiveFullZipPage(
     if ((event.marker === undefined || event.marker.type === 'leaf') && !isVisible) {
       throw new LanceError('INTERNAL_ERROR', 'Interleaved primitive value is hidden by its definition level');
     }
-    const encoded = event.marker === undefined && event.value !== null ? event.value : undefined;
-    encodedValues.push(encoded);
-    dataLength += controlWordBytes + (encoded === undefined ? 0 : valuePrefixBytes + encoded.byteLength);
-    if (!Number.isSafeInteger(dataLength) || dataLength > 0xffff_ffff) {
-      throw new LanceError('UNSUPPORTED_FEATURE', 'Interleaved primitive page exceeds the stable FullZip size limit');
-    }
   }
-
-  const data = new Uint8Array(dataLength);
-  const dataView = new DataView(data.buffer);
-  let dataOffset = 0;
-  for (let index = 0; index < events.length; index += 1) {
-    const event = events[index]!;
-    const encoded = encodedValues[index];
-    let definition = 0;
-    if (event.marker?.type === 'leaf') {
-      definition = layerWidth(layers[0]!);
-    } else if (event.marker?.type === 'struct') {
-      definition = definitionThrough(containerLayerIndex.get(event.marker.fieldId)!);
-    } else if (event.marker?.type === 'list') {
-      const layerIndex = containerLayerIndex.get(event.marker.fieldId)!;
-      const layer = layers[layerIndex]!;
-      const baseDefinition = definitionThrough(layerIndex - 1);
-      definition = layer === 6 ? baseDefinition + (event.marker.empty ? 2 : 1) : baseDefinition + 1;
-    }
-    const controlWord = (BigInt(event.repetition) << BigInt(definitionBits)) | BigInt(definition);
-    if (controlWordBytes === 1) dataView.setUint8(dataOffset, Number(controlWord));
-    else if (controlWordBytes === 2) dataView.setUint16(dataOffset, Number(controlWord), true);
-    else if (controlWordBytes === 4) dataView.setUint32(dataOffset, Number(controlWord), true);
-    dataOffset += controlWordBytes;
-    if (encoded !== undefined) {
-      if (variable) {
-        if (valueBits === 32) dataView.setUint32(dataOffset, encoded.byteLength, true);
-        else dataView.setBigUint64(dataOffset, BigInt(encoded.byteLength), true);
-        dataOffset += valuePrefixBytes;
-      }
-      data.set(encoded, dataOffset);
-      dataOffset += encoded.byteLength;
-    }
-  }
-
-  const rowIndexWidth = fullZipRowIndexWidth(dataLength);
-  const rowIndex = new Uint8Array(2 * rowIndexWidth);
-  const rowIndexView = new DataView(rowIndex.buffer);
-  if (rowIndexWidth === 1) rowIndexView.setUint8(rowIndexWidth, dataLength);
-  else if (rowIndexWidth === 2) rowIndexView.setUint16(rowIndexWidth, dataLength, true);
-  else if (rowIndexWidth === 4) rowIndexView.setUint32(rowIndexWidth, dataLength, true);
-  else rowIndexView.setBigUint64(rowIndexWidth, BigInt(dataLength), true);
 
   const flatEncoding = encodeProtoBytes(1, encodeProtoUint(1, BigInt(valueBits)));
-  const valueCompression = variable
+  const scalarEncoding = variable
     ? encodeProtoBytes(2, encodeProtoBytes(1, flatEncoding))
-    : encodeProtoBytes(1, flatEncoding);
-  const fullZip = concatBytes([
-    encodeProtoUint(1, BigInt(repetitionBits)),
-    ...(definitionBits === 0 ? [] : [encodeProtoUint(2, BigInt(definitionBits))]),
-    encodeProtoUint(variable ? 4 : 3, BigInt(valueBits)),
-    encodeProtoUint(5, BigInt(events.length)),
-    encodeProtoUint(6, BigInt(visibleCount)),
-    encodeProtoBytes(7, valueCompression),
-    ...layers.map((layer) => encodeProtoUint(8, BigInt(layer))),
-  ]);
-  return {
-    numRows: 1n,
-    priority: 0n,
-    typeUrl: PAGE_LAYOUT_TYPE,
-    encoding: encodeProtoBytes(3, fullZip),
-    buffers: [data, rowIndex],
+    : flatEncoding;
+  const compressionMode = fieldMetadataText(path.field, PLANAR_GENERAL_COMPRESSION_METADATA_KEY);
+  const compressionLevel = fieldMetadataText(path.field, PLANAR_GENERAL_COMPRESSION_LEVEL_METADATA_KEY);
+  if (compressionMode === 'fsst' && compressionLevel !== undefined) {
+    throw new LanceError(
+      'INVALID_ARGUMENT',
+      'Field metadata lance-encoding:compression-level requires lz4 or zstd compression',
+    );
+  }
+  if (compressionMode === 'fsst' && !variable) {
+    throw new LanceError('UNSUPPORTED_FEATURE', 'FSST compression requires a variable-width field');
+  }
+  const rawValues = events.flatMap((event) => {
+    if (event.marker !== undefined) return [];
+    if (event.value === undefined || event.value === null) {
+      throw new LanceError('INTERNAL_ERROR', 'Interleaved primitive value event has no encoded value');
+    }
+    return [event.value];
+  });
+  const fsst = variable && (compressionMode === undefined || compressionMode === 'fsst')
+    ? createFsstEncoder(rawValues)
+    : undefined;
+  const generalCompressionCandidates = compressionMode === 'fsst'
+    ? []
+    : planarGeneralCompressionCandidates(path.field, rawValues, compressionEncoders);
+
+  type NestedFullZipCodec =
+    | { readonly kind: 'plain' }
+    | { readonly kind: 'fsst'; readonly encoder: FsstEncoder }
+    | { readonly kind: 'general'; readonly settings: PlanarGeneralCompressionSettings };
+  const buildPage = (codec: NestedFullZipCodec): ReturnType<typeof makeConstantPage> | undefined => {
+    const prefixBits = variable ? valueBits : codec.kind === 'general' ? 32 : 0;
+    const prefixBytes = prefixBits / 8;
+    const encodedValues: Array<Uint8Array | undefined> = [];
+    let dataLength = 0;
+    for (const event of events) {
+      let encoded: Uint8Array | undefined;
+      if (event.marker === undefined) {
+        const rawValue = event.value;
+        if (rawValue === undefined || rawValue === null) {
+          throw new LanceError('INTERNAL_ERROR', 'Interleaved primitive value event has no encoded value');
+        }
+        encoded = codec.kind === 'fsst'
+          ? codec.encoder.encode(rawValue)
+          : codec.kind === 'general'
+            ? compressLanceBuffer(
+              compressionEncoders,
+              codec.settings.scheme,
+              rawValue,
+              codec.settings.level,
+            )
+            : rawValue;
+      }
+      encodedValues.push(encoded);
+      if (prefixBits === 32 && encoded !== undefined && encoded.byteLength > 0xffff_ffff) {
+        if (codec.kind !== 'plain') return undefined;
+        throw new LanceError('UNSUPPORTED_FEATURE', 'Variable-width primitive exceeds the 32-bit FullZip limit');
+      }
+      dataLength += controlWordBytes + (encoded === undefined ? 0 : prefixBytes + encoded.byteLength);
+      if (!Number.isSafeInteger(dataLength) || dataLength > 0xffff_ffff) {
+        if (codec.kind !== 'plain') return undefined;
+        throw new LanceError('UNSUPPORTED_FEATURE', 'Interleaved primitive page exceeds the stable FullZip size limit');
+      }
+    }
+
+    const data = new Uint8Array(dataLength);
+    const dataView = new DataView(data.buffer);
+    let dataOffset = 0;
+    for (let index = 0; index < events.length; index += 1) {
+      const event = events[index]!;
+      const encoded = encodedValues[index];
+      let definition = 0;
+      if (event.marker?.type === 'leaf') {
+        definition = layerWidth(layers[0]!);
+      } else if (event.marker?.type === 'struct') {
+        definition = definitionThrough(containerLayerIndex.get(event.marker.fieldId)!);
+      } else if (event.marker?.type === 'list') {
+        const layerIndex = containerLayerIndex.get(event.marker.fieldId)!;
+        const layer = layers[layerIndex]!;
+        const baseDefinition = definitionThrough(layerIndex - 1);
+        definition = layer === 6 ? baseDefinition + (event.marker.empty ? 2 : 1) : baseDefinition + 1;
+      }
+      const controlWord = (BigInt(event.repetition) << BigInt(definitionBits)) | BigInt(definition);
+      if (controlWordBytes === 1) dataView.setUint8(dataOffset, Number(controlWord));
+      else if (controlWordBytes === 2) dataView.setUint16(dataOffset, Number(controlWord), true);
+      else if (controlWordBytes === 4) dataView.setUint32(dataOffset, Number(controlWord), true);
+      dataOffset += controlWordBytes;
+      if (encoded !== undefined) {
+        if (prefixBits === 32) dataView.setUint32(dataOffset, encoded.byteLength, true);
+        else if (prefixBits === 64) dataView.setBigUint64(dataOffset, BigInt(encoded.byteLength), true);
+        dataOffset += prefixBytes;
+        data.set(encoded, dataOffset);
+        dataOffset += encoded.byteLength;
+      }
+    }
+
+    const rowIndexWidth = fullZipRowIndexWidth(dataLength);
+    const rowIndex = new Uint8Array(2 * rowIndexWidth);
+    const rowIndexView = new DataView(rowIndex.buffer);
+    if (rowIndexWidth === 1) rowIndexView.setUint8(rowIndexWidth, dataLength);
+    else if (rowIndexWidth === 2) rowIndexView.setUint16(rowIndexWidth, dataLength, true);
+    else if (rowIndexWidth === 4) rowIndexView.setUint32(rowIndexWidth, dataLength, true);
+    else rowIndexView.setBigUint64(rowIndexWidth, BigInt(dataLength), true);
+
+    const valueCompression = codec.kind === 'fsst'
+      ? fsstCompressiveEncoding(codec.encoder, scalarEncoding)
+      : codec.kind === 'general'
+        ? planarGeneralCompressionEncoding(codec.settings.scheme, scalarEncoding)
+        : scalarEncoding;
+    const fullZip = concatBytes([
+      encodeProtoUint(1, BigInt(repetitionBits)),
+      ...(definitionBits === 0 ? [] : [encodeProtoUint(2, BigInt(definitionBits))]),
+      ...(prefixBits === 0
+        ? [encodeProtoUint(3, BigInt(valueBits))]
+        : [encodeProtoUint(4, BigInt(prefixBits))]),
+      encodeProtoUint(5, BigInt(events.length)),
+      encodeProtoUint(6, BigInt(visibleCount)),
+      encodeProtoBytes(7, valueCompression),
+      ...layers.map((layer) => encodeProtoUint(8, BigInt(layer))),
+    ]);
+    return {
+      numRows: 1n,
+      priority: 0n,
+      typeUrl: PAGE_LAYOUT_TYPE,
+      encoding: encodeProtoBytes(3, fullZip),
+      buffers: [data, rowIndex],
+    };
   };
+
+  let bestPage = buildPage({ kind: 'plain' });
+  if (bestPage === undefined) {
+    throw new LanceError('INTERNAL_ERROR', 'Plain interleaved primitive page could not be encoded');
+  }
+  const considerPage = (candidate: ReturnType<typeof makeConstantPage> | undefined): void => {
+    if (candidate !== undefined &&
+        encodedMiniBlockPageSize(candidate, 1) < encodedMiniBlockPageSize(bestPage!, 1)) {
+      bestPage = candidate;
+    }
+  };
+  if (fsst !== undefined) considerPage(buildPage({ kind: 'fsst', encoder: fsst }));
+  for (const settings of generalCompressionCandidates) {
+    const encoder = settings.scheme === 'lz4' ? compressionEncoders?.lz4 : compressionEncoders?.zstd;
+    if (encoder === undefined) {
+      throw new LanceError(
+        'UNSUPPORTED_FEATURE',
+        `Writing ${settings.scheme} nested FullZip values requires a compression encoder`,
+      );
+    }
+    considerPage(buildPage({ kind: 'general', settings }));
+  }
+  return bestPage;
 }
 
 function rebaseInlineBlobListValue(
@@ -6707,7 +6821,7 @@ function makePlanarChunkedPrimitivePage(
   const layer = field.nullable ? hasDefinition ? 3n : 1n : undefined;
   const denseStructure = layer === undefined ? new Uint8Array(0) : encodeProtoUint(1, layer);
   const structure = sparseStructure === undefined
-    ? encodeProtoBytes(1, encodeProtoBytes(1, denseStructure))
+    ? encodeProtoBytes(1, denseStructure)
     : encodeProtoBytes(1, encodeProtoBytes(2, sparseStructure));
   const metadata: Uint8Array[] = [];
   const chunks: Uint8Array[] = [];
@@ -6834,7 +6948,7 @@ function makePlanarChunkedPcodecPage(
   const layer = field.nullable ? hasDefinition ? 3n : 1n : undefined;
   const denseStructure = layer === undefined ? new Uint8Array(0) : encodeProtoUint(1, layer);
   const structure = sparseStructure === undefined
-    ? encodeProtoBytes(1, encodeProtoBytes(1, denseStructure))
+    ? encodeProtoBytes(1, denseStructure)
     : encodeProtoBytes(1, encodeProtoBytes(2, sparseStructure));
 
   const metadata: Uint8Array[] = [];
@@ -7029,7 +7143,7 @@ function makePlanarChunkedRlePage(
   const layer = field.nullable ? hasDefinition ? 3n : 1n : undefined;
   const denseStructure = layer === undefined ? new Uint8Array(0) : encodeProtoUint(1, layer);
   const structure = sparseStructure === undefined
-    ? encodeProtoBytes(1, encodeProtoBytes(1, denseStructure))
+    ? encodeProtoBytes(1, denseStructure)
     : encodeProtoBytes(1, encodeProtoBytes(2, sparseStructure));
   const metadata: Uint8Array[] = [];
   const chunks: Uint8Array[] = [];
@@ -7945,7 +8059,7 @@ function makePlanarChunkedAlpPage(
   const valuePlane = planarChunkedValuePlane(compression, values.length, hasDefinition, undefined, 4);
   const layer = field.nullable ? hasDefinition ? 3n : 1n : undefined;
   const denseStructure = layer === undefined ? new Uint8Array(0) : encodeProtoUint(1, layer);
-  const structure = encodeProtoBytes(1, encodeProtoBytes(1, denseStructure));
+  const structure = encodeProtoBytes(1, denseStructure);
   const [metadata, chunkData] = makePlanarChunkedAlpValueBuffers(
     field.logicalType,
     values,
@@ -8112,7 +8226,7 @@ function makePlanarChunkedIntegerBitpackingPage(
   const layer = field.nullable ? hasDefinition ? 3n : 1n : undefined;
   const denseStructure = layer === undefined ? new Uint8Array(0) : encodeProtoUint(1, layer);
   const structure = sparseStructure === undefined
-    ? encodeProtoBytes(1, encodeProtoBytes(1, denseStructure))
+    ? encodeProtoBytes(1, denseStructure)
     : encodeProtoBytes(1, encodeProtoBytes(2, sparseStructure));
   const metadata: Uint8Array[] = [];
   const chunks: Uint8Array[] = [];
@@ -8822,7 +8936,7 @@ function makePlanarFlatColumnPages(
   if (pcodecSettings !== undefined) {
     const layer = field.nullable ? hasNull ? 3n : 1n : undefined;
     const denseStructure = layer === undefined ? new Uint8Array(0) : encodeProtoUint(1, layer);
-    const structure = encodeProtoBytes(1, encodeProtoBytes(1, denseStructure));
+    const structure = encodeProtoBytes(1, denseStructure);
     const first = encoded[0]!;
     if (!hasNull && first !== null && first.byteLength <= 32 &&
       encoded.every((value) => value !== null && bytesEqual(value, first))) {
@@ -8971,7 +9085,7 @@ function makePlanarFlatColumnPages(
   }
   const layers = field.nullable ? [hasNull ? 3n : 1n] : [];
   const denseStructure = concatBytes(layers.map((layer) => encodeProtoUint(1, layer)));
-  const structure = encodeProtoBytes(1, encodeProtoBytes(1, denseStructure));
+  const structure = encodeProtoBytes(1, denseStructure);
   const first = encoded[0]!;
   const nonNullEncoded = encoded.filter((value): value is Uint8Array => value !== null);
   if (!variable && !hasNull && first !== null && first.byteLength <= 32 &&
@@ -10243,7 +10357,7 @@ function makePlanarPackedStructPage(
       if (validity.buffer !== undefined) structureBuffers.push(validity.buffer);
     } else {
       const denseLayers = hasNullRows ? encodeProtoUint(1, 3n) : new Uint8Array(0);
-      structuralPlane = encodeProtoBytes(1, encodeProtoBytes(1, denseLayers));
+      structuralPlane = encodeProtoBytes(1, denseLayers);
     }
     const levels = definitionBits === 0
       ? []
@@ -12941,7 +13055,7 @@ function makePlanarDenseNestedPage(
   }
 
   const denseLayers = concatBytes(layers.map((layer) => encodeProtoUint(1, BigInt(layer))));
-  const structure = encodeProtoBytes(1, encodeProtoBytes(1, denseLayers));
+  const structure = encodeProtoBytes(1, denseLayers);
   const denseLevels = concatBytes([
     encodeProtoUint(1, BigInt(bitsRepetition)),
     ...(bitsDefinition === 0 ? [] : [encodeProtoUint(2, BigInt(bitsDefinition))]),
@@ -13283,7 +13397,7 @@ function makePlanarDenseChunkedNestedPage(
       BigInt(logicalType === 'bool' ? 1 : primitiveBitWidth(logicalType)),
     ));
   const denseLayers = concatBytes(layers.map((layer) => encodeProtoUint(1, BigInt(layer))));
-  const structure = encodeProtoBytes(1, encodeProtoBytes(1, denseLayers));
+  const structure = encodeProtoBytes(1, denseLayers);
   const visibleCount = events.reduce((total, event) => total + Number(event.visible), 0);
 
   const makePage = (
@@ -13558,7 +13672,7 @@ function makePlanarDenseChunkedFixedSizeListNestedPage(
   const visibleCount = visibleRows.length;
   const validityBufferCount = hasValidityLayers.filter(Boolean).length;
   const denseLayers = concatBytes(layers.map((layer) => encodeProtoUint(1, BigInt(layer))));
-  const structure = encodeProtoBytes(1, encodeProtoBytes(1, denseLayers));
+  const structure = encodeProtoBytes(1, denseLayers);
 
   const makePage = (
     generalCompression?: PlanarGeneralCompressionSettings,
@@ -14091,9 +14205,6 @@ function makePlanarSparseStructuredPage(
   }
 
   const materializedValues = encodedValues.filter((value): value is Uint8Array => value !== null);
-  const fixedLengthVariableByteLength = isVariableWidthType(scalarType)
-    ? planarFixedLengthVariableByteLength(scalarType, materializedValues)
-    : undefined;
   let valuePlane: Uint8Array;
   let valueBuffers: readonly Uint8Array[];
   if (materializedValues.length === 0) {
@@ -14172,20 +14283,6 @@ function makePlanarSparseStructuredPage(
     if (dictionary !== undefined) page = choosePlanarPage(page, dictionary);
   };
 
-  if (fixedLengthVariableByteLength !== undefined) {
-    const fixedDataLength = materializedValues.length * fixedLengthVariableByteLength;
-    if (Number.isSafeInteger(fixedDataLength) && fixedDataLength <= 0xffff_ffff) {
-      page = choosePlanarPage(page, makePage(
-        planarFixedLengthVariableZippedValuePlane(
-          materializedValues.length,
-          scalarType,
-          fixedLengthVariableByteLength,
-        ),
-        [concatBytes(materializedValues)],
-      ));
-    }
-  }
-
   if (isVariableWidthType(scalarType) && materializedValues.length > 0) {
     const fsst = createFsstEncoder(materializedValues);
     if (fsst !== undefined) {
@@ -14216,24 +14313,6 @@ function makePlanarSparseStructuredPage(
           compressionEncoders,
         ),
       ));
-      if (fixedLengthVariableByteLength !== undefined) {
-        page = choosePlanarPage(page, makePage(
-          planarFixedLengthVariableGeneralZippedValuePlane(
-            materializedValues.length,
-            scalarType,
-            fixedLengthVariableByteLength,
-            generalCompression,
-          ),
-          makePlanarVariableBuffers(
-            materializedValues,
-            scalarType,
-            0,
-            undefined,
-            generalCompression,
-            compressionEncoders,
-          ),
-        ));
-      }
     }
   }
 
@@ -14860,7 +14939,7 @@ function preparePrimitiveLanceFileInput(input: WritePrimitiveLanceFileInput): Wr
           input.compressionEncoders,
           path.containers,
         )
-        : makeNestedPrimitiveFullZipPage(rootValue, path));
+        : makeNestedPrimitiveFullZipPage(rootValue, path, input.compressionEncoders));
       let pages = sparsePages;
       if (version.minor === 3) {
         const densePage = makePlanarDenseNestedPage(
@@ -14887,6 +14966,43 @@ function preparePrimitiveLanceFileInput(input: WritePrimitiveLanceFileInput): Wr
       if (root.listMapFields.recursiveMap !== undefined) {
         for (const path of recursiveMapLeafPaths(root.listMapFields.recursiveMap)) {
           const repeatedPath = [...root.listFields!, ...path.repeatedFields];
+          if (path.interleavedContainers !== undefined) {
+            const containers = [...root.listFields!, ...path.interleavedContainers];
+            const sparsePages = inputColumn.values.map((row) => version.minor === 3
+              ? makePlanarSparseStructuredPage(
+                [row],
+                [],
+                path.field,
+                [],
+                [],
+                input.compressionEncoders,
+                containers,
+              )
+              : makeNestedPrimitiveFullZipPage(
+                row,
+                { field: path.field, containers },
+                input.compressionEncoders,
+              ));
+            let pages = sparsePages;
+            if (version.minor === 3 && !containers.some((container) =>
+              container.kind === 'repeated' && container.logicalType === 'map')) {
+              const densePage = makePlanarDenseNestedPage(
+                inputColumn.values,
+                containers,
+                path.field,
+                input.compressionEncoders,
+              );
+              const sparseSize = sparsePages.reduce(
+                (total, page) => total + serializedPlanarPageSize(page),
+                0n,
+              );
+              if (densePage !== undefined && serializedPlanarPageSize(densePage) < sparseSize) {
+                pages = [densePage];
+              }
+            }
+            columnsByLeafId.set(path.field.id, { pages });
+            continue;
+          }
           const projectedRows = inputColumn.values.map((row) => projectListRecursiveMapLeaf(
             row,
             root.listFields!,
@@ -15299,6 +15415,42 @@ function preparePrimitiveLanceFileInput(input: WritePrimitiveLanceFileInput): Wr
       if (root.mapFields.recursiveMap !== undefined) {
         for (const path of recursiveMapLeafPaths(root.mapFields.recursiveMap)) {
           const repeatedPath = [...path.repeatedFields];
+          if (path.interleavedContainers !== undefined) {
+            const containers = path.interleavedContainers;
+            const sparsePages = inputColumn.values.map((row) => version.minor === 3
+              ? makePlanarSparseStructuredPage(
+                [row],
+                [],
+                path.field,
+                [],
+                [],
+                input.compressionEncoders,
+                containers,
+              )
+              : makeNestedPrimitiveFullZipPage(row, {
+                field: path.field,
+                containers,
+              }, input.compressionEncoders));
+            let pages = sparsePages;
+            if (version.minor === 3 && !containers.some((container) =>
+              container.kind === 'repeated' && container.logicalType === 'map')) {
+              const densePage = makePlanarDenseNestedPage(
+                inputColumn.values,
+                containers,
+                path.field,
+                input.compressionEncoders,
+              );
+              const sparseSize = sparsePages.reduce(
+                (total, page) => total + serializedPlanarPageSize(page),
+                0n,
+              );
+              if (densePage !== undefined && serializedPlanarPageSize(densePage) < sparseSize) {
+                pages = [densePage];
+              }
+            }
+            columnsByLeafId.set(path.field.id, { pages });
+            continue;
+          }
           const projectedRows = inputColumn.values.map((row) =>
             projectRecursiveMapLeaf(root.mapFields!.recursiveMap!, row, path.field));
           if (isBlobDescriptorField(path.field)) {
@@ -15859,7 +16011,7 @@ function preparePrimitiveLanceFileInput(input: WritePrimitiveLanceFileInput): Wr
               input.compressionEncoders,
               path.containers,
             )
-            : makeNestedPrimitiveFullZipPage(row, path));
+            : makeNestedPrimitiveFullZipPage(row, path, input.compressionEncoders));
         let selectedPages = pages;
         if (version.minor === 3) {
           const densePage = makePlanarDenseNestedPage(
