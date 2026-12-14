@@ -1,9 +1,12 @@
 import {
   Field as ArrowField,
   List,
+  RecordBatch,
   Schema as ArrowSchema,
+  Struct,
   Table,
   Utf8,
+  makeData,
   vectorFromArray,
   type DataType as ArrowDataType,
   type Vector as ArrowVector,
@@ -148,7 +151,9 @@ function validateSegment(value: string, label: string): string {
 
 function namespaceId(id: readonly string[] | undefined): readonly string[] {
   if (id !== undefined && !Array.isArray(id)) invalidArgument('Namespace identifier must be an array');
-  return (id ?? []).map((segment) => validateSegment(segment, 'Namespace names'));
+  const parts = (id ?? []).map((segment) => validateSegment(segment, 'Namespace names'));
+  if (parts[0] === MANIFEST_DIRECTORY) invalidArgument(`Namespace name ${MANIFEST_DIRECTORY} is reserved`);
+  return parts;
 }
 
 function tableIdentifier(id: readonly string[] | undefined): TableIdentifier {
@@ -156,6 +161,7 @@ function tableIdentifier(id: readonly string[] | undefined): TableIdentifier {
     invalidArgument('A table identifier must contain a table name');
   }
   const parts = id.map((segment) => validateSegment(segment, 'Table and namespace names'));
+  if (parts[0] === MANIFEST_DIRECTORY) invalidArgument(`Table name ${MANIFEST_DIRECTORY} is reserved`);
   return {
     id: parts,
     namespace: parts.slice(0, -1),
@@ -176,6 +182,9 @@ function relativeLocation(value: string): string {
     normalized.split('/').some((segment) => segment.length === 0 || segment === '.' || segment === '..')
   ) {
     invalidArgument('Table location must be a normalized relative path within the catalog root');
+  }
+  if (normalized === MANIFEST_DIRECTORY || normalized.startsWith(MANIFEST_DIRECTORY + '/')) {
+    invalidArgument(`Table location cannot use the reserved ${MANIFEST_DIRECTORY} directory`);
   }
   return normalized;
 }
@@ -327,7 +336,7 @@ function makeManifestTable(
     });
     columns[field.name] = vectorFromArray(values, field.type) as ArrowVector<ArrowDataType>;
   }
-  return new Table(schema, columns);
+  return tableFromColumns(schema, columns, rows.length);
 }
 
 function makeManifestRowTable(
@@ -346,7 +355,28 @@ function makeManifestRowTable(
     }
     columns[field.name] = vectorFromArray([value ?? null], field.type) as ArrowVector<ArrowDataType>;
   }
-  return new Table(schema, columns);
+  return tableFromColumns(schema, columns, 1);
+}
+
+function tableFromColumns(
+  schema: ArrowSchema,
+  columns: Readonly<Record<string, ArrowVector<ArrowDataType>>>,
+  length: number,
+): Table {
+  const children = schema.fields.map((field) => {
+    const vector = columns[field.name];
+    const data = vector?.data[0];
+    if (data === undefined) {
+      throw new LanceError('CORRUPT_FILE', `Directory Catalog cannot build column ${field.name}`);
+    }
+    return data;
+  });
+  return new Table(schema, new RecordBatch(schema, makeData({
+    type: new Struct(schema.fields),
+    length,
+    nullCount: 0,
+    children,
+  })));
 }
 
 function stringColumn(dataset: LanceDataset, name: string): Promise<readonly unknown[]> {

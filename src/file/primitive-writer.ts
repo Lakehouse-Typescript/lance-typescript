@@ -14,6 +14,7 @@ import { compressLanceBuffer, type LanceBufferCompression, type LanceCompression
 import { fixedSizeListItemNullability } from './fixed-size-list.js';
 import type { LanceFileVersion } from './footer.js';
 import { encodePcoFloatFile } from './pco-writer.js';
+import { DEFAULT_MAX_MATERIALIZED_PAGE_ROWS } from './reader.js';
 import {
   isVariableWidthType,
   primitiveBitWidth,
@@ -993,6 +994,21 @@ function assertSchema(
     if (field.parentId !== -1 && !fieldIds.has(field.parentId)) {
       throw new LanceError('INVALID_ARGUMENT', `Field ${field.id} references missing parent ${field.parentId}`);
     }
+    const compressionMode = fieldMetadataText(field, PLANAR_GENERAL_COMPRESSION_METADATA_KEY);
+    if (compressionMode === 'fsst') {
+      if (version.major !== 2 || version.minor < 1) {
+        throw new LanceError('UNSUPPORTED_VERSION', 'FSST writing requires stable Lance file version 2.1 or later');
+      }
+      if (field.kind !== 'leaf' || !isVariableWidthType(field.logicalType)) {
+        throw new LanceError('UNSUPPORTED_FEATURE', 'FSST compression requires a variable-width leaf field');
+      }
+      if (fieldMetadataText(field, PLANAR_GENERAL_COMPRESSION_LEVEL_METADATA_KEY) !== undefined) {
+        throw new LanceError(
+          'INVALID_ARGUMENT',
+          'Field metadata lance-encoding:compression-level requires lz4 or zstd compression',
+        );
+      }
+    }
     if (fieldMetadataText(field, PLANAR_GENERAL_COMPRESSION_METADATA_KEY) === 'pcodec') {
       if (version.major !== 2 || version.minor !== 3) {
         throw new LanceError('UNSUPPORTED_VERSION', 'Pcodec writing requires opt-in Lance file version 2.3');
@@ -1047,7 +1063,8 @@ function assertSchema(
     }
     if (version.major === 2 && version.minor === 3 && field.kind === 'leaf') {
       const usesPcodec = fieldMetadataText(field, PLANAR_GENERAL_COMPRESSION_METADATA_KEY) === 'pcodec';
-      const generalCompression = usesPcodec ? undefined : planarGeneralCompressionSettings(field);
+      const usesFsst = fieldMetadataText(field, PLANAR_GENERAL_COMPRESSION_METADATA_KEY) === 'fsst';
+      const generalCompression = usesPcodec || usesFsst ? undefined : planarGeneralCompressionSettings(field);
       if (generalCompression !== undefined) {
         const hasEncoder = generalCompression.scheme === 'lz4'
           ? compressionEncoders?.lz4 !== undefined
@@ -1112,13 +1129,14 @@ function assertSchema(
             );
           }
           if (!isNullType(itemType)) primitiveByteWidth(itemType);
-          if (version.major === 2 && version.minor === 3) {
-            if (fieldMetadataText(child, PLANAR_GENERAL_COMPRESSION_METADATA_KEY) === 'pcodec') {
-              throw new LanceError(
-                'UNSUPPORTED_FEATURE',
-                'Pcodec cannot encode a Packed Struct FixedSizeList child per value',
-              );
-            }
+          if (version.major === 2 && version.minor === 3 &&
+              fieldMetadataText(child, PLANAR_GENERAL_COMPRESSION_METADATA_KEY) === 'pcodec') {
+            throw new LanceError(
+              'UNSUPPORTED_FEATURE',
+              'Pcodec cannot encode a Packed Struct FixedSizeList child per value',
+            );
+          }
+          if (version.major === 2 && (version.minor === 2 || version.minor === 3)) {
             const generalCompression = planarGeneralCompressionSettings(child);
             if (generalCompression !== undefined) {
               const hasEncoder = generalCompression.scheme === 'lz4'
@@ -1145,6 +1163,19 @@ function assertSchema(
           );
         }
         if (version.major === 2 && version.minor === 3) {
+          const generalCompression = planarGeneralCompressionSettings(child);
+          if (generalCompression !== undefined) {
+            const hasEncoder = generalCompression.scheme === 'lz4'
+              ? compressionEncoders?.lz4 !== undefined
+              : compressionEncoders?.zstd !== undefined;
+            if (!hasEncoder) {
+              throw new LanceError(
+                'UNSUPPORTED_FEATURE',
+                `Writing ${generalCompression.scheme} PackedStruct child values requires a compression encoder`,
+              );
+            }
+          }
+        } else if (version.major === 2 && version.minor === 2 && isVariableWidthType(child.logicalType)) {
           const generalCompression = planarGeneralCompressionSettings(child);
           if (generalCompression !== undefined) {
             const hasEncoder = generalCompression.scheme === 'lz4'
@@ -2630,6 +2661,23 @@ function makeConstantPage(numRows: bigint, value?: Uint8Array): {
   };
 }
 
+function splitConstantPage(page: ReturnType<typeof makeConstantPage>): ReturnType<typeof makeConstantPage>[] {
+  if (page.numRows <= BigInt(DEFAULT_MAX_MATERIALIZED_PAGE_ROWS)) return [page];
+  if (page.buffers.length !== 0) {
+    throw new LanceError('INTERNAL_ERROR', 'Only bufferless constant pages can be split without re-encoding');
+  }
+  const pages: ReturnType<typeof makeConstantPage>[] = [];
+  let remainingRows = page.numRows;
+  while (remainingRows > 0n) {
+    const numRows = remainingRows > BigInt(DEFAULT_MAX_MATERIALIZED_PAGE_ROWS)
+      ? BigInt(DEFAULT_MAX_MATERIALIZED_PAGE_ROWS)
+      : remainingRows;
+    pages.push({ ...page, numRows });
+    remainingRows -= numRows;
+  }
+  return pages;
+}
+
 function makeConstantPageWithDefinitionLevels(
   numRows: bigint,
   layers: readonly number[],
@@ -2660,6 +2708,18 @@ function makeConstantPageWithDefinitionLevels(
     encoding: encodeProtoBytes(2, constant),
     buffers: [definitionValues],
   };
+}
+
+function makeConstantPagesWithDefinitionLevels(
+  layers: readonly number[],
+  definitions: readonly number[],
+): ReturnType<typeof makeConstantPage>[] {
+  const pages: ReturnType<typeof makeConstantPage>[] = [];
+  for (let start = 0; start < definitions.length; start += DEFAULT_MAX_MATERIALIZED_PAGE_ROWS) {
+    const pageDefinitions = definitions.slice(start, start + DEFAULT_MAX_MATERIALIZED_PAGE_ROWS);
+    pages.push(makeConstantPageWithDefinitionLevels(BigInt(pageDefinitions.length), layers, pageDefinitions));
+  }
+  return pages;
 }
 
 function maxChunkItems(bitWidth: number, hasDefinition: boolean): number {
@@ -3636,8 +3696,9 @@ function encodeVariableMiniBlockPage(
 
   const offsetFlat = encodeProtoUint(1, BigInt(offsetBits));
   const variable = encodeProtoBytes(1, encodeProtoBytes(1, offsetFlat));
-  const compression = fsst === undefined ? variable : fsstCompressiveEncoding(fsst, variable);
-  const valueCompression = encodeProtoBytes(2, compression);
+  const valueCompression = fsst === undefined
+    ? encodeProtoBytes(2, variable)
+    : fsstCompressiveEncoding(fsst, encodeProtoBytes(2, variable));
   const definitionEncoding = encodeProtoBytes(1, encodeProtoUint(1, 16n));
   const layers = structuralLayers ?? [hasDefinition ? 3 : 1];
   const miniBlock = concatBytes([
@@ -3919,7 +3980,7 @@ function encodeVariableDictionaryMiniBlockPage(
     for (const offsetCandidate of makeOffsetCandidates(entries)) {
       const dictionaryBuffer = makeDictionaryBuffer(entries, offsetCandidate.bytes);
       if (dictionaryBuffer === undefined) continue;
-      const variableDictionary = encodeProtoBytes(1, offsetCandidate.encoding);
+      const variableDictionary = encodeProtoBytes(2, encodeProtoBytes(1, offsetCandidate.encoding));
       const dictionaryEncoding = fsst === undefined
         ? variableDictionary
         : fsstCompressiveEncoding(fsst, variableDictionary);
@@ -4056,8 +4117,9 @@ function makeVariableFullZipPage(
 
   const offsetFlat = encodeProtoUint(1, BigInt(offsetBits));
   const variable = encodeProtoBytes(1, encodeProtoBytes(1, offsetFlat));
-  const compression = fsst === undefined ? variable : fsstCompressiveEncoding(fsst, variable);
-  const valueCompression = encodeProtoBytes(2, compression);
+  const valueCompression = fsst === undefined
+    ? encodeProtoBytes(2, variable)
+    : fsstCompressiveEncoding(fsst, encodeProtoBytes(2, variable));
   const fullZip = concatBytes([
     ...(definitionBits > 0 ? [encodeProtoUint(2, BigInt(definitionBits))] : []),
     encodeProtoUint(4, BigInt(offsetBits)),
@@ -4130,8 +4192,10 @@ function encodeListValueBuffer(
     }
     const flat = encodeProtoUint(1, BigInt(offsetBits));
     const variable = encodeProtoBytes(1, encodeProtoBytes(1, flat));
-    const compression = fsst === undefined ? variable : fsstCompressiveEncoding(fsst, variable);
-    return { bytes, encoding: encodeProtoBytes(2, compression) };
+    const encoding = fsst === undefined
+      ? encodeProtoBytes(2, variable)
+      : fsstCompressiveEncoding(fsst, encodeProtoBytes(2, variable));
+    return { bytes, encoding };
   }
 
   const bitWidth = primitiveBitWidth(logicalType);
@@ -7593,6 +7657,15 @@ function planarGeneralCompressionSettings(
 ): PlanarGeneralCompressionSettings | undefined {
   const value = fieldMetadataText(field, PLANAR_GENERAL_COMPRESSION_METADATA_KEY);
   const encodedLevel = fieldMetadataText(field, PLANAR_GENERAL_COMPRESSION_LEVEL_METADATA_KEY);
+  if (value === 'fsst') {
+    if (encodedLevel !== undefined) {
+      throw new LanceError(
+        'INVALID_ARGUMENT',
+        'Field metadata lance-encoding:compression-level requires lz4 or zstd compression',
+      );
+    }
+    return undefined;
+  }
   if (value === undefined || value === 'none') {
     if (encodedLevel !== undefined) {
       throw new LanceError(
@@ -7615,6 +7688,12 @@ function planarGeneralCompressionSettings(
   const level = Number(encodedLevel);
   if (!Number.isSafeInteger(level)) {
     throw new LanceError('INVALID_ARGUMENT', 'Compression level must fit a safe integer');
+  }
+  if (value === 'lz4') {
+    throw new LanceError('INVALID_ARGUMENT', 'LZ4 does not support compression levels');
+  }
+  if (level < -131_072 || level > 22) {
+    throw new LanceError('INVALID_ARGUMENT', 'Zstandard compression level must be between -131072 and 22');
   }
   return { scheme: value, level };
 }
@@ -7671,6 +7750,12 @@ function planarDictionaryValuesCompressionSettings(
   const level = Number(encodedLevel);
   if (!Number.isSafeInteger(level)) {
     throw new LanceError('INVALID_ARGUMENT', 'Dictionary value compression level must fit a safe integer');
+  }
+  if (value === 'lz4') {
+    throw new LanceError('INVALID_ARGUMENT', 'LZ4 dictionary value compression does not support a level');
+  }
+  if (level < -131_072 || level > 22) {
+    throw new LanceError('INVALID_ARGUMENT', 'Zstandard dictionary value compression level must be between -131072 and 22');
   }
   return { scheme: value, level };
 }
@@ -8905,13 +8990,13 @@ function makePlanarFlatColumnPages(
     const structure = encodeProtoBytes(1, encodeProtoBytes(1, new Uint8Array(0)));
     const valuePlane = encodeProtoBytes(2, encodeProtoBytes(4, new Uint8Array(0)));
     return {
-      pages: [{
+      pages: splitConstantPage({
         numRows: BigInt(values.length),
         priority: 0n,
         typeUrl: PLANAR_LAYOUT_TYPE,
         encoding: concatBytes([structure, valuePlane]),
         buffers: [],
-      }],
+      }),
     };
   }
   const hasNullValue = values.some((value) => value === null);
@@ -8942,13 +9027,13 @@ function makePlanarFlatColumnPages(
       encoded.every((value) => value !== null && bytesEqual(value, first))) {
       const valuePlane = encodeProtoBytes(3, encodeProtoBytes(1, first));
       return {
-        pages: [{
+        pages: splitConstantPage({
           numRows: rows,
           priority: 0n,
           typeUrl: PLANAR_LAYOUT_TYPE,
           encoding: concatBytes([encodeProtoBytes(1, structure), encodeProtoBytes(2, valuePlane)]),
           buffers: [],
-        }],
+        }),
       };
     }
     const flatChunked = makePlanarChunkedPrimitivePage(field, encoded);
@@ -9093,13 +9178,13 @@ function makePlanarFlatColumnPages(
     const constant = encodeProtoBytes(1, first);
     const valuePlane = encodeProtoBytes(3, constant);
     return {
-      pages: [{
+      pages: splitConstantPage({
         numRows: rows,
         priority: 0n,
         typeUrl: PLANAR_LAYOUT_TYPE,
         encoding: concatBytes([encodeProtoBytes(1, structure), encodeProtoBytes(2, valuePlane)]),
         buffers: [],
-      }],
+      }),
     };
   }
 
@@ -9305,11 +9390,16 @@ const MAX_INLINE_CONSTANT_BYTES = 256;
 const MAX_FIXED_RANGE_BYTES = 64;
 const MIN_FULL_ZIP_GENERAL_COMPRESSION_BYTES = 32 * 1024;
 
+type FullZipPackedStructCompression =
+  | { readonly kind: 'fsst'; readonly encoder: FsstEncoder }
+  | { readonly kind: 'general'; readonly settings: PlanarGeneralCompressionSettings };
+
 interface FullZipPackedStructFieldWrite {
   readonly field: LanceFieldDescriptor;
   readonly kind: 'fixed' | 'variable';
   readonly bits: number;
   readonly valueEncoding: Uint8Array;
+  readonly compression?: FullZipPackedStructCompression;
   readonly children?: readonly FullZipPackedStructFieldWrite[];
   readonly fixedSizeList?: {
     readonly dimensions: readonly number[];
@@ -9328,6 +9418,7 @@ function packedStructFullZipFieldDescriptor(field: FullZipPackedStructFieldWrite
 
 function fullZipPackedStructFixedSizeListWrite(
   field: LanceFieldDescriptor,
+  generalCompression?: PlanarGeneralCompressionSettings,
 ): FullZipPackedStructFieldWrite {
   const { dimensions, itemType } = fixedSizeListShape(field.logicalType);
   if (isVariableWidthType(itemType)) {
@@ -9367,11 +9458,17 @@ function fullZipPackedStructFixedSizeListWrite(
   const leafEncoding = isNullType(itemType)
     ? encodeProtoBytes(3, new Uint8Array(0))
     : encodeProtoBytes(1, encodeProtoUint(1, BigInt(primitiveBitWidth(itemType))));
+  const fixedSizeListEncoding = stableFixedSizeListCompression(dimensions, hasValidityByLayer, leafEncoding);
   return {
     field,
-    kind: 'fixed',
-    bits,
-    valueEncoding: stableFixedSizeListCompression(dimensions, hasValidityByLayer, leafEncoding),
+    kind: generalCompression === undefined ? 'fixed' : 'variable',
+    bits: generalCompression === undefined ? bits : 32,
+    valueEncoding: generalCompression === undefined
+      ? fixedSizeListEncoding
+      : planarGeneralCompressionEncoding(generalCompression.scheme, fixedSizeListEncoding),
+    ...(generalCompression === undefined
+      ? {}
+      : { compression: { kind: 'general' as const, settings: generalCompression } }),
     fixedSizeList: { dimensions, itemType, hasValidityByLayer, rowBytes },
   };
 }
@@ -9380,13 +9477,14 @@ function fullZipPackedStructFieldWrite(
   field: LanceFieldDescriptor,
   childrenByParent: ReadonlyMap<number, readonly LanceFieldDescriptor[]>,
   depth = 0,
+  compressionByField: ReadonlyMap<number, FullZipPackedStructCompression> = new Map(),
 ): FullZipPackedStructFieldWrite {
   if (depth > 32) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Packed Struct nesting exceeds the supported depth');
   }
   if (field.kind === 'parent' && field.logicalType === 'struct') {
     const children = (childrenByParent.get(field.id) ?? []).map((child) =>
-      fullZipPackedStructFieldWrite(child, childrenByParent, depth + 1));
+      fullZipPackedStructFieldWrite(child, childrenByParent, depth + 1, compressionByField));
     if (children.length === 0) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Packed Struct writing requires at least one child field');
     }
@@ -9404,7 +9502,11 @@ function fullZipPackedStructFieldWrite(
     };
   }
   if (field.kind === 'leaf' && fixedSizeListType(field.logicalType) !== undefined) {
-    return fullZipPackedStructFixedSizeListWrite(field);
+    const compression = compressionByField.get(field.id);
+    if (compression?.kind === 'fsst') {
+      throw new LanceError('INTERNAL_ERROR', 'FSST cannot encode a PackedStruct FixedSizeList child');
+    }
+    return fullZipPackedStructFixedSizeListWrite(field, compression?.settings);
   }
   if (field.kind !== 'leaf') {
     throw new LanceError('UNSUPPORTED_FEATURE', `Packed Struct child ${field.id} must be a primitive or Struct`);
@@ -9416,7 +9518,19 @@ function fullZipPackedStructFieldWrite(
   const valueEncoding = variable
     ? encodeProtoBytes(2, encodeProtoBytes(1, encodeProtoUint(1, BigInt(bits))))
     : encodeProtoBytes(1, encodeProtoUint(1, BigInt(bits)));
-  return { field, kind: variable ? 'variable' : 'fixed', bits, valueEncoding };
+  const compression = variable ? compressionByField.get(field.id) : undefined;
+  const compressedEncoding = compression?.kind === 'fsst'
+    ? fsstCompressiveEncoding(compression.encoder, valueEncoding)
+    : compression?.kind === 'general'
+      ? planarGeneralCompressionEncoding(compression.settings.scheme, valueEncoding)
+      : valueEncoding;
+  return {
+    field,
+    kind: variable ? 'variable' : 'fixed',
+    bits,
+    valueEncoding: compressedEncoding,
+    ...(compression === undefined ? {} : { compression }),
+  };
 }
 
 function encodeFullZipPackedFixedSizeListValue(
@@ -9469,6 +9583,8 @@ function encodeFullZipPackedStructRow(
   fields: readonly FullZipPackedStructFieldWrite[],
   row: Readonly<Record<string, unknown>>,
   depth = 0,
+  compressionEncoders?: LanceCompressionEncoders,
+  compressionValuesByField?: Map<number, Uint8Array[]>,
 ): Uint8Array {
   if (depth > 32) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Packed Struct nesting exceeds the supported depth');
@@ -9488,9 +9604,28 @@ function encodeFullZipPackedStructRow(
       if (!isStructRecord(value) || descriptor.children === undefined) {
         throw new LanceError('INVALID_ARGUMENT', `Packed Struct child ${field.name} must be a non-null Struct`);
       }
-      encoded = encodeFullZipPackedStructRow(descriptor.children, value, depth + 1);
+      encoded = encodeFullZipPackedStructRow(
+        descriptor.children,
+        value,
+        depth + 1,
+        compressionEncoders,
+        compressionValuesByField,
+      );
     } else if (descriptor.fixedSizeList !== undefined) {
       encoded = encodeFullZipPackedFixedSizeListValue(field, value, descriptor.fixedSizeList);
+      if (compressionValuesByField !== undefined) {
+        const values = compressionValuesByField.get(field.id) ?? [];
+        values.push(encoded);
+        compressionValuesByField.set(field.id, values);
+      }
+      if (descriptor.compression?.kind === 'general') {
+        encoded = compressLanceBuffer(
+          compressionEncoders,
+          descriptor.compression.settings.scheme,
+          encoded,
+          descriptor.compression.settings.level,
+        );
+      }
     } else if (field.kind === 'leaf') {
       if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'bigint' &&
           typeof value !== 'boolean' && !(value instanceof Uint8Array)) {
@@ -9499,6 +9634,23 @@ function encodeFullZipPackedStructRow(
       encoded = isVariableWidthType(field.logicalType)
         ? encodeVariableScalar(value as LancePrimitiveValue, field.logicalType)
         : encodeScalar(value as LancePrimitiveValue, field.logicalType);
+      if (isVariableWidthType(field.logicalType)) {
+        if (compressionValuesByField !== undefined) {
+          const values = compressionValuesByField.get(field.id) ?? [];
+          values.push(encoded);
+          compressionValuesByField.set(field.id, values);
+        }
+        if (descriptor.compression?.kind === 'fsst') {
+          encoded = descriptor.compression.encoder.encode(encoded);
+        } else if (descriptor.compression?.kind === 'general') {
+          encoded = compressLanceBuffer(
+            compressionEncoders,
+            descriptor.compression.settings.scheme,
+            encoded,
+            descriptor.compression.settings.level,
+          );
+        }
+      }
     } else {
       throw new LanceError('UNSUPPORTED_FEATURE', `Packed Struct child ${field.id} must be a primitive, FixedSizeList, or Struct`);
     }
@@ -9525,6 +9677,8 @@ function makeFullZipPackedStructPage(
     readonly layers?: readonly LanceRepDefLayer[];
     readonly numRows?: bigint;
   } = {},
+  compressionEncoders?: LanceCompressionEncoders,
+  compressionByField?: ReadonlyMap<number, FullZipPackedStructCompression>,
 ): LanceColumnWriteInputShape {
   if (rows.length === 0) return { pages: [] };
   const children = schemaFields.filter((field) => field.parentId === root.id);
@@ -9538,7 +9692,12 @@ function makeFullZipPackedStructPage(
     siblings.push(field);
     childrenByParent.set(field.parentId, siblings);
   }
-  const fieldWrites = children.map((field) => fullZipPackedStructFieldWrite(field, childrenByParent));
+  const fieldWrites = children.map((field) => fullZipPackedStructFieldWrite(
+    field,
+    childrenByParent,
+    0,
+    compressionByField,
+  ));
 
   const layers = options.layers ?? [root.nullable ? 3 : 1];
   const definitions = options.definitions ?? rows.map((row) => row === null ? 1 : 0);
@@ -9570,6 +9729,9 @@ function makeFullZipPackedStructPage(
     .reduce((sum, layer) => sum + (layer === 3 ? 1 : 0), 0);
   const numRows = options.numRows ?? BigInt(rows.length);
   const encodedRows: Array<Uint8Array | undefined> = new Array(rows.length);
+  const compressionValuesByField = compressionByField === undefined
+    ? new Map<number, Uint8Array[]>()
+    : undefined;
   for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
     const definition = definitions[rowIndex]!;
     const repetition = repetitions[rowIndex]!;
@@ -9590,7 +9752,13 @@ function makeFullZipPackedStructPage(
     if (!isStructRecord(value)) {
       throw new LanceError('INVALID_ARGUMENT', `Packed Struct row ${rowIndex} must be a Struct`);
     }
-    encodedRows[rowIndex] = encodeFullZipPackedStructRow(fieldWrites, value);
+    encodedRows[rowIndex] = encodeFullZipPackedStructRow(
+      fieldWrites,
+      value,
+      0,
+      compressionEncoders,
+      compressionValuesByField,
+    );
   }
   const visibleCount = definitions.reduce(
     (count, definition) => count + Number(definition <= maxVisibleDefinition),
@@ -9659,7 +9827,7 @@ function makeFullZipPackedStructPage(
     encodeProtoBytes(7, valueEncoding),
     ...layers.map((layer) => encodeProtoUint(8, BigInt(layer))),
   ]);
-  return {
+  const result: LanceColumnWriteInputShape = {
     pages: [{
       numRows,
       priority: 0n,
@@ -9668,6 +9836,84 @@ function makeFullZipPackedStructPage(
       buffers: [data, rowIndex],
     }],
   };
+  if (compressionByField !== undefined) return result;
+
+  const compressibleWrites: FullZipPackedStructFieldWrite[] = [];
+  const collectCompressibleWrites = (fields: readonly FullZipPackedStructFieldWrite[]): void => {
+    for (const field of fields) {
+      if (field.fixedSizeList !== undefined ||
+          field.field.kind === 'leaf' && isVariableWidthType(field.field.logicalType)) {
+        compressibleWrites.push(field);
+      }
+      if (field.children !== undefined) collectCompressibleWrites(field.children);
+    }
+  };
+  collectCompressibleWrites(fieldWrites);
+
+  const pageSize = (page: LanceColumnWriteInputShape): number =>
+    encodedMiniBlockPageSize(page.pages[0]!, Number(numRows));
+  let bestPage = result;
+  let bestPageSize = pageSize(bestPage);
+  let selectedCompression = new Map<number, FullZipPackedStructCompression>();
+  for (const fieldWrite of compressibleWrites) {
+    const values = compressionValuesByField!.get(fieldWrite.field.id) ?? [];
+    const isVariableScalar = fieldWrite.fixedSizeList === undefined;
+    const compressionMode = isVariableScalar
+      ? fieldMetadataText(fieldWrite.field, PLANAR_GENERAL_COMPRESSION_METADATA_KEY)
+      : undefined;
+    const compressionCandidates: FullZipPackedStructCompression[] = [];
+    if (isVariableScalar && (compressionMode === undefined || compressionMode === 'fsst')) {
+      const fsst = createFsstEncoder(values);
+      if (fsst !== undefined) compressionCandidates.push({ kind: 'fsst', encoder: fsst });
+    }
+    if (!isVariableScalar || compressionMode !== 'fsst') {
+      compressionCandidates.push(...planarGeneralCompressionCandidates(
+        fieldWrite.field,
+        values,
+        compressionEncoders,
+      ).map((settings) => ({ kind: 'general' as const, settings })));
+    }
+    let fieldBestPage = bestPage;
+    let fieldBestPageSize = bestPageSize;
+    let fieldBestCompression: FullZipPackedStructCompression | undefined;
+    for (const candidateCompressionMode of compressionCandidates) {
+      if (candidateCompressionMode.kind === 'general') {
+        const settings = candidateCompressionMode.settings;
+        const encoder = settings.scheme === 'lz4'
+          ? compressionEncoders?.lz4
+          : compressionEncoders?.zstd;
+        if (encoder === undefined) {
+          throw new LanceError(
+            'UNSUPPORTED_FEATURE',
+            `Writing ${settings.scheme} PackedStruct child values requires a compression encoder`,
+          );
+        }
+      }
+      const candidateCompression = new Map(selectedCompression);
+      candidateCompression.set(fieldWrite.field.id, candidateCompressionMode);
+      const candidatePage = makeFullZipPackedStructPage(
+        root,
+        schemaFields,
+        rows,
+        options,
+        compressionEncoders,
+        candidateCompression,
+      );
+      const candidatePageSize = pageSize(candidatePage);
+      if (candidatePageSize < fieldBestPageSize) {
+        fieldBestPage = candidatePage;
+        fieldBestPageSize = candidatePageSize;
+        fieldBestCompression = candidateCompressionMode;
+      }
+    }
+    if (fieldBestCompression !== undefined) {
+      selectedCompression = new Map(selectedCompression);
+      selectedCompression.set(fieldWrite.field.id, fieldBestCompression);
+      bestPage = fieldBestPage;
+      bestPageSize = fieldBestPageSize;
+    }
+  }
+  return bestPage;
 }
 
 interface PlanarPackedStructFieldWrite {
@@ -10303,33 +10549,27 @@ function makePlanarPackedStructPage(
     generalCompressionByField: ReadonlyMap<number, PlanarGeneralCompressionSettings>,
     fixedSizeListCodecByField: ReadonlyMap<number, string> = new Map(),
   ): PlanarPackedStructRowWrite => {
-    let packed = makePlanarPackedStructRows(
+    const makeRows = (allowFixedRange: boolean): PlanarPackedStructRowWrite => makePlanarPackedStructRows(
       root,
       fields,
       visibleRows,
       childrenByParent,
-      true,
+      allowFixedRange,
       enableFsst,
       generalCompressionByField,
       fixedSizeListCodecByField,
       compressionEncoders,
       generalValuesCache,
     );
-    if (packed.hasVariableLengthFields) {
-      packed = makePlanarPackedStructRows(
-        root,
-        fields,
-        visibleRows,
-        childrenByParent,
-        false,
-        enableFsst,
-        generalCompressionByField,
-        fixedSizeListCodecByField,
-        compressionEncoders,
-        generalValuesCache,
-      );
-    }
-    return packed;
+    const withFixedRanges = makeRows(true);
+    const containsFixedRange = (packedFields: readonly PlanarPackedStructFieldWrite[]): boolean =>
+      packedFields.some((packedField) => packedField.children === undefined
+        ? packedField.field.kind === 'leaf' && isVariableWidthType(packedField.field.logicalType) &&
+          packedField.kind === 'fixed' && packedField.bits > 0
+        : containsFixedRange(packedField.children));
+    return withFixedRanges.hasVariableLengthFields && containsFixedRange(withFixedRanges.fields)
+      ? makeRows(false)
+      : withFixedRanges;
   };
   const emptyGeneralCompression = new Map<number, PlanarGeneralCompressionSettings>();
   const plainPacked = makePacked(false, emptyGeneralCompression);
@@ -11024,6 +11264,16 @@ function encodePlanarFixedSizeListCompression(
   return values;
 }
 
+function planarPcodecCompression(
+  dimensions: readonly number[],
+  scalarBits: 16 | 32 | 64,
+): Uint8Array {
+  return encodeProtoBytes(18, encodeProtoBytes(
+    1,
+    encodePlanarFixedSizeListCompression(dimensions, scalarBits),
+  ));
+}
+
 function planarTensorScalarValues(
   rows: readonly Uint8Array[],
   widthBits: number,
@@ -11237,6 +11487,7 @@ function makePlanarSparseTensorZippedPage(
   valueCompression: Uint8Array,
   generalCompression?: PlanarGeneralCompressionSettings,
   compressionEncoders?: LanceCompressionEncoders,
+  variableFrameAddressing = false,
 ): ReturnType<typeof makeConstantPage> {
   const valid = rows.map((row) => row !== null);
   if (valid.some((isValid) => !isValid) && !field.nullable) {
@@ -11271,7 +11522,7 @@ function makePlanarSparseTensorZippedPage(
   const compression = generalCompression === undefined
     ? valueCompression
     : planarGeneralCompressionEncoding(generalCompression.scheme, valueCompression);
-  if (generalCompression === undefined) {
+  if (generalCompression === undefined && !variableFrameAddressing) {
     const frameLength = valueFrames[0]?.byteLength ?? Number(rawFrameBytes);
     if (!Number.isSafeInteger(frameLength) || frameLength <= 0 || frameLength * 8 > 0xffff_ffff ||
       valueFrames.some((frame) => frame.byteLength !== frameLength)) {
@@ -12338,6 +12589,7 @@ function makePlanarFixedSizeListPage(
       leafCodec: Uint8Array,
       allowGeneral = true,
       allowDirect = true,
+      allowVariableAddressing = false,
     ): void => {
       const frameLength = frameRows[0]?.byteLength ?? 0;
       const fixedFrameLength = frameRows.every((frame) => frame.byteLength === frameLength);
@@ -12368,6 +12620,19 @@ function makePlanarFixedSizeListPage(
           compression,
           generalCompression,
           compressionEncoders,
+        ));
+      }
+      if (allowVariableAddressing && frameRows.every((frame) => frame.byteLength <= 0xffff_ffff)) {
+        best = choosePlanarPage(best, makePlanarSparseTensorZippedPage(
+          rows,
+          field,
+          dimensions,
+          scalarType,
+          frameRows,
+          compression,
+          undefined,
+          undefined,
+          true,
         ));
       }
     };
@@ -12454,7 +12719,7 @@ function makePlanarFixedSizeListPage(
             shifted.trailingZeroBits,
           ),
         ]));
-        considerChildValidityCodec(shiftedRows, shiftedLeaf, false);
+        considerChildValidityCodec(shiftedRows, shiftedLeaf, false, false, true);
       }
     }
 
@@ -12545,6 +12810,7 @@ function makePlanarFixedSizeListPage(
     leafCodec: Uint8Array,
     allowGeneral: boolean = true,
     allowDirect: boolean = true,
+    allowVariableAddressing: boolean = false,
   ): void => {
     const directFrameLength = frameRows[0]?.byteLength ?? Number(
       scalarType === 'bool'
@@ -12577,6 +12843,20 @@ function makePlanarFixedSizeListPage(
         compressionEncoders,
       );
       best = choosePlanarPage(best, generalCandidate);
+    }
+    if (allowVariableAddressing) {
+      const offsetCandidate = makePlanarSparseTensorZippedPage(
+        rows,
+        field,
+        dimensions,
+        scalarType,
+        frameRows,
+        valueCompression,
+        undefined,
+        undefined,
+        true,
+      );
+      best = choosePlanarPage(best, offsetCandidate);
     }
   };
 
@@ -12645,7 +12925,7 @@ function makePlanarFixedSizeListPage(
         encodeProtoUint(2, BigInt(shifted.packedBits)),
         encodeProtoUint(3, BigInt(shifted.trailingZeroBits)),
       ]));
-      consider(shiftedRows, shiftedLeaf, false);
+      consider(shiftedRows, shiftedLeaf, false, false, true);
     }
   }
 
@@ -13142,6 +13422,47 @@ function makePlanarDenseNestedPage(
   let bestPage = makePage(flatCompression, bitsPerValue, bitsPerOffset, encodeRawFrame);
   if (bestPage === undefined) return undefined;
 
+  if (fixedSizeListDimensions.length > 0 && [16, 32, 64].includes(scalarBits)) {
+    const widthBits = scalarBits as 16 | 32 | 64;
+    const scalarValues = planarTensorScalarValues(
+      fixedSizeListRows.map((row) => row.leafValues),
+      widthBits,
+    );
+    const shifted = planarTensorShiftedBitpackingParameters(scalarValues, widthBits);
+    if (shifted !== undefined) {
+      const shiftedLeaf = encodeProtoBytes(20, concatBytes([
+        encodeProtoUint(1, BigInt(widthBits)),
+        encodeProtoUint(2, BigInt(shifted.packedBits)),
+        encodeProtoUint(3, BigInt(shifted.trailingZeroBits)),
+      ]));
+      const shiftedCompression = encodePlanarFixedSizeListCompression(
+        fixedSizeListDimensions,
+        scalarBits,
+        shiftedLeaf,
+        fixedSizeListHasValidity,
+      );
+      const shiftedPage = makePage(
+        shiftedCompression,
+        undefined,
+        32,
+        (event) => {
+          if (!event.valid) return undefined;
+          const row = event.fixedSizeListRow!;
+          return concatBytes([
+            ...row.validityBuffers.filter((_, index) => fixedSizeListHasValidity[index]),
+            encodePlanarTensorShiftedBitpackedRow(
+              row.leafValues,
+              widthBits,
+              shifted.packedBits,
+              shifted.trailingZeroBits,
+            ),
+          ]);
+        },
+      );
+      bestPage = choosePlanarPage(bestPage, shiftedPage);
+    }
+  }
+
   if (variable && rawFrames.length > 0) {
     const offsetBits = variableOffsetBits(scalarType);
     const variableEncoding = encodeProtoBytes(1, encodeProtoBytes(
@@ -13404,6 +13725,7 @@ function makePlanarDenseChunkedNestedPage(
     valueCompression: Uint8Array,
     transform: (value: Uint8Array) => Uint8Array,
     generalCompression?: PlanarGeneralCompressionSettings,
+    pcodecSettings?: { readonly width: 16 | 32 | 64; readonly compressionLevel: number },
   ): ReturnType<typeof makeConstantPage> | undefined => {
     const chunkMetadata: Uint8Array[] = [];
     const chunks: Uint8Array[] = [];
@@ -13415,14 +13737,22 @@ function makePlanarDenseChunkedNestedPage(
         .filter((event) => event.visible)
         .map((event) => event.value === null ? null : transform(event.value));
       const flatValueBuffer = planarChunkedValueBuffer(chunkValues, logicalType);
-      const valueBuffer = generalCompression === undefined
-        ? flatValueBuffer
-        : compressLanceBuffer(
-          compressionEncoders,
-          generalCompression.scheme,
+      const valueBuffer = pcodecSettings !== undefined
+        ? encodePcoFloatFile(
           flatValueBuffer,
-          generalCompression.level,
-        );
+          pcodecSettings.width,
+          chunkValues.length,
+          1,
+          pcodecSettings.compressionLevel,
+        )
+        : generalCompression === undefined
+          ? flatValueBuffer
+          : compressLanceBuffer(
+            compressionEncoders,
+            generalCompression.scheme,
+            flatValueBuffer,
+            generalCompression.level,
+          );
       if (valueBuffer.byteLength > 0xffff_ffff) return undefined;
 
       const repetition = hasRepetition ? new Uint8Array(chunkEvents.length * 2) : undefined;
@@ -13527,6 +13857,17 @@ function makePlanarDenseChunkedNestedPage(
       const generalPage = makePage(flatCompression, (value) => value, generalCompression);
       if (generalPage !== undefined) bestPage = choosePlanarPage(bestPage, generalPage);
     }
+  }
+  const pcodecSettings = planarPcodecSettings(field, logicalType);
+  if (pcodecSettings !== undefined && visibleCount > 0 &&
+      ranges.every((range) => range.visibleCount > 0)) {
+    const pcodecPage = makePage(
+      planarPcodecCompression([], pcodecSettings.width),
+      (value) => value,
+      undefined,
+      pcodecSettings,
+    );
+    if (pcodecPage !== undefined) bestPage = choosePlanarPage(bestPage, pcodecPage);
   }
   return bestPage;
 }
@@ -13654,6 +13995,7 @@ function makePlanarDenseChunkedFixedSizeListNestedPage(
 
   const hasValidityLayers = dimensions.map((_, layerIndex) =>
     visibleRows.some((row) => row?.validity[layerIndex]!.some((valid) => !valid) ?? false));
+  const pcodecSettings = planarPcodecSettings(field, logicalType);
   const fixedSizeListShape = { dimensions, hasValidityLayers };
   const hasRepetition = layers.some((layer) => layer === 2 || layer === 4 || layer === 5 || layer === 6);
   const hasDefinition = layers.some((layer) => layer === 3 || layer === 4 || layer === 5 || layer === 6);
@@ -13676,16 +14018,20 @@ function makePlanarDenseChunkedFixedSizeListNestedPage(
 
   const makePage = (
     generalCompression?: PlanarGeneralCompressionSettings,
+    usePcodec = false,
   ): ReturnType<typeof makeConstantPage> | undefined => {
+    if (usePcodec && (pcodecSettings === undefined || hasValidityLayers.some(Boolean))) return undefined;
     const leafCompression = generalCompression === undefined
       ? flatLeafCompression
       : planarGeneralCompressionEncoding(generalCompression.scheme, flatLeafCompression);
-    const valueCompression = encodePlanarFixedSizeListCompression(
-      dimensions,
-      scalarBits,
-      leafCompression,
-      hasValidityLayers,
-    );
+    const valueCompression = usePcodec
+      ? planarPcodecCompression(dimensions, pcodecSettings!.width)
+      : encodePlanarFixedSizeListCompression(
+        dimensions,
+        scalarBits,
+        leafCompression,
+        hasValidityLayers,
+      );
     const chunkMetadata: Uint8Array[] = [];
     const chunks: Uint8Array[] = [];
     let totalItems = 0;
@@ -13712,14 +14058,22 @@ function makePlanarDenseChunkedFixedSizeListNestedPage(
         scalarCountPerRow,
       );
       if (rawLeafBuffer === undefined) return undefined;
-      const leafBuffer = generalCompression === undefined
-        ? rawLeafBuffer
-        : compressLanceBuffer(
-          compressionEncoders,
-          generalCompression.scheme,
+      const leafBuffer = usePcodec
+        ? encodePcoFloatFile(
           rawLeafBuffer,
-          generalCompression.level,
-        );
+          pcodecSettings!.width,
+          chunkRows.length,
+          scalarCountPerRow,
+          pcodecSettings!.compressionLevel,
+        )
+        : generalCompression === undefined
+          ? rawLeafBuffer
+          : compressLanceBuffer(
+            compressionEncoders,
+            generalCompression.scheme,
+            rawLeafBuffer,
+            generalCompression.level,
+          );
       valueBuffers.push(leafBuffer);
       if (valueBuffers.length !== validityBufferCount + 1 ||
           valueBuffers.some((buffer) => buffer.byteLength > 0xffff_ffff)) return undefined;
@@ -13816,6 +14170,11 @@ function makePlanarDenseChunkedFixedSizeListNestedPage(
   )) {
     const compressed = makePage(generalCompression);
     if (compressed !== undefined) bestPage = choosePlanarPage(bestPage, compressed);
+  }
+  if (pcodecSettings !== undefined && visibleCount > 0 &&
+      ranges.every((range) => range.visibleCount > 0)) {
+    const pcodec = makePage(undefined, true);
+    if (pcodec !== undefined) bestPage = choosePlanarPage(bestPage, pcodec);
   }
   return bestPage;
 }
@@ -14608,7 +14967,7 @@ function makeFlatColumnPages(
     if (values.some((value) => value !== null)) {
       throw new LanceError('INVALID_ARGUMENT', 'Null fields can contain only null values');
     }
-    return { pages: [makeConstantPage(BigInt(values.length))] };
+    return { pages: splitConstantPage(makeConstantPage(BigInt(values.length))) };
   }
 
   const nullCount = values.reduce<number>((count, value) => count + (value === null ? 1 : 0), 0);
@@ -14617,7 +14976,7 @@ function makeFlatColumnPages(
       throw new LanceError('INVALID_ARGUMENT', `Field ${field.id} is not nullable`);
     }
     if (nullCount === values.length) {
-      return { pages: [makeConstantPage(BigInt(values.length))] };
+      return { pages: splitConstantPage(makeConstantPage(BigInt(values.length))) };
     }
   }
 
@@ -14681,7 +15040,7 @@ function makeFlatColumnPages(
     firstScalar.byteLength <= 32 &&
     encoded.every((value) => value !== null && bytesEqual(value, firstScalar))
   ) {
-    return { pages: [makeConstantPage(BigInt(values.length), firstScalar)] };
+    return { pages: splitConstantPage(makeConstantPage(BigInt(values.length), firstScalar)) };
   }
   const page = version.major === 2 && version.minor >= 1
     ? encodeStableMiniBlockPage(encoded, field, version, undefined, undefined, compressionEncoders)
@@ -14786,6 +15145,21 @@ function makeStructLeafColumnPages(
       if (!nullableLayers[layerIndex]) continue;
       sparseValidityLayers.push(validityLayers[layerIndex]!.map((validity) => validity !== false));
     }
+    if (isNullType(field.logicalType)) {
+      const pages: ReturnType<typeof makeConstantPage>[] = [];
+      for (let start = 0; start < values.length; start += DEFAULT_MAX_MATERIALIZED_PAGE_ROWS) {
+        const end = Math.min(start + DEFAULT_MAX_MATERIALIZED_PAGE_ROWS, values.length);
+        pages.push(makePlanarSparseStructuredPage(
+          values.slice(start, end),
+          [],
+          field,
+          sparseValidityLayers.map((layer) => layer.slice(start, end)),
+          undefined,
+          compressionEncoders,
+        ));
+      }
+      return { pages };
+    }
     return {
       pages: [makePlanarSparseStructuredPage(
         values,
@@ -14813,7 +15187,7 @@ function makeStructLeafColumnPages(
       throw new LanceError('INVALID_ARGUMENT', 'Null Struct children can contain only null values');
     }
     return {
-      pages: [makeConstantPageWithDefinitionLevels(BigInt(values.length), layers, definitions)],
+      pages: makeConstantPagesWithDefinitionLevels(layers, definitions),
     };
   }
   const scalarValues = values as readonly LancePrimitiveValue[];
@@ -16037,7 +16411,13 @@ function preparePrimitiveLanceFileInput(input: WritePrimitiveLanceFileInput): Wr
         if (version.minor === 1) {
           return makePackedStructMiniBlockPage(root.field, input.schema.fields, rows, version);
         }
-        return makeFullZipPackedStructPage(root.field, input.schema.fields, rows);
+        return makeFullZipPackedStructPage(
+          root.field,
+          input.schema.fields,
+          rows,
+          {},
+          input.compressionEncoders,
+        );
       };
       if (isBlobDescriptorField(root.field)) {
         if (inputColumn.inlineBlobPayloads === undefined) {
@@ -16223,7 +16603,7 @@ function preparePrimitiveLanceFileInput(input: WritePrimitiveLanceFileInput): Wr
           : makeFullZipPackedStructPage(path.field, input.schema.fields, blobRows, {
             definitions,
             layers: packedLayers,
-          });
+          }, input.compressionEncoders);
         const inlinePayloads = inputColumn.inlineBlobPayloadsByFieldPath?.get(
           fieldPathKey(path.field, input.schema.fields),
         );

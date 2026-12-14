@@ -55,6 +55,27 @@ export function copyEncodedLanceFieldDescriptorFields(
   if (encodedFields !== undefined) encodedFieldDescriptors.set(target, encodedFields);
 }
 
+export function validateLanceFieldParentGraph(fields: readonly LanceFieldDescriptor[]): void {
+  const fieldsById = new Map(fields.map((field) => [field.id, field]));
+  const resolved = new Set<number>();
+  for (const field of fields) {
+    const path = new Set<number>();
+    let current = field;
+    while (current.parentId !== -1 && !resolved.has(current.id)) {
+      if (path.has(current.id)) {
+        throw new LanceError('CORRUPT_FILE', 'Lance schema field parents contain a cycle');
+      }
+      path.add(current.id);
+      const parent = fieldsById.get(current.parentId);
+      if (parent === undefined) {
+        throw new LanceError('CORRUPT_FILE', `Missing parent field ${current.parentId}`);
+      }
+      current = parent;
+    }
+    for (const fieldId of path) resolved.add(fieldId);
+  }
+}
+
 function signedInt32(value: bigint): number {
   const signed = BigInt.asIntN(32, value);
   const number = Number(signed);
@@ -89,24 +110,35 @@ function readMetadata(fields: readonly ProtoField[], number: number): Map<string
 }
 
 function readLegacyDictionary(bytes: Uint8Array): { offset: bigint; length: bigint } {
-  let offset: bigint | undefined;
-  let length: bigint | undefined;
+  let offset = 0n;
+  let length = 0n;
+  let hasOffset = false;
+  let hasLength = false;
   for (const field of readProtoFields(bytes)) {
     if (field.number === 1) {
-      if (offset !== undefined) throw new LanceError('CORRUPT_FILE', 'Legacy dictionary offset is repeated');
+      if (hasOffset) throw new LanceError('CORRUPT_FILE', 'Legacy dictionary offset is repeated');
+      hasOffset = true;
       offset = BigInt.asIntN(64, asInteger(field, 'legacy dictionary offset'));
     } else if (field.number === 2) {
-      if (length !== undefined) throw new LanceError('CORRUPT_FILE', 'Legacy dictionary length is repeated');
+      if (hasLength) throw new LanceError('CORRUPT_FILE', 'Legacy dictionary length is repeated');
+      hasLength = true;
       length = BigInt.asIntN(64, asInteger(field, 'legacy dictionary length'));
     }
-  }
-  if (offset === undefined || length === undefined) {
-    throw new LanceError('CORRUPT_FILE', 'Legacy dictionary metadata is incomplete');
   }
   return { offset, length };
 }
 
-export function parseLanceFieldDescriptor(bytes: Uint8Array): LanceFieldDescriptor {
+function inferredFileFieldKind(logicalType: string): LanceFieldDescriptor['kind'] {
+  if (logicalType === 'struct') return 'parent';
+  if (logicalType === 'list' || logicalType === 'large_list' || logicalType === 'map' ||
+      logicalType === 'list.struct' || logicalType === 'large_list.struct') return 'repeated';
+  return 'leaf';
+}
+
+export function parseLanceFieldDescriptor(
+  bytes: Uint8Array,
+  options: { readonly fileSchema?: boolean } = {},
+): LanceFieldDescriptor {
   let id = 0;
   let parentId = -1;
   let name = '';
@@ -146,7 +178,9 @@ export function parseLanceFieldDescriptor(bytes: Uint8Array): LanceFieldDescript
     }
   }
   const kinds = ['parent', 'repeated', 'leaf'] as const;
-  const kind = kinds[kindValue];
+  const kind = options.fileSchema && kindValue === 0
+    ? inferredFileFieldKind(logicalType)
+    : kinds[kindValue];
   if (kind === undefined || logicalType.length === 0) {
     throw new LanceError('CORRUPT_FILE', 'Lance field descriptor is incomplete');
   }
@@ -170,12 +204,12 @@ export function parseLanceFieldDescriptor(bytes: Uint8Array): LanceFieldDescript
   return descriptor;
 }
 
-function readSchema(bytes: Uint8Array): LanceSchemaDescriptor {
+function readSchema(bytes: Uint8Array, fileSchema = false): LanceSchemaDescriptor {
   const fields = readProtoFields(bytes);
   const schemaFields: LanceFieldDescriptor[] = [];
   for (const field of fields) {
     if (field.number === 1) {
-      schemaFields.push(parseLanceFieldDescriptor(asBytes(field, 'schema field')));
+      schemaFields.push(parseLanceFieldDescriptor(asBytes(field, 'schema field'), { fileSchema }));
     }
   }
   const ids = new Set<number>();
@@ -190,6 +224,7 @@ function readSchema(bytes: Uint8Array): LanceSchemaDescriptor {
       throw new LanceError('CORRUPT_FILE', `Missing parent field ${field.parentId}`);
     }
   }
+  validateLanceFieldParentGraph(schemaFields);
   return { fields: schemaFields, metadata: readMetadata(fields, 5) };
 }
 
@@ -198,7 +233,7 @@ export function parseLanceFileDescriptor(bytes: Uint8Array): LanceFileDescriptor
   let length = 0n;
   for (const field of readProtoFields(bytes)) {
     if (field.number === 1) {
-      schema = readSchema(asBytes(field, 'file schema'));
+      schema = readSchema(asBytes(field, 'file schema'), true);
     } else if (field.number === 2) {
       length = asInteger(field, 'row count');
     }

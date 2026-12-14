@@ -3,6 +3,8 @@ import { asInteger, readProtoFields } from '../protobuf/wire.js';
 
 export type LanceBufferCompression = 'lz4' | 'zstd';
 
+export const DEFAULT_MAX_DECOMPRESSED_BUFFER_BYTES = 512 * 1024 * 1024;
+
 export interface LanceCompressionEncoders {
   /** Encode one raw LZ4 block. The writer adds Lance's four-byte output-length prefix. */
   readonly lz4?: (input: Uint8Array, level?: number) => Uint8Array;
@@ -11,15 +13,17 @@ export interface LanceCompressionEncoders {
 }
 
 export interface LanceCompressionCodecs {
-  /** Decode one raw LZ4 block. Lance's four-byte output-length prefix is removed by the reader. */
+  /** Decode one raw LZ4 block after the reader removes Lance's four-byte prefix; respect maxOutputLength before allocating. */
   readonly lz4?: (
     compressedBlock: Uint8Array,
     expectedOutputLength: number,
+    maxOutputLength?: number,
   ) => Uint8Array | Promise<Uint8Array>;
-  /** Decode one raw Zstandard frame. Lance's optional eight-byte output-length prefix is removed by the reader. */
+  /** Decode one raw Zstandard frame after the reader removes Lance's optional eight-byte prefix; respect maxOutputLength before allocating. */
   readonly zstd?: (
     compressedFrame: Uint8Array,
     expectedOutputLength?: number,
+    maxOutputLength?: number,
   ) => Uint8Array | Promise<Uint8Array>;
 }
 
@@ -49,11 +53,22 @@ export function compressLanceBuffer(
   return framed;
 }
 
-function outputLength(value: bigint, scheme: LanceBufferCompression): number {
+function outputLength(
+  value: bigint,
+  scheme: LanceBufferCompression,
+  maxOutputLength: number,
+): number {
   if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new LanceError('UNSUPPORTED_FEATURE', `${scheme} output is too large for this runtime`);
   }
-  return Number(value);
+  const length = Number(value);
+  if (length > maxOutputLength) {
+    throw new LanceError(
+      'UNSUPPORTED_FEATURE',
+      `${scheme} output exceeds the configured ${maxOutputLength}-byte decompression limit`,
+    );
+  }
+  return length;
 }
 
 function zstdFrame(bytes: Uint8Array): boolean {
@@ -68,7 +83,21 @@ export async function decompressLanceBuffer(
   scheme: LanceBufferCompression,
   encoded: Uint8Array,
   expectedOutputLength?: number,
+  maxOutputLength = DEFAULT_MAX_DECOMPRESSED_BUFFER_BYTES,
 ): Promise<Uint8Array> {
+  if (!Number.isSafeInteger(maxOutputLength) || maxOutputLength < 1) {
+    throw new LanceError('INVALID_ARGUMENT', 'Maximum decompressed buffer size must be a positive safe integer');
+  }
+  if (expectedOutputLength !== undefined &&
+      (!Number.isSafeInteger(expectedOutputLength) || expectedOutputLength < 0)) {
+    throw new LanceError('INVALID_ARGUMENT', 'Expected decompressed buffer size must be a non-negative safe integer');
+  }
+  if (expectedOutputLength !== undefined && expectedOutputLength > maxOutputLength) {
+    throw new LanceError(
+      'UNSUPPORTED_FEATURE',
+      `Decompressed buffer exceeds the configured ${maxOutputLength}-byte limit`,
+    );
+  }
   let payload: Uint8Array;
   let declaredLength = expectedOutputLength;
   if (scheme === 'lz4') {
@@ -88,10 +117,16 @@ export async function decompressLanceBuffer(
       throw new LanceError('CORRUPT_FILE', 'Zstandard buffer is missing its output-length prefix');
     }
     const declared = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength).getBigUint64(0, true);
-    declaredLength = outputLength(declared, scheme);
+    declaredLength = outputLength(declared, scheme, maxOutputLength);
     payload = encoded.subarray(8);
   }
 
+  if (declaredLength !== undefined && declaredLength > maxOutputLength) {
+    throw new LanceError(
+      'UNSUPPORTED_FEATURE',
+      `${scheme} output exceeds the configured ${maxOutputLength}-byte decompression limit`,
+    );
+  }
   if (expectedOutputLength !== undefined && declaredLength !== expectedOutputLength) {
     throw new LanceError('CORRUPT_FILE', `${scheme} output length does not match its encoding`);
   }
@@ -101,16 +136,22 @@ export async function decompressLanceBuffer(
     if (decode === undefined) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'An lz4 decompressor must be supplied to read this Lance page');
     }
-    decoded = await decode(payload.slice(), declaredLength!);
+    decoded = await decode(payload.slice(), declaredLength!, maxOutputLength);
   } else {
     const decode = codecs?.zstd;
     if (decode === undefined) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'A zstd decompressor must be supplied to read this Lance page');
     }
-    decoded = await decode(payload.slice(), declaredLength);
+    decoded = await decode(payload.slice(), declaredLength, maxOutputLength);
   }
   if (!(decoded instanceof Uint8Array)) {
     throw new LanceError('INTERNAL_ERROR', `${scheme} decompressor must return a Uint8Array`);
+  }
+  if (decoded.byteLength > maxOutputLength) {
+    throw new LanceError(
+      'UNSUPPORTED_FEATURE',
+      `${scheme} decompressor returned more than the configured ${maxOutputLength}-byte limit`,
+    );
   }
   if (declaredLength !== undefined && decoded.byteLength !== declaredLength) {
     throw new LanceError('CORRUPT_FILE', `${scheme} decompressor returned ${decoded.byteLength} bytes, expected ${declaredLength}`);

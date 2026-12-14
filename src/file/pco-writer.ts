@@ -1710,8 +1710,15 @@ function encodeConv1LatentCandidates(
   secondaryValues?: readonly bigint[],
 ): Uint8Array | undefined {
   const maxOrder = Math.min(6, Math.ceil(7 * compressionLevel / 12));
+  const orders = new Set(Array.from({ length: maxOrder }, (_, index) => index + 1));
+  if (compressionLevel >= 10) {
+    const maximumHighOrder = Math.ceil(32 * compressionLevel / 12);
+    for (const order of [8, 16, 24, 32]) {
+      if (order <= maximumHighOrder) orders.add(order);
+    }
+  }
   const configs: Array<{ readonly config: PcoConv1Config; readonly score: number }> = [];
-  for (let order = 1; order <= maxOrder; order += 1) {
+  for (const order of orders) {
     const config = pcoConv1Config(values, width, order);
     if (config === undefined) continue;
     const score = pcoConv1SampleScore(values, width, config);

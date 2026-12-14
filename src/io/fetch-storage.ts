@@ -11,6 +11,8 @@ export interface FetchLanceStorageOptions {
   readonly listRecursive?: FetchLanceStorageList;
   /** Supplies a fetch implementation for the current runtime or service. */
   readonly fetch?: typeof globalThis.fetch;
+  /** Additional absolute HTTP base paths that manifests and Blob URIs may reference. */
+  readonly allowedExternalBasePaths?: readonly string[];
 }
 
 function relativePath(path: string, allowEmpty = false): string {
@@ -64,6 +66,7 @@ export class FetchLanceStorage implements LanceStorage {
   private readonly root: URL;
   private readonly fetcher: typeof globalThis.fetch;
   private readonly listFiles: FetchLanceStorageList;
+  private readonly allowedExternalBasePaths: readonly URL[];
   readonly listRecursive?: FetchLanceStorageList;
 
   constructor(rootUrl: string, options: FetchLanceStorageOptions) {
@@ -77,6 +80,17 @@ export class FetchLanceStorage implements LanceStorage {
     this.root = httpUrl(rootUrl, 'HTTP storage root');
     this.fetcher = fetcher;
     this.listFiles = options.list;
+    const allowedExternalBasePaths = options.allowedExternalBasePaths ?? [];
+    if (!Array.isArray(allowedExternalBasePaths)) {
+      throw new LanceError('INVALID_ARGUMENT', 'Allowed external HTTP base paths must be an array');
+    }
+    this.allowedExternalBasePaths = allowedExternalBasePaths.map((path) => {
+      const allowed = httpUrl(path, 'Allowed external HTTP base path');
+      if (allowed.search !== '') {
+        throw new LanceError('INVALID_ARGUMENT', 'Allowed external HTTP base paths must not contain a query');
+      }
+      return allowed;
+    });
     if (options.listRecursive !== undefined) {
       this.listRecursive = async (prefix) => {
         const normalizedPrefix = relativePath(prefix, true);
@@ -105,14 +119,34 @@ export class FetchLanceStorage implements LanceStorage {
     } catch {
       base = new URL(basePath, this.root);
     }
-    if (base.protocol !== 'http:' && base.protocol !== 'https:') {
-      throw new LanceError('UNSUPPORTED_FEATURE', 'HTTP storage can open external base paths only over HTTP or HTTPS');
+    base = this.normalizeBasePath(base, 'HTTP base path');
+    if (!this.isAllowedExternalUrl(base)) {
+      throw new LanceError(
+        'UNSUPPORTED_FEATURE',
+        'HTTP base path is outside the storage root; configure allowedExternalBasePaths to open it',
+      );
     }
-    if (base.username !== '' || base.password !== '') {
-      throw new LanceError('INVALID_ARGUMENT', 'HTTP base paths must not contain URL credentials');
-    }
-    if (!base.pathname.endsWith('/')) base.pathname += '/';
     return this.openUrl(pathUrl(base, path));
+  }
+
+  private normalizeBasePath(url: URL, label: string): URL {
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      throw new LanceError('UNSUPPORTED_FEATURE', `${label} must use HTTP or HTTPS`);
+    }
+    if (url.username !== '' || url.password !== '') {
+      throw new LanceError('INVALID_ARGUMENT', `${label} must not contain URL credentials`);
+    }
+    if (url.search !== '') {
+      throw new LanceError('INVALID_ARGUMENT', `${label} must not contain a query`);
+    }
+    url.hash = '';
+    if (!url.pathname.endsWith('/')) url.pathname += '/';
+    return url;
+  }
+
+  private isAllowedExternalUrl(url: URL): boolean {
+    const within = (root: URL): boolean => url.origin === root.origin && url.pathname.startsWith(root.pathname);
+    return within(this.root) || this.allowedExternalBasePaths.some(within);
   }
 
   async openExternalBlob(uri: string): Promise<RandomAccessFile> {
@@ -127,6 +161,12 @@ export class FetchLanceStorage implements LanceStorage {
     }
     if (url.username !== '' || url.password !== '') {
       throw new LanceError('INVALID_ARGUMENT', 'HTTP Blob URIs must not contain URL credentials');
+    }
+    if (!this.isAllowedExternalUrl(url)) {
+      throw new LanceError(
+        'UNSUPPORTED_FEATURE',
+        'HTTP Blob URI is outside the storage root; configure allowedExternalBasePaths to open it',
+      );
     }
     url.hash = '';
     return this.openUrl(url);
@@ -153,7 +193,7 @@ export class FetchLanceStorage implements LanceStorage {
 
   private async request(url: URL, init: RequestInit): Promise<Response> {
     try {
-      return await this.fetcher(url.href, init);
+      return await this.fetcher(url.href, { ...init, redirect: 'error' });
     } catch (error) {
       if (init.signal?.aborted) throw error;
       throw ioFailure(`HTTP request failed for ${url.pathname}`, error);

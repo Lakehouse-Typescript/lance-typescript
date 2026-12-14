@@ -36,16 +36,15 @@ export function parseLanceFileFooter(
     throw new LanceError('CORRUPT_FILE', 'Lance footer magic is missing');
   }
   const footerOffset = fileSize - BigInt(LANCE_FOOTER_SIZE);
+  const major = view.getUint16(32, true);
+  const minor = view.getUint16(34, true);
   const footer: LanceFileFooter = {
     columnMetadataStart: view.getBigUint64(0, true),
     columnMetadataOffsetsStart: view.getBigUint64(8, true),
     globalBufferOffsetsStart: view.getBigUint64(16, true),
     numGlobalBuffers: view.getUint32(24, true),
     numColumns: view.getUint32(28, true),
-    version: {
-      major: view.getUint16(32, true),
-      minor: view.getUint16(34, true),
-    },
+    version: major === 0 && minor === 3 ? { major: 2, minor: 0 } : { major, minor },
     footerOffset,
   };
   assertOffset(footer.columnMetadataStart, footerOffset, 'Column metadata start');

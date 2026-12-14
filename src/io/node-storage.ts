@@ -1,5 +1,5 @@
-import { link, mkdir, open, readFile, readdir, rename, stat, unlink } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
+import { link, mkdir, open, readFile, readdir, realpath, rename, stat, unlink } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { hostname } from 'node:os';
@@ -21,6 +21,30 @@ function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
     if (left[index] !== right[index]) return false;
   }
   return true;
+}
+
+function localBasePathRoot(basePath: string): string {
+  if (basePath.startsWith('file:')) {
+    try {
+      return resolve(fileURLToPath(basePath));
+    } catch (error) {
+      throw new LanceError('INVALID_ARGUMENT', 'Invalid file URL in allowed Lance base paths', { cause: error });
+    }
+  }
+  if (!isAbsolute(basePath)) {
+    throw new LanceError('INVALID_ARGUMENT', 'Allowed Lance base paths must be absolute local paths or file URLs');
+  }
+  return resolve(basePath);
+}
+
+function isWithinPath(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel));
+}
+
+export interface NodeLanceStorageOptions {
+  /** Additional local roots that manifest base paths may open. The storage root is always allowed. */
+  readonly allowedExternalBasePaths?: readonly string[];
 }
 
 const activeMutationLocks = new Map<string, string>();
@@ -64,9 +88,20 @@ async function clearStaleMutationLock(path: string): Promise<boolean> {
 
 export class NodeLanceStorage implements LanceWritableStorage {
   private readonly root: string;
+  private readonly allowedExternalBasePaths: readonly string[];
 
-  constructor(root: string) {
+  constructor(root: string, options: NodeLanceStorageOptions = {}) {
     this.root = resolve(root);
+    const allowed = options.allowedExternalBasePaths ?? [];
+    if (!Array.isArray(allowed)) {
+      throw new LanceError('INVALID_ARGUMENT', 'Allowed external base paths must be an array');
+    }
+    this.allowedExternalBasePaths = allowed.map((path) => {
+      if (typeof path !== 'string' || path.length === 0) {
+        throw new LanceError('INVALID_ARGUMENT', 'Allowed external base paths must be non-empty strings');
+      }
+      return localBasePathRoot(path);
+    });
   }
 
   getRootUri(): string {
@@ -79,10 +114,29 @@ export class NodeLanceStorage implements LanceWritableStorage {
     }
     const resolved = resolve(this.root, ...path.split('/'));
     const rel = relative(this.root, resolved);
-    if (rel === '..' || rel.startsWith('..' + '/')) {
+    if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
       throw new LanceError('INVALID_ARGUMENT', 'Storage path escapes its root');
     }
     return resolved;
+  }
+
+  private isAllowedBasePath(candidate: string): boolean {
+    return isWithinPath(this.root, candidate) ||
+      this.allowedExternalBasePaths.some((allowedRoot) => isWithinPath(allowedRoot, candidate));
+  }
+
+  private async isAllowedRealPath(candidate: string): Promise<boolean> {
+    for (const root of [this.root, ...this.allowedExternalBasePaths]) {
+      let resolvedRoot: string;
+      try {
+        resolvedRoot = await realpath(root);
+      } catch (error) {
+        if (nodeErrorCode(error) === 'ENOENT') continue;
+        throw error;
+      }
+      if (isWithinPath(resolvedRoot, candidate)) return true;
+    }
+    return false;
   }
 
   private async withMutationLock<T>(target: string, operation: () => Promise<T>): Promise<T> {
@@ -135,9 +189,19 @@ export class NodeLanceStorage implements LanceWritableStorage {
   }
 
   private async openFile(path: string): Promise<RandomAccessFile> {
-    const handle = await open(path, 'r');
+    const canonicalPath = await realpath(path);
+    if (!(await this.isAllowedRealPath(canonicalPath))) {
+      throw new LanceError('UNSUPPORTED_FEATURE', 'Resolved file is outside the storage root and allowed external roots');
+    }
+    const expectedInfo = await stat(canonicalPath, { bigint: true });
+    const handle = await open(canonicalPath, 'r');
     try {
       const info = await handle.stat({ bigint: true });
+      const currentPath = await realpath(path);
+      if (info.dev !== expectedInfo.dev || info.ino !== expectedInfo.ino ||
+          currentPath !== canonicalPath || !(await this.isAllowedRealPath(currentPath))) {
+        throw new LanceError('UNSUPPORTED_FEATURE', 'File target changed while opening a storage path');
+      }
       return {
         size: info.size,
         async read(offset, length, options) {
@@ -186,9 +250,15 @@ export class NodeLanceStorage implements LanceWritableStorage {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Node storage can open only local external Lance base paths');
     }
     const resolvedRoot = resolve(root);
+    if (!this.isAllowedBasePath(resolvedRoot)) {
+      throw new LanceError(
+        'UNSUPPORTED_FEATURE',
+        'Manifest base path is outside the storage root; configure allowedExternalBasePaths to open it',
+      );
+    }
     const resolved = resolve(resolvedRoot, ...path.split('/'));
     const rel = relative(resolvedRoot, resolved);
-    if (rel === '..' || rel.startsWith('..' + '/') || isAbsolute(rel)) {
+    if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
       throw new LanceError('INVALID_ARGUMENT', 'Base path file escapes its storage root');
     }
     return resolved;
@@ -309,7 +379,14 @@ export class NodeLanceStorage implements LanceWritableStorage {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Node storage opens absolute Blob URIs with the file scheme');
     }
     try {
-      return this.openFile(fileURLToPath(parsed));
+      const path = resolve(fileURLToPath(parsed));
+      if (!this.isAllowedBasePath(path)) {
+        throw new LanceError(
+          'UNSUPPORTED_FEATURE',
+          'External Blob URI is outside the storage root; configure allowedExternalBasePaths to open it',
+        );
+      }
+      return this.openFile(path);
     } catch (error) {
       if (error instanceof LanceError) throw error;
       throw new LanceError('IO_FAILURE', 'Cannot open external Blob URI', { cause: error });

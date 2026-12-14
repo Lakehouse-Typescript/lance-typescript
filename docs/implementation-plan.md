@@ -8,12 +8,18 @@ and random-access I/O primitives.
 
 - Scalar predicate expressions on Arrow batch scans for top-level primitive
   fields, with SQL Boolean and null semantics, exact row checks, and candidate
-  pruning through covered Bitmap v1, BTree v1, and Zone Map v0 and v1 index
-  segments. Zone Map global null maps provide exact `IS NULL` and `IS NOT NULL`
-  candidate rows, with zone counts as the fallback. Bitmap key lookups union
-  serialized row-address maps; BTree page lookups narrow row-address reads.
+  pruning through covered Bloom Filter v0, Bitmap v1, BTree v1, and Zone Map v0
+  and v1 index segments. Bloom Filter zones accelerate equality, `IN`, and
+  `IS NULL` candidates, with exact checks against current row values. Zone Map
+  global null maps provide exact `IS NULL` and `IS NOT NULL` candidate rows,
+  with zone counts as the fallback. Bitmap key lookups union serialized
+  row-address maps; BTree page lookups narrow row-address reads.
   Field-aware overlay updates add touched rows back to scans so current values
   receive the same exact check.
+- Arrow batch scans accept independent row-count and approximate output-buffer
+  byte targets. Sizing estimates selected primitives, JSON output, Blob payloads,
+  and nested lists, maps, structs, and FixedSizeLists; filtered batches preserve
+  their visible row indices.
 - `LanceDataset.searchVector` for floating-point and `lance.bfloat16`
   FixedSizeList vectors, with V3
   IVF_FLAT, IVF_PQ, IVF_SQ, IVF_RQ, IVF_HNSW_FLAT, IVF_HNSW_PQ, and
@@ -21,7 +27,8 @@ and random-access I/O primitives.
   and search with deterministic sample training, validated Float32 model
   storage, and original-dimension query projection. V3 vector indices rank with
   L2/cosine/dot distance; all paths apply deletion filtering, exact scans for
-  fragments without index coverage, and projected Arrow results containing
+  fragments without index coverage, and exact rescoring of live overlay-updated
+  vectors in indexed fragments. Results are projected Arrow batches containing
   `_distance`.
 - `LanceDataset.searchVectorBatch` for grouped multi-query vector results with
   an `int32` `query_index`, preserving input query order and each query's
@@ -57,8 +64,11 @@ and random-access I/O primitives.
 - Arrow schema conversion preserves `lance.bfloat16` extension metadata through
   nested FixedSizeLists; table reads and writes retain its raw 16-bit values,
   and vector index paths decode those values for numeric ranking.
+- Arrow `Utf8View` and `BinaryView` arrays map to Lance `string` and `binary`
+  logical types for root and nested fields. Arrow JSON text accepts `Utf8View`,
+  while scans keep the existing Utf8 and Binary output types.
 - Lance `json` fields preserve raw `lance.json` LargeBinary values and convert
-  `arrow.json` Utf8 or LargeUtf8 text to JSONB on write. Scans return compact
+  `arrow.json` Utf8, Utf8View, or LargeUtf8 text to JSONB on write. Scans return compact
   Utf8 `arrow.json` values, including JSON fields nested in Arrow structs, lists,
   fixed-size lists, and maps; storage-oriented reads retain the original JSONB
   bytes through the existing 64-bit variable-width file encodings. Scan callers
@@ -73,9 +83,14 @@ and random-access I/O primitives.
   rows into the builder and stages each completed partition, persists analyzer
   profiles and language filters, supports custom stop-word lists and optional
   shared compressed positions, and publishes the index section atomically.
-- `LanceDataset.searchFts` for structured match, phrase, Boolean, and boost
-  queries, with positional slop matching, V1 through V3 posting reads, BM25
-  ranking, current-row visibility, and scans for uncovered or updated rows.
+- `createLanceBloomFilterIndex` for supported top-level scalar fields, with
+  Lance-compatible xxHash64 values and Split Block Bloom Filter bytes, per-zone
+  null tracking, configurable rows per block and false-positive probability,
+  and transactional v0 index publication.
+- `LanceDataset.searchFts` and `searchFtsPage` for structured match, phrase,
+  Boolean, and boost queries, with positional slop matching, V1 through V3
+  posting reads, BM25 ranking, current-row visibility, scans for uncovered or
+  updated rows, and exact cursor pagination ordered by score and row address.
 - `createLanceIvfFlatIndex` for top-level floating-point or `lance.bfloat16`
   FixedSizeList fields,
   with seeded Lloyd training, target-size or explicit partition selection,
@@ -325,6 +340,10 @@ and random-access I/O primitives.
   across eligible primitive and codec candidates, including Flat,
   OutOfLineBitpacking, Variable, FSST, ALP, and RLE. General variants compete
   by complete serialized page size.
+- Variable-width leaf fields accept `lance-encoding:compression=fsst`. FSST
+  candidates compare with plain values by complete serialized page size, while
+  field-configured LZ4 and Zstandard candidates follow the existing selection
+  policy.
 - Lance 2.3 Planar Chunked IntegerBitpacking reads for integer and temporal
   primitive scalars, with frame-of-reference and delta modes.
 - Lance 2.3 Planar Chunked IntegerBitpacking writing for integer and temporal
@@ -335,12 +354,13 @@ and random-access I/O primitives.
   ALP-RD candidates for f64 chunks. Field metadata supports `off`, `on`, and
   entropy-gated `auto` selection.
 - Lance 2.3 ShiftedBitpacking reads for nested FixedSizeList leaves in Chunked
-  and fixed-width Zipped pages.
+  values and offset-addressed Zipped pages.
 - Lance 2.3 Planar Zipped per-value General frames for fixed-width scalars and
-  FixedSizeList rows in dense and sparse pages, including row-offset validation,
-  dense null control words, and Flat, ByteStreamSplit, OutOfLineBitpacking, or
-  ShiftedBitpacking FixedSizeList leaves. The writer compares direct Flat,
-  OutOfLineBitpacking, and ShiftedBitpacking rows, plus General-wrapped Flat,
+  FixedSizeList rows, plus offset-addressed ShiftedBitpacking FixedSizeList rows
+  in dense and sparse pages, including row-offset validation, dense null control
+  words, and Flat, ByteStreamSplit, or OutOfLineBitpacking
+  FixedSizeList leaves. The writer compares direct Flat and OutOfLineBitpacking
+  rows, offset-addressed ShiftedBitpacking rows, plus General-wrapped Flat,
   InlineBitpacking, and OutOfLineBitpacking rows, by complete serialized page
   size. Nullable child rows also compare Constant frames when all valid leaves
   share one value, with each row's child validity frames preserved. Configured
@@ -349,6 +369,9 @@ and random-access I/O primitives.
   mode allows them, preserving child validity. FixedSizeList RLE leaves compare
   per-row 8-, 16-, and 32-bit run-length widths, with direct uniform frames plus
   General-compressed frames with varying run counts by complete serialized size.
+- Dense nested Lance 2.3 List, Struct, and Map pages also compare
+  offset-addressed ShiftedBitpacking FixedSizeList frames by complete serialized
+  page size, preserving child validity and repetition/definition levels.
 - Lance 2.3 Planar Zipped AxisDelta reading and writing for integer
   FixedSizeList tensors, including direct and General-wrapped per-value frames,
   modular prediction along configured axes, and page-size selection for
@@ -365,7 +388,8 @@ and random-access I/O primitives.
   FloatQuant, and Dict-mode candidates, three bounded FloatMult base heuristics
   with plain, Consecutive,
   and Lookback latent layouts, level-bounded Conv1 prediction candidates for
-  16- and 32-bit primary latents, first-seen and sorted/remapped dictionaries,
+  16- and 32-bit primary latents, including sparse orders 8, 16, 24, and 32 at
+  compression levels 10–12, first-seen and sorted/remapped dictionaries,
   level-bounded dictionary and FloatQuant shift candidates, with Consecutive,
   Conv1, and Lookback delta candidates evaluated across each sampled FloatQuant
   shift. Classic latent and Dict index Lookback candidates use chunk-capped
@@ -376,6 +400,11 @@ and random-access I/O primitives.
   item-major top-level FixedSizeList ordering, nested scalar and FixedSizeList
   leaves in sparse List/Struct/Map pages, and serialized page-size selection
   against raw Chunked pages.
+- Dense Lance 2.3 Planar Chunked List/Struct/Map paths preserve repetition and
+  definition streams while using Pcodec for nested float scalar leaves and
+  FixedSizeList leaves without nullable child items. Null value slots retain
+  their structural levels, and Pcodec candidates compete by complete serialized
+  page size.
 - Lance 2.3 Planar Chunked shared-dictionary reads for nested FixedSizeList
   rows, per-layer child validity, Flat boolean leaves with row-local byte
   padding, all-null and repeated-value Constant, RLE leaves for 8/16/32/64-bit
@@ -423,7 +452,8 @@ and random-access I/O primitives.
   primitive children and nullable root rows, including fixed-width MiniBlock
   pages and Lance 2.2 FullZip pages with recursively nested VariablePackedStruct
   values, fixed or variable-width scalar values, nested FixedSizeList child
-  fields with item validity, FSST decoding, and validated repetition offsets.
+  fields with item validity, per-value General-compressed FixedSizeList frames,
+  FSST decoding, and validated repetition offsets.
 - Lance 2.0 PackedStruct reads for root Structs with non-nullable fixed-width
   primitive and FixedSizeList children, including nested dimensions, row-major
   page buffers, per-layer FixedSizeList child validity, and typed table scans.
@@ -433,8 +463,13 @@ and random-access I/O primitives.
   Structs and FixedSizeList children with primitive or Null items in Lance 2.2
   FullZip pages. FixedSizeList
   children retain nested dimensions and nullable item validity, with boolean
-  vectors byte-aligned for FullZip. Nullable root rows retain their validity
-  through dataset creation, append, and typed scans.
+  vectors byte-aligned for FullZip. General-compressed FixedSizeList child rows
+  honor field metadata and evaluate available codecs for values of at least
+  32 KiB by complete serialized page size. Variable-width scalar children
+  support FSST and General compression metadata, comparing FSST and available
+  General candidates by complete serialized page size and trying automatic
+  General compression for values of at least 32 KiB. Nullable root rows retain
+  their validity through dataset creation, append, and typed scans.
 - Lance 2.3 Planar PackedStruct reads for dense and sparse Zipped pages with
   recursively nested non-nullable Structs and primitive leaves, including
   nullable root rows, fixed-width and variable-width rows, Constant fields, fixed-length
@@ -459,9 +494,9 @@ and random-access I/O primitives.
   serialized page size across dense and sparse row layouts.
   Repeated fixed-width scalars use Constant;
   repeated variable-width values use Constant through 256 bytes; and equal-length
-  variable-width values use Range through 64 bytes when they promote the outer
-  rows to fixed width.
-  Variable rows use per-field lengths. Nullable root pages compare dense
+  variable-width values use Range through 64 bytes when the complete row can be
+  promoted to fixed-width ZippedValues. Variable rows use per-field lengths and
+  compare FSST with plain values. Nullable root pages compare dense
   definition levels and sparse validity using complete serialized page size.
   Variable string and binary fields compare FSST encodings against plain values
   using complete serialized page size.
@@ -565,6 +600,8 @@ and random-access I/O primitives.
 - Stable Bitmap v1 index creation for top-level primitive fields, with distinct
   keys, serialized RowAddrTreeMap values, per-fragment coverage, and atomic
   CreateIndex publication.
+- Scalar index builders stream top-level primitive values from legacy V1 and
+  supported V2 data files through shared version-aware field validation.
 - Branch reservations, shallow branch creation, deletion guards and cleanup,
   plus branch-scoped append, schema projection, column add and replace, row
   delete, and row update writes.
@@ -757,7 +794,8 @@ and random-access I/O primitives.
 - Extend local SQL planning and execution with broader subquery forms and
   aggregate expression coverage.
 - Additional Lance 0.x fragment-tree leaf metadata variants.
-- Overlay-aware pruning and re-evaluation across additional index scan paths.
+- Unify index-specific overlay invalidation masks and rechecks across scalar,
+  vector, and FTS scan paths.
 - Broader manifest commit workflows.
 - Optimistic conflicts and broader metadata commit workflows, including retryable
   fragment rewrite publication.

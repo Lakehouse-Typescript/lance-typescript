@@ -1723,6 +1723,7 @@ export class LanceRestCatalog implements LanceTableVersionNamespace {
     const init: RequestInit = {
       method,
       headers,
+      redirect: 'error',
       ...(this.signal === undefined ? {} : { signal: this.signal }),
     };
     if (body !== undefined) {

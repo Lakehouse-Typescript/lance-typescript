@@ -41,6 +41,7 @@ import {
   type RandomAccessFile,
 } from '../io/random-access-file.js';
 import {
+  DEFAULT_MAX_DECOMPRESSED_BUFFER_BYTES,
   decompressLanceBuffer,
   type LanceBufferCompression,
   type LanceCompressionCodecs,
@@ -49,8 +50,13 @@ import {
 export interface OpenLanceFileOptions {
   readonly signal?: AbortSignal;
   readonly compressionCodecs?: LanceCompressionCodecs;
+  readonly maxMaterializedPageRows?: number;
+  /** Maximum decompressed size of one buffer. Defaults to 512 MiB. */
+  readonly maxDecompressedBufferBytes?: number;
   readonly enableUnstableFileVersion23?: boolean;
 }
+
+export const DEFAULT_MAX_MATERIALIZED_PAGE_ROWS = 1_000_000;
 
 interface OffsetRange {
   readonly offset: bigint;
@@ -91,6 +97,8 @@ export class LanceFileReader {
   readonly file: RandomAccessFile;
   readonly footer: LanceFileFooter;
   readonly descriptor: LanceFileDescriptor;
+  readonly maxMaterializedPageRows: number;
+  readonly maxDecompressedBufferBytes: number;
   private readonly signal: AbortSignal | undefined;
   private readonly compressionCodecs: LanceCompressionCodecs | undefined;
 
@@ -100,18 +108,30 @@ export class LanceFileReader {
     descriptor: LanceFileDescriptor,
     signal?: AbortSignal,
     compressionCodecs?: LanceCompressionCodecs,
+    maxMaterializedPageRows = DEFAULT_MAX_MATERIALIZED_PAGE_ROWS,
+    maxDecompressedBufferBytes = DEFAULT_MAX_DECOMPRESSED_BUFFER_BYTES,
   ) {
     this.file = file;
     this.footer = footer;
     this.descriptor = descriptor;
     this.signal = signal;
     this.compressionCodecs = compressionCodecs;
+    this.maxMaterializedPageRows = maxMaterializedPageRows;
+    this.maxDecompressedBufferBytes = maxDecompressedBufferBytes;
   }
 
   static async open(
     input: LanceFileInput,
     options: OpenLanceFileOptions = {},
   ): Promise<LanceFileReader> {
+    if (options.maxMaterializedPageRows !== undefined &&
+        (!Number.isSafeInteger(options.maxMaterializedPageRows) || options.maxMaterializedPageRows < 1)) {
+      throw new LanceError('INVALID_ARGUMENT', 'Maximum materialized page rows must be a positive safe integer');
+    }
+    if (options.maxDecompressedBufferBytes !== undefined &&
+        (!Number.isSafeInteger(options.maxDecompressedBufferBytes) || options.maxDecompressedBufferBytes < 1)) {
+      throw new LanceError('INVALID_ARGUMENT', 'Maximum decompressed buffer size must be a positive safe integer');
+    }
     if (options.enableUnstableFileVersion23 !== undefined &&
       typeof options.enableUnstableFileVersion23 !== 'boolean') {
       throw new LanceError('INVALID_ARGUMENT', 'The unstable Lance 2.3 file option must be a boolean');
@@ -163,7 +183,25 @@ export class LanceFileReader {
         'Lance Decimal32 and Decimal64 fields require file version 2.3 or later',
       );
     }
-    return new LanceFileReader(file, footer, descriptor, options.signal, options.compressionCodecs);
+    return new LanceFileReader(
+      file,
+      footer,
+      descriptor,
+      options.signal,
+      options.compressionCodecs,
+      options.maxMaterializedPageRows,
+      options.maxDecompressedBufferBytes,
+    );
+  }
+
+  materializedPageRowCount(rowCount: bigint, label: string): number {
+    if (rowCount < 0n || rowCount > BigInt(this.maxMaterializedPageRows)) {
+      throw new LanceError(
+        'UNSUPPORTED_FEATURE',
+        `${label} exceeds the configured ${this.maxMaterializedPageRows}-row materialization limit`,
+      );
+    }
+    return Number(rowCount);
   }
 
   get version(): LanceFileFooter['version'] {
@@ -188,6 +226,7 @@ export class LanceFileReader {
       scheme,
       encoded,
       expectedOutputLength,
+      this.maxDecompressedBufferBytes,
     );
   }
 

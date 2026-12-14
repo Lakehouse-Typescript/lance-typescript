@@ -202,6 +202,8 @@ probes covered partitions, and searches fragments without
 coverage exactly. IVF_PQ, IVF_SQ, IVF_RQ, IVF_HNSW_PQ, and IVF_HNSW_SQ rank
 covered rows with approximate distances; IVF_FLAT and IVF_HNSW_FLAT score
 reached candidates with the stored vectors.
+Live vector rows updated through enabled data overlays are rescored from their
+current values during indexed search.
 The default `k` is 10; `nprobes` defaults to 20. HNSW queries can set `ef` to
 tune graph exploration; its default is `max(256, k + floor(k / 2))`, capped
 by the selected partition size. The default metric is L2 and can be set to `l2`,
@@ -370,6 +372,16 @@ const phraseMatches = await indexedDataset.searchFts(body.id, {
   phrase: { terms: 'columnar storage', slop: 1 },
 }, { k: 10 });
 console.log(phraseMatches);
+
+const firstPage = await indexedDataset.searchFtsPage(body.id, {
+  match: { terms: 'Lance columnar format', operator: 'or' },
+}, { k: 10 });
+if (firstPage.nextCursor !== undefined) {
+  const nextPage = await indexedDataset.searchFtsPage(body.id, {
+    match: { terms: 'Lance columnar format', operator: 'or' },
+  }, { k: 10, searchAfter: firstPage.nextCursor });
+  console.log(nextPage.batch);
+}
 ```
 
 The writer stores the analyzer settings with the index and supports the
@@ -387,7 +399,10 @@ movement, with transpositions costing two. Boolean queries combine required
 (`must`), optional (`should`), and excluded (`mustNot`) clauses; boost queries
 adjust positive matches with a weighted negative clause. Results use BM25
 ranking, return projected Arrow rows with `_score`, and include uncovered or
-updated rows from the current snapshot.
+updated rows from the current snapshot. `searchFtsPage` returns a page and an
+opaque `nextCursor` for the next request. Pages are ordered by score descending,
+then physical row address ascending, and cursors are bound to the dataset
+snapshot, query, and projected fields.
 
 ## Build an IVF_FLAT vector index
 
@@ -594,6 +609,26 @@ const indexedDataset = await createLanceBitmapIndex(storage, category.id);
 console.log(indexedDataset.indices);
 ```
 
+## Build a Bloom Filter index
+
+Create and publish a Bloom Filter v0 index for a supported top-level scalar
+field. Scalar predicate scans use its zones to prune equality, `IN`, and
+`IS NULL` queries, then check each candidate row against the current value.
+
+```ts
+import { createLanceBloomFilterIndex, LanceDataset } from 'lance-typescript';
+
+const dataset = await LanceDataset.open(storage);
+const id = dataset.manifest.fields.find((field) => field.name === 'id')!;
+const indexedDataset = await createLanceBloomFilterIndex(storage, id.id, {
+  numberOfItems: 8192,
+  probability: 0.00057,
+});
+console.log(indexedDataset.indices);
+```
+
+The defaults match Lance's expected rows per block and false-positive target.
+
 ## Build a Zone Map index
 
 Create a Zone Map index for a top-level primitive field and publish it as a new
@@ -617,6 +652,8 @@ console.log(indexedDataset.indices);
 Zone Map indexes store exact null row positions by default, so `IS NULL` and
 `IS NOT NULL` scans can use precise row candidates. Set `storeNullBitmap: false`
 to keep the index smaller and use its zone-level null counts instead.
+Bloom Filter, Bitmap, BTree, and Zone Map builders read top-level primitive fields from legacy
+V1 and supported V2 data files.
 
 Open a named branch at its latest version or select a branch version directly.
 Tags resolve to their recorded branch and version:
@@ -685,7 +722,10 @@ await deleteLanceTag(storage, 'release-2');
 To scan typed Arrow batches, select fields by their Lance field IDs:
 
 ```ts
-for await (const batch of dataset.scanBatches([score.id], { batchSize: 1024 })) {
+for await (const batch of dataset.scanBatches([score.id], {
+  batchSize: 1024,
+  batchSizeBytes: 16 * 1024 * 1024,
+})) {
   for (const row of batch) console.log(row);
 }
 
@@ -699,6 +739,10 @@ for await (const batch of dataset.scanBatches([score.id], {
 const selected = await dataset.take([4n, 0n, 4n], [score.id]);
 for (const row of selected) console.log(row);
 ```
+
+The byte target estimates the selected Arrow output buffers. Each batch closes
+at the byte target or row cap, whichever comes first; a row larger than the
+byte target stays intact in its own batch.
 
 `scanBatchesWithRowIndices` yields each batch alongside its zero-based visible
 row indices as `bigint` values:
@@ -886,7 +930,7 @@ deltas are checked against the resulting fragments. `appendLanceDataset`,
 `migrateLanceStableRowIds` accept the same opt-in. Fragment changes use the
 tree's mutation buffer and reuse immutable leaves. After 512 buffered actions,
 the writer publishes a fresh balanced snapshot. Zone Map, FTS, BTree, Bitmap,
-and IVF index creation also preserve tree-backed manifests.
+Bloom Filter, and IVF index creation also preserve tree-backed manifests.
 
 ## Read a Lance file
 
@@ -1016,7 +1060,9 @@ For Planar Chunked fields, the same metadata opts into General-compressed
 chunk candidates; the writer compares plain, compressed, and codec-specific
 variants by complete serialized page size. RLE chunks can independently
 compress their run values and run lengths, and honor
-`lance-encoding:compression-level`.
+`lance-encoding:compression-level`. Zstandard level metadata accepts values
+from 0 through 22 for regular and dictionary-value compression. LZ4 uses the
+encoder callback's default.
 The reader also supports ALP for f32/f64 scalar and FixedSizeList
 leaves (including decimal ALP and ALP-RD), Pcodec for float16/32/64 scalars and
 FixedSizeList leaves, or Variable string/binary compression. For Planar
@@ -1126,7 +1172,8 @@ checks the decoded byte count. Pass `compressionCodecs` to `openLanceFile` or
 
 `createLanceDataset` writes an Arrow table as a version 1 Lance dataset and
 returns an opened `LanceDataset`. The current table writer accepts primitive
-columns, nested primitive lists, Lists of recursive Struct items with primitive
+columns, including Arrow `Utf8View` and `BinaryView` arrays for string and binary
+fields, nested primitive lists, Lists of recursive Struct items with primitive
 leaves, fixed-size lists with fixed-width primitive or Arrow `Null` items, plus root Struct
 fields with nested Structs, primitive leaves, and
 nullable Struct parents. Struct fields also support nested primitive Lists
@@ -1135,6 +1182,8 @@ data files also support unordered Arrow Map fields with primitive scalar keys
 and primitive, nested
 primitive-list, recursive Struct, or List-of-Struct values with primitive
 leaves, including Arrow Null value columns.
+View arrays map to Lance's existing `string` and `binary` logical types; scans
+continue to return the standard Utf8 and Binary arrays.
 Top-level Lance 2.3 Map values also support FixedSizeLists and nested Lists ending in
 FixedSizeLists.
 Map fields with primitive scalar keys and values can also be nested under
@@ -1266,7 +1315,7 @@ console.log(compacted.numFragments, await compacted.countRows());
 
 When replacement fragments are created, compaction publishes a fragment-ID
 reservation version followed by the rewrite version. Supported BTree v1,
-Bitmap v1, Zone Map v0/v1, IVF v3/v4, and FTS v0/v3 segments are rebuilt against
+Bitmap v1, Bloom Filter v0, Zone Map v0/v1, IVF v3/v4, and FTS v0/v3 segments are rebuilt against
 the replacement fragments and committed with the rewrite. V4 IVF_RQ rebuilds
 reuse their stored PCA transform, and coverage for untouched fragments is
 retained. Index readers translate local fragment aliases for these index

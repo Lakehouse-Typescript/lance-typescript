@@ -92,6 +92,8 @@ export type {
   LanceFtsPhraseQuery,
   LanceFtsQuery,
   LanceFtsSearchOptions,
+  LanceFtsSearchPage,
+  LanceFtsSearchPageOptions,
 } from './table/fts-index-search.js';
 export { tokenizeLanceBaseText } from './table/fts-tokenizer.js';
 export type {
@@ -300,6 +302,7 @@ export { addLanceColumns } from './table/dataset-writer.js';
 export { replaceLanceColumns } from './table/dataset-writer.js';
 export { createLanceBTreeIndex } from './table/dataset-writer.js';
 export { createLanceBitmapIndex } from './table/dataset-writer.js';
+export { createLanceBloomFilterIndex } from './table/dataset-writer.js';
 export { createLanceZoneMapIndex } from './table/dataset-writer.js';
 export { createLanceFtsIndex } from './table/dataset-writer.js';
 export { createLanceIvfFlatIndex } from './table/dataset-writer.js';
@@ -317,6 +320,7 @@ export type {
   AddLanceColumnsOptions,
   CreateLanceDatasetOptions,
   CreateLanceBitmapIndexOptions,
+  CreateLanceBloomFilterIndexOptions,
   CreateLanceBTreeIndexOptions,
   CreateLanceFtsIndexOptions,
   CreateLanceZoneMapIndexOptions,
@@ -372,6 +376,8 @@ export type {
   LancePageMetadata,
 } from './file/column-metadata.js';
 export { LanceFileReader, openLanceFile } from './file/reader.js';
+export { DEFAULT_MAX_MATERIALIZED_PAGE_ROWS } from './file/reader.js';
+export { DEFAULT_MAX_DECOMPRESSED_BUFFER_BYTES } from './file/compression.js';
 export type { OpenLanceFileOptions } from './file/reader.js';
 export { LanceV1FileReader, openLanceV1File } from './file/v1-reader.js';
 export type {
