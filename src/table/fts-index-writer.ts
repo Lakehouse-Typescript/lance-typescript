@@ -311,7 +311,7 @@ function buildSinglePartitionLanceFtsIndexSegment(
     fields: [
       metadataField(0, '_posting', 'list', 'repeated'),
       { ...metadataField(1, 'item', 'large_binary'), parentId: 0, nullable: true },
-      metadataField(2, '_max_score', 'float32'),
+      metadataField(2, '_max_score', 'float'),
       metadataField(3, '_length', 'uint32'),
       ...(withPosition ? [
         metadataField(4, '_compressed_position', 'large_binary'),

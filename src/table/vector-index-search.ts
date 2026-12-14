@@ -1515,8 +1515,8 @@ async function readLanceIvfRqCandidates(input: {
   if (rowAddressField?.kind !== 'leaf' || rowAddressField.logicalType !== 'uint64' ||
       binaryCodeField?.kind !== 'leaf' || binaryCodeType?.itemType !== 'uint8' ||
       binaryCodeType.dimension !== binaryCodeBytes ||
-      addField?.kind !== 'leaf' || addField.logicalType !== 'float32' ||
-      scaleField?.kind !== 'leaf' || scaleField.logicalType !== 'float32') return undefined;
+      addField?.kind !== 'leaf' || addField.logicalType !== 'float' ||
+      scaleField?.kind !== 'leaf' || scaleField.logicalType !== 'float') return undefined;
 
   const exBits = rq.numBits - 1;
   let exCodeField: LanceFieldDescriptor | undefined;
@@ -1533,8 +1533,8 @@ async function readLanceIvfRqCandidates(input: {
     if (exCodeField?.kind !== 'leaf' || exCodeType?.itemType !== 'uint8' ||
         (exCodeField.name === '__blocked_ex_codes' && exCodeType.dimension !== blockedBytes) ||
         (exCodeField.name === '__ex_codes' && exCodeType.dimension !== sequentialBytes) ||
-        exAddField?.kind !== 'leaf' || exAddField.logicalType !== 'float32' ||
-        exScaleField?.kind !== 'leaf' || exScaleField.logicalType !== 'float32') return undefined;
+        exAddField?.kind !== 'leaf' || exAddField.logicalType !== 'float' ||
+        exScaleField?.kind !== 'leaf' || exScaleField.logicalType !== 'float') return undefined;
     exCodeLayout = exCodeField.name === '__blocked_ex_codes' ? 'blocked' : 'sequential';
   }
 
@@ -1892,7 +1892,7 @@ async function readLanceIvfHnswCandidates(input: {
       graphNeighborsField?.kind !== 'repeated' || graphNeighborsField.logicalType !== 'list' ||
       graphNeighborsItemField?.kind !== 'leaf' || graphNeighborsItemField.logicalType !== 'uint32' ||
       graphDistanceField?.kind !== 'repeated' || graphDistanceField.logicalType !== 'list' ||
-      graphDistanceItemField?.kind !== 'leaf' || graphDistanceItemField.logicalType !== 'float32' ||
+      graphDistanceItemField?.kind !== 'leaf' || graphDistanceItemField.logicalType !== 'float' ||
       graphVectorIdColumn < 0 || graphNeighborsColumn < 0) {
       throw new LanceError('CORRUPT_FILE', `${indexType} graph schema is invalid`);
   }

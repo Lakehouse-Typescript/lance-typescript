@@ -441,12 +441,20 @@ export async function completeLanceBranch(
   if (storage.openBasePath === undefined) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Storage adapter must support external base paths for shallow branches');
   }
+  if (storage.mutateIfUnchanged === undefined) {
+    throw new LanceError(
+      'UNSUPPORTED_FEATURE',
+      'Branch completion requires conditional mutation to clean up failed publication safely',
+    );
+  }
   const baseIds = allocateBranchBaseIds(source.manifest);
   const targetManifestPath = `tree/${branch}/${formatLanceManifestPath(
     1n,
     parseLanceManifestPath(source.manifestPath)?.naming ?? 'inverted',
   )}`;
-  try {
+  const existingVersions = await storage.list(`tree/${branch}/_versions`);
+  const hasVersionOne = existingVersions.some((path) => parseLanceManifestPath(path)?.version === 1n);
+  if (hasVersionOne) {
     const existing = await LanceDataset.open(storage, { branch, version: 1n });
     const transactionFile = existing.manifest.transactionFile;
     if (transactionFile !== undefined) {
@@ -456,11 +464,8 @@ export async function completeLanceBranch(
           clone.sourcePath === sourceUri && clone.targetBranch === branch) return existing;
     }
     conflict(`Lance branch ${branch} already contains a different version 1 manifest`);
-  } catch (error) {
-    if (!isNotFound(error)) throw error;
   }
-  const unexpectedVersions = await storage.list(`tree/${branch}/_versions`);
-  if (unexpectedVersions.length > 0) {
+  if (existingVersions.length > 0) {
     conflict(`Lance branch destination ${branch} contains version data without its version 1 clone`);
   }
   if (source.manifest.fragmentTreePresent) {
@@ -506,9 +511,29 @@ export async function completeLanceBranch(
     replaceBasePaths: true,
     updatedFragments,
   });
-  await ensureImmutableFile(storage, `tree/${branch}/_transactions/${transactionFile}`, transaction);
-  await ensureImmutableFile(storage, targetManifestPath, manifestBytes);
-  return LanceDataset.open(storage, { branch, version: 1n });
+  const transactionPath = `tree/${branch}/_transactions/${transactionFile}`;
+  try {
+    await ensureImmutableFile(storage, transactionPath, transaction);
+    await ensureImmutableFile(storage, targetManifestPath, manifestBytes);
+    return await LanceDataset.open(storage, { branch, version: 1n });
+  } catch (error) {
+    const cleanupErrors: unknown[] = [];
+    for (const [path, bytes] of [[targetManifestPath, manifestBytes], [transactionPath, transaction]] as const) {
+      try {
+        await storage.mutateIfUnchanged(path, bytes);
+      } catch (cleanupError) {
+        cleanupErrors.push(cleanupError);
+      }
+    }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError(
+        [error, ...cleanupErrors],
+        'Branch publication failed and its partial files could not be cleaned up',
+        { cause: error },
+      );
+    }
+    throw error;
+  }
 }
 
 export async function createLanceBranch(
@@ -520,8 +545,27 @@ export async function createLanceBranch(
   if (storage.openBasePath === undefined) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Storage adapter must support external base paths for shallow branches');
   }
+  if (storage.mutateIfUnchanged === undefined) {
+    throw new LanceError(
+      'UNSUPPORTED_FEATURE',
+      'Branch creation requires conditional mutation to clean up a failed reservation safely',
+    );
+  }
   const reservation = await reserveLanceBranch(storage, name, options);
-  return completeLanceBranch(storage, reservation, options);
+  try {
+    return await completeLanceBranch(storage, reservation, options);
+  } catch (error) {
+    try {
+      await storage.mutateIfUnchanged(encodeBranchRefPath(reservation.branch), reservation.referenceBytes);
+    } catch (cleanupError) {
+      throw new AggregateError(
+        [error, cleanupError],
+        `Branch creation failed and its reservation could not be cleared`,
+        { cause: error },
+      );
+    }
+    throw error;
+  }
 }
 
 function branchOwnsPath(branch: string, path: string): boolean {

@@ -1,5 +1,6 @@
 import {
   Binary,
+  BinaryView,
   Bool,
   DateDay,
   DateMillisecond,
@@ -41,6 +42,7 @@ import {
   Uint32,
   Uint64,
   Utf8,
+  Utf8View,
   Vector,
   type DataType as ArrowDataType,
   type Vector as ArrowVector,
@@ -103,6 +105,7 @@ import {
 } from './manifest-writer.js';
 import {
   type LanceFragmentTreeMutation,
+  getLanceManifestFragmentOverlays,
   getEncodedLanceManifestFragmentFields,
   type LanceManifest,
   type LanceManifestBasePath,
@@ -120,6 +123,12 @@ import {
 import { formatLanceManifestPath, parseLanceExternalManifestPath } from './version-path.js';
 import { buildLanceBTreeIndexSegment, lanceBTreeIndexName } from './btree-index.js';
 import { buildLanceBitmapIndexSegment, lanceBitmapIndexName } from './bitmap-index.js';
+import {
+  buildLanceBloomFilterIndexSegment,
+  lanceBloomFilterIndexName,
+  readLanceBloomFilterParameters,
+  type LanceBloomFilterParameters,
+} from './bloomfilter-index.js';
 import { buildLanceZoneMapSegment, zoneMapIndexName } from './zone-map-index.js';
 import { prepareLanceZoneWriteSeeds, type LanceZoneWriteSeedSettings } from './zone-write-seeds.js';
 import {
@@ -301,9 +310,9 @@ function arrowPrimitiveType(type: ArrowDataType): string {
   if (type instanceof Float16) return 'halffloat';
   if (type instanceof Float32) return 'float';
   if (type instanceof Float64) return 'double';
-  if (type instanceof Utf8) return 'string';
+  if (type instanceof Utf8 || type instanceof Utf8View) return 'string';
   if (type instanceof LargeUtf8) return 'large_string';
-  if (type instanceof Binary) return 'binary';
+  if (type instanceof Binary || type instanceof BinaryView) return 'binary';
   if (type instanceof LargeBinary) return 'large_binary';
   if (type instanceof DateDay) return 'date32:day';
   if (type instanceof DateMillisecond) return 'date64:ms';
@@ -337,8 +346,9 @@ function arrowFieldLogicalType(field: ArrowField): string {
     return 'json';
   }
   if (extensionName === 'arrow.json') {
-    if (!(field.type instanceof Utf8) && !(field.type instanceof LargeUtf8)) {
-      throw new LanceError('INVALID_ARGUMENT', 'Arrow JSON text fields require Utf8 or LargeUtf8 values');
+    if (!(field.type instanceof Utf8) && !(field.type instanceof Utf8View) &&
+        !(field.type instanceof LargeUtf8)) {
+      throw new LanceError('INVALID_ARGUMENT', 'Arrow JSON text fields require Utf8, Utf8View, or LargeUtf8 values');
     }
     return 'json';
   }
@@ -730,8 +740,8 @@ function readArrowVector(
   metadata?: ReadonlyMap<string, string> | null,
 ): LanceWritableColumnValue[] {
   if (metadata?.get('ARROW:extension:name') === 'arrow.json') {
-    if (!(type instanceof Utf8) && !(type instanceof LargeUtf8)) {
-      throw new LanceError('INVALID_ARGUMENT', 'Arrow JSON text fields require Utf8 or LargeUtf8 values');
+    if (!(type instanceof Utf8) && !(type instanceof Utf8View) && !(type instanceof LargeUtf8)) {
+      throw new LanceError('INVALID_ARGUMENT', 'Arrow JSON text fields require Utf8, Utf8View, or LargeUtf8 values');
     }
     const values: LanceWritableColumnValue[] = [];
     for (let index = 0; index < vector.length; index += 1) {
@@ -2125,6 +2135,19 @@ export interface CreateLanceBitmapIndexOptions extends LanceExternalManifestOpti
   readonly signal?: AbortSignal;
 }
 
+export interface CreateLanceBloomFilterIndexOptions extends LanceExternalManifestOptions {
+  readonly branch?: string;
+  readonly compressionCodecs?: LanceCompressionCodecs;
+  readonly enableUnstableDataOverlayFiles?: boolean;
+  readonly enableUnstableFragmentTrees?: boolean;
+  readonly fileVersion?: LanceFileVersion;
+  readonly maxCommitRetries?: number;
+  readonly name?: string;
+  readonly numberOfItems?: number;
+  readonly probability?: number;
+  readonly signal?: AbortSignal;
+}
+
 export interface CreateLanceFtsIndexOptions extends LanceExternalManifestOptions {
   readonly branch?: string;
   readonly enableUnstableDataOverlayFiles?: boolean;
@@ -3463,6 +3486,126 @@ export async function createLanceBitmapIndex(
   }
 }
 
+/** Build and transactionally publish a Bloom Filter v0 index for a top-level scalar field. */
+export async function createLanceBloomFilterIndex(
+  storage: LanceWritableStorage,
+  fieldId: number,
+  options: CreateLanceBloomFilterIndexOptions = {},
+): Promise<LanceDataset> {
+  storage = storageForLanceBranch(storage, options.branch);
+  const maxCommitRetries = options.maxCommitRetries ?? 8;
+  if (!Number.isSafeInteger(maxCommitRetries) || maxCommitRetries < 0) {
+    throw new LanceError('INVALID_ARGUMENT', 'Maximum index commit retries must be a non-negative safe integer');
+  }
+  const parameters: LanceBloomFilterParameters = {
+    numberOfItems: options.numberOfItems ?? 8192,
+    probability: options.probability ?? 0.00057,
+  };
+  if (!Number.isSafeInteger(parameters.numberOfItems) || parameters.numberOfItems < 1) {
+    throw new LanceError('INVALID_ARGUMENT', 'Bloom Filter numberOfItems must be a positive safe integer');
+  }
+  if (!Number.isFinite(parameters.probability) || parameters.probability <= 0 || parameters.probability >= 1) {
+    throw new LanceError('INVALID_ARGUMENT', 'Bloom Filter probability must be between zero and one');
+  }
+  validateSchemaFieldId(fieldId);
+  const openOptions = datasetOpenOptions(options);
+  let current = await LanceDataset.open(storage, openOptions);
+  let retries = 0;
+  while (true) {
+    options.signal?.throwIfAborted();
+    if (current.version >= 0xffff_ffff_ffff_ffffn) {
+      throw new LanceError('UNSUPPORTED_FEATURE', 'Lance dataset version space is exhausted');
+    }
+    const field = current.manifest.fields.find((candidate) => candidate.id === fieldId);
+    if (field === undefined) throw new LanceError('INVALID_ARGUMENT', `Lance dataset has no field id ${fieldId}`);
+    if (field.parentId !== -1 || field.kind !== 'leaf') {
+      throw new LanceError('UNSUPPORTED_FEATURE', 'Bloom Filter creation currently supports top-level scalar fields');
+    }
+    const name = options.name ?? lanceBloomFilterIndexName(field);
+    if (typeof name !== 'string' || name.length === 0) {
+      throw new LanceError('INVALID_ARGUMENT', 'Bloom Filter index name must be a non-empty string');
+    }
+
+    const indexUuid = uuidV4();
+    const segment = await buildLanceBloomFilterIndexSegment(
+      storage,
+      current,
+      field,
+      { uuid: indexUuid, name, ...parameters },
+      {
+        ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
+        ...(options.fileVersion?.major === 2 && options.fileVersion.minor === 3
+          ? { enableUnstableFileVersion23: true }
+          : {}),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      },
+    );
+
+    const transactionUuid = uuidV4().text;
+    const transactionFile = `${current.version}-${transactionUuid}.txn`;
+    let wroteIndex = false;
+    let wroteTransaction = false;
+    const cleanup = async (): Promise<void> => {
+      await Promise.all([
+        ...(wroteIndex ? [storage.deleteIfExists?.(segment.filePath)] : []),
+        ...(wroteTransaction ? [storage.deleteIfExists?.(`_transactions/${transactionFile}`)] : []),
+      ]);
+    };
+
+    let published = false;
+    const nextVersion = current.version + 1n;
+    try {
+      if (!await storage.writeIfAbsent(segment.filePath, segment.fileContents)) {
+        throw new LanceError('IO_FAILURE', 'Generated Bloom Filter index path already exists');
+      }
+      wroteIndex = true;
+      const previousSection = await readIndexSectionBytes(storage, current, options.signal);
+      const updatedSection = updateIndexSectionForReplacement(previousSection, current, name, segment.metadata);
+      const transaction = encodeCreateIndexTransaction(
+        current.version,
+        transactionUuid,
+        segment.metadata,
+        updatedSection.removedMetadata,
+      );
+      if (!await storage.writeIfAbsent(`_transactions/${transactionFile}`, transaction)) {
+        throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
+      }
+      wroteTransaction = true;
+      const manifest: LanceManifest = {
+        ...current.manifest,
+        version: nextVersion,
+        ...(current.manifest.fragmentTreePresent ? { fragments: [] } : {}),
+        transactionFile,
+        transactionSectionPosition: 0n,
+        indexSectionPosition: current.manifest.indexSectionPosition ?? 0n,
+      };
+      const manifestBytes = writeLanceManifestFile(manifest, {
+        transactionFile,
+        inlineTransaction: transaction,
+        indexSection: updatedSection.section,
+        preserveExistingManifest: current.manifest,
+      });
+      const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
+      published = await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options);
+    } catch (error) {
+      await cleanup();
+      throw error;
+    }
+    if (published) return LanceDataset.open(storage, { ...openOptions, version: nextVersion });
+    await cleanup();
+
+    const latest = await LanceDataset.open(storage, openOptions);
+    if (latest.version <= current.version) {
+      throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
+    }
+    if (retries >= maxCommitRetries) {
+      throw new LanceError('CONFLICT', 'Bloom Filter index creation could not commit within the configured retry limit');
+    }
+    current = latest;
+    retries += 1;
+  }
+}
+
 /** Creates and commits a V3 IVF_FLAT vector index for a top-level vector field. */
 export function createLanceIvfFlatIndex(
   storage: LanceWritableStorage,
@@ -4189,17 +4332,12 @@ function validateSchemaFieldId(fieldId: number): void {
 
 function maxAllocatedFieldId(dataset: LanceDataset): number {
   const storedMaximum = dataset.manifest.maxAllocatedFieldId;
-  const nonReusable = (dataset.manifest.writerFeatureFlags & (1n << 15n)) !== 0n;
+  const nonReusableFieldIdFlag = 1n << 15n;
+  const nonReusable = (dataset.manifest.writerFeatureFlags & nonReusableFieldIdFlag) !== 0n;
   if (nonReusable !== (storedMaximum !== undefined)) {
     throw new LanceError('CORRUPT_FILE', 'Lance field-ID allocator metadata and writer feature flag do not match');
   }
   if (storedMaximum !== undefined) return storedMaximum;
-  if (dataset.manifest.fragments.some((fragment) => fragment.overlays.length > 0)) {
-    throw new LanceError(
-      'UNSUPPORTED_FEATURE',
-      'Adding columns to a legacy table with overlays requires a field-ID high-water mark',
-    );
-  }
   let maximum = -1;
   for (const field of dataset.manifest.fields) {
     if (field.id >= 0) maximum = Math.max(maximum, field.id);
@@ -4207,6 +4345,11 @@ function maxAllocatedFieldId(dataset: LanceDataset): number {
   for (const fragment of dataset.manifest.fragments) {
     for (const file of fragment.files) {
       for (const fieldId of file.fieldIds) {
+        if (fieldId >= 0) maximum = Math.max(maximum, fieldId);
+      }
+    }
+    for (const overlay of getLanceManifestFragmentOverlays(fragment)) {
+      for (const fieldId of overlay.dataFile.fieldIds) {
         if (fieldId >= 0) maximum = Math.max(maximum, fieldId);
       }
     }
@@ -4443,6 +4586,38 @@ function lengthPrefixSection(bytes: Uint8Array, label: string): Uint8Array {
   return concatBytes([prefix, bytes]);
 }
 
+function pruneDroppedFieldIndexes(
+  section: Uint8Array | undefined,
+  dataset: LanceDataset,
+  droppedFieldIds: ReadonlySet<number>,
+): Uint8Array | undefined {
+  if (section === undefined || droppedFieldIds.size === 0) return section;
+  if (section.byteLength < 4) throw new LanceError('CORRUPT_FILE', 'Lance index section is truncated');
+  const sectionLength = new DataView(section.buffer, section.byteOffset, section.byteLength).getUint32(0, true);
+  if (sectionLength !== section.byteLength - 4) {
+    throw new LanceError('CORRUPT_FILE', 'Lance index section length prefix does not match its payload');
+  }
+  const chunks: Uint8Array[] = [];
+  let index = 0;
+  let changed = false;
+  for (const field of readProtoFields(section.subarray(4))) {
+    if (field.number !== 1) {
+      chunks.push(field.encoded);
+      continue;
+    }
+    const metadata = dataset.indices[index++];
+    if (metadata === undefined) throw new LanceError('CORRUPT_FILE', 'Index metadata count is inconsistent');
+    if (metadata.fields.some((fieldId) => droppedFieldIds.has(fieldId)) ||
+        metadata.coveringFields.some((fieldId) => droppedFieldIds.has(fieldId))) {
+      changed = true;
+      continue;
+    }
+    chunks.push(field.encoded);
+  }
+  if (index !== dataset.indices.length) throw new LanceError('CORRUPT_FILE', 'Index metadata count is inconsistent');
+  return changed ? lengthPrefixSection(concatBytes(chunks), 'Lance index section') : section;
+}
+
 function pruneIndexCoverage(
   section: Uint8Array | undefined,
   dataset: LanceDataset,
@@ -4584,12 +4759,15 @@ interface RebuiltRewriteIndex {
 
 function rewriteableIndexKind(
   metadata: LanceIndexMetadata,
-): 'btree' | 'bitmap' | 'zone_map' | 'vector' | 'fts' | undefined {
+): 'btree' | 'bitmap' | 'bloom_filter' | 'zone_map' | 'vector' | 'fts' | undefined {
   if (metadata.indexFeatureFlags !== 0n || metadata.fields.length !== 1 ||
       metadata.coveringFields.length > 0 || metadata.details === undefined) return undefined;
   const typeUrl = metadata.details.typeUrl.toLowerCase();
   if (typeUrl.endsWith('lance.table.btreeindexdetails') && metadata.indexVersion === 1) return 'btree';
   if (typeUrl.endsWith('lance.table.bitmapindexdetails') && metadata.indexVersion === 1) return 'bitmap';
+  if (typeUrl.endsWith('lance.index.pb.bloomfilterindexdetails') && metadata.indexVersion === 0) {
+    return 'bloom_filter';
+  }
   if (typeUrl.endsWith('lance.table.zonemapindexdetails') &&
       (metadata.indexVersion === 0 || metadata.indexVersion === 1)) return 'zone_map';
   if (typeUrl.endsWith('lance.index.pb.vectorindexdetails') &&
@@ -5212,6 +5390,27 @@ async function rebuildIndexesForRewrite(
         });
         metadataBytes = segment.metadata;
         files = [{ path: segment.filePath, contents: segment.fileContents }];
+      } else if (kind === 'bloom_filter') {
+        const parameters = await readLanceBloomFilterParameters(dataset, metadata, {
+          ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
+          ...(options.fileVersion?.major === 2 && options.fileVersion.minor === 3
+            ? { enableUnstableFileVersion23: true }
+            : {}),
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+        });
+        const segment = await buildLanceBloomFilterIndexSegment(storage, indexDataset, field, {
+          uuid,
+          name: metadata.name,
+          ...parameters,
+        }, {
+          ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
+          ...(options.fileVersion?.major === 2 && options.fileVersion.minor === 3
+            ? { enableUnstableFileVersion23: true }
+            : {}),
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+        });
+        metadataBytes = segment.metadata;
+        files = [{ path: segment.filePath, contents: segment.fileContents }];
       } else if (kind === 'zone_map') {
         const segment = await buildLanceZoneMapSegment(storage, indexDataset, field, {
           uuid,
@@ -5552,6 +5751,9 @@ export async function projectLanceSchema(
       throw new LanceError('UNSUPPORTED_FEATURE', 'Lance dataset version space is exhausted');
     }
 
+    const fieldIdHighWaterMark = maxAllocatedFieldId(current);
+    const nonReusableFieldIdFlag = 1n << 15n;
+
     const transactionUuid = uuidV4().text;
     const transactionFile = current.version + '-' + transactionUuid + '.txn';
     const transaction = encodeProjectTransaction(current.version, transactionUuid, fields);
@@ -5563,16 +5765,24 @@ export async function projectLanceSchema(
       ...current.manifest,
       version: nextVersion,
       fields,
+      writerFeatureFlags: current.manifest.writerFeatureFlags | nonReusableFieldIdFlag,
+      maxAllocatedFieldId: fieldIdHighWaterMark,
       ...(current.manifest.fragmentTreePresent ? { fragments: [] } : {}),
       transactionFile,
       transactionSectionPosition: 0n,
     };
-    const indexSection = await readIndexSectionBytes(storage, current, options.signal);
+    const rawIndexSection = await readIndexSectionBytes(storage, current, options.signal);
+    const retainedFieldIds = new Set(fields.map((field) => field.id));
+    const droppedFieldIds = new Set(current.manifest.fields
+      .filter((field) => !retainedFieldIds.has(field.id))
+      .map((field) => field.id));
+    const indexSection = pruneDroppedFieldIndexes(rawIndexSection, current, droppedFieldIds);
     const manifestBytes = writeLanceManifestFile(manifest, {
       transactionFile,
       inlineTransaction: transaction,
       preserveExistingManifest: current.manifest,
       replaceSchema: true,
+      replaceMaxAllocatedFieldId: true,
       ...(indexSection === undefined ? {} : { indexSection }),
     });
     const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
@@ -6255,10 +6465,8 @@ export async function addLanceColumns(
       fields: assignedSchema.fields,
       metadata: schemaMetadata,
     };
-    const hasNonReusableFieldIds = current.manifest.maxAllocatedFieldId !== undefined;
-    const newMaxAllocatedFieldId = hasNonReusableFieldIds
-      ? previousMaximum + assignedSchema.fields.length
-      : undefined;
+    const nonReusableFieldIdFlag = 1n << 15n;
+    const newMaxAllocatedFieldId = previousMaximum + assignedSchema.fields.length;
     const fileVersion = hasBackfillFiles
       ? appendFileVersion(current.manifest.dataFormat?.version, options.fileVersion)
       : undefined;
@@ -6345,13 +6553,13 @@ export async function addLanceColumns(
         lanceLogicalTypeUsesDecimal32Or64(field.logicalType))
         ? current.manifest.readerFeatureFlags | (1n << 23n)
         : current.manifest.readerFeatureFlags,
-      writerFeatureFlags: converted.schema.fields.some((field) =>
-        lanceLogicalTypeUsesDecimal32Or64(field.logicalType))
-        ? current.manifest.writerFeatureFlags | (1n << 23n)
-        : current.manifest.writerFeatureFlags,
+      writerFeatureFlags: current.manifest.writerFeatureFlags | nonReusableFieldIdFlag |
+        (converted.schema.fields.some((field) => lanceLogicalTypeUsesDecimal32Or64(field.logicalType))
+          ? 1n << 23n
+          : 0n),
       fragments: fragmentTree === undefined ? nextFragments : [],
       ...(fragmentTree === undefined ? {} : { fragmentTree }),
-      ...(newMaxAllocatedFieldId === undefined ? {} : { maxAllocatedFieldId: newMaxAllocatedFieldId }),
+      maxAllocatedFieldId: newMaxAllocatedFieldId,
       transactionFile,
       transactionSectionPosition: 0n,
     };
@@ -6362,7 +6570,7 @@ export async function addLanceColumns(
       preserveExistingManifest: current.manifest,
       replaceSchema: true,
       replaceSchemaMetadata: true,
-      replaceMaxAllocatedFieldId: hasNonReusableFieldIds,
+      replaceMaxAllocatedFieldId: true,
       ...(fragmentTree === undefined ? { updatedFragments } : {}),
       ...(indexSection === undefined ? {} : { indexSection }),
     });

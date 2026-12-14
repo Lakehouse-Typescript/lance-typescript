@@ -110,9 +110,12 @@ function parseU64Segment(bytes: Uint8Array): ParsedU64Segment {
   if (encoding.number === 1 || encoding.number === 2 || encoding.number === 3) {
     const startField = nested.find((field) => field.number === 1);
     const endField = nested.find((field) => field.number === 2);
-    if (startField === undefined || endField === undefined) corrupt('Lance uint64 range is missing a bound');
-    const start = requireU64(asInteger(startField, 'uint64 range start'), 'range start');
-    const end = requireU64(asInteger(endField, 'uint64 range end'), 'range end');
+    const start = startField === undefined
+      ? 0n
+      : requireU64(asInteger(startField, 'uint64 range start'), 'range start');
+    const end = endField === undefined
+      ? 0n
+      : requireU64(asInteger(endField, 'uint64 range end'), 'range end');
     if (end < start) corrupt('Lance uint64 range ends before it starts');
     if (end === start) corrupt('Lance uint64 segment cannot be empty');
     const rangeLength = end - start;

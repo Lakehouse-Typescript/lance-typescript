@@ -1,5 +1,4 @@
 import { LanceError } from '../errors.js';
-import { LanceFileReader } from '../file/reader.js';
 import type { LanceCompressionCodecs } from '../file/compression.js';
 import type { LanceFieldDescriptor, LanceSchemaDescriptor } from '../file/descriptor.js';
 import { writePrimitiveLanceFile, type LancePrimitiveColumnValue } from '../file/primitive-writer.js';
@@ -9,6 +8,10 @@ import { concatBytes, encodeProtoBytes, encodeProtoInt32, encodeProtoString, enc
 import { LanceDataset } from './dataset.js';
 import { writeLanceRoaringDeletionVector } from './deletion-vector.js';
 import type { LanceManifestDataFile, LanceManifestFragment } from './manifest.js';
+import {
+  getLanceScalarIndexColumnMapping,
+  openLanceScalarIndexColumnReader,
+} from './scalar-index-reader.js';
 
 export const LANCE_BTREE_PAGE_SIZE = 4096;
 
@@ -228,26 +231,20 @@ export async function buildLanceBTreeIndexSegment(
       coveredFragments.push(fragment.id);
       continue;
     }
-    const fieldIndex = dataFile.fieldIds.indexOf(field.id);
-    const columnIndex = dataFile.columnIndices[fieldIndex];
-    if (columnIndex === undefined || columnIndex < 0) continue;
-    if (dataFile.fileMajorVersion !== 2) {
-      throw new LanceError('UNSUPPORTED_FEATURE', 'BTree creation currently reads Lance 2.x data files');
-    }
+    const mapping = getLanceScalarIndexColumnMapping(dataFile, field.id);
+    if (mapping === undefined) continue;
     const file = await openDataFile(storage, dataset, dataFile);
     try {
-      const reader = await LanceFileReader.open(file, {
-        ...(options.signal === undefined ? {} : { signal: options.signal }),
-        ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
-        ...(options.enableUnstableFileVersion23 ? { enableUnstableFileVersion23: true } : {}),
-      });
-      const storedField = reader.schema.fields.find((candidate) => candidate.id === field.id);
-      if (storedField === undefined || storedField.kind !== 'leaf' || storedField.parentId !== -1 ||
-          storedField.logicalType !== field.logicalType) {
-        throw new LanceError('CORRUPT_FILE', `Field ${field.id} does not match its stored Lance data column`);
-      }
+      const column = await openLanceScalarIndexColumnReader(
+        file,
+        dataFile,
+        mapping,
+        dataset.manifest.fields,
+        field,
+        options,
+      );
       let rowOffset = 0n;
-      for await (const value of reader.streamPrimitiveColumn(columnIndex, field.logicalType)) {
+      for await (const value of column.values) {
         options.signal?.throwIfAborted();
         if (rowOffset >= fragment.physicalRows) {
           throw new LanceError('CORRUPT_FILE', `Field ${field.id} has more values than fragment ${fragment.id}`);

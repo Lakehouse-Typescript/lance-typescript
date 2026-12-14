@@ -1,4 +1,5 @@
 import { LanceError } from '../errors.js';
+import type { RecordBatch } from 'apache-arrow';
 import { LanceFileReader } from '../file/reader.js';
 import type { LanceCompressionCodecs } from '../file/compression.js';
 import type { LanceManifest } from './manifest.js';
@@ -51,6 +52,15 @@ export interface LanceFtsSearchOptions {
   readonly k?: number;
   readonly fieldIds?: readonly number[];
   readonly signal?: AbortSignal;
+}
+
+export interface LanceFtsSearchPageOptions extends LanceFtsSearchOptions {
+  readonly searchAfter?: string;
+}
+
+export interface LanceFtsSearchPage {
+  readonly batch: RecordBatch;
+  readonly nextCursor?: string;
 }
 
 export interface LanceFtsIndexSearchData {
@@ -169,6 +179,11 @@ function parseTokenizer(value: string): LanceFtsIndexSearchData['tokenizer'] {
     }
     return value;
   };
+  const parsedMinNgramLength = uintParam(minNgramLength, 'min_ngram_length');
+  const parsedMaxNgramLength = uintParam(maxNgramLength, 'max_ngram_length');
+  const parsedPrefixOnly = params.prefix_only === undefined
+    ? undefined
+    : booleanParam('prefix_only', false);
   if (maxTokenLength !== null && maxTokenLength !== undefined) uintParam(maxTokenLength, 'max_token_length');
   const codeOption = (key: string, fallback: boolean): boolean | undefined => {
     if (params[key] === undefined) return undefined;
@@ -193,9 +208,15 @@ function parseTokenizer(value: string): LanceFtsIndexSearchData['tokenizer'] {
       maxTokenLength === undefined ? {} : { maxTokenLength: maxTokenLength as number }),
     lowerCase: booleanParam('lower_case', true),
     asciiFolding: booleanParam('ascii_folding', true),
-    ...(minNgramLength === undefined ? {} : { minNgramLength: uintParam(minNgramLength, 'min_ngram_length')! }),
-    ...(maxNgramLength === undefined ? {} : { maxNgramLength: uintParam(maxNgramLength, 'max_ngram_length')! }),
-    ...(params.prefix_only === undefined ? {} : { prefixOnly: booleanParam('prefix_only', false) }),
+    ...(baseTokenizer !== 'ngram' || parsedMinNgramLength === undefined ? {} : {
+      minNgramLength: parsedMinNgramLength,
+    }),
+    ...(baseTokenizer !== 'ngram' || parsedMaxNgramLength === undefined ? {} : {
+      maxNgramLength: parsedMaxNgramLength,
+    }),
+    ...(baseTokenizer !== 'ngram' || parsedPrefixOnly === undefined ? {} : {
+      prefixOnly: parsedPrefixOnly,
+    }),
     ...(params.split_identifiers === undefined ? {} : { splitIdentifiers: booleanParam('split_identifiers', false) }),
     ...(codeOption('split_on_numerics', true) === undefined ? {} : {
       splitOnNumerics: codeOption('split_on_numerics', true)!,
@@ -574,7 +595,7 @@ async function readPartition(
   if (queryTerms.size === 0) return { documentLengths: docs, postingsByToken, positionsByToken };
   await withReader(storage, manifest, metadata, invertPath, options, async (reader) => {
     const rowIdIndex = primitiveFieldIndex(reader, '_rowid', 'uint64');
-    const frequencyIndex = primitiveFieldIndex(reader, '_frequency', 'float32');
+    const frequencyIndex = primitiveFieldIndex(reader, '_frequency', 'float');
     const offsets = parseOffsets(reader.schema.metadata, tokenData.tokenById.size, reader.numRows);
     const ranges: PostingRange[] = [];
     for (const token of queryTerms) {
@@ -591,7 +612,7 @@ async function readPartition(
       ? await readInt32Lists(reader, primitiveListFieldIndex(reader, '_position', 'int32'), '_position', ranges)
       : undefined;
     const rowIds = reader.streamPrimitiveColumn(rowIdIndex, 'uint64')[Symbol.asyncIterator]();
-    const frequencies = reader.streamPrimitiveColumn(frequencyIndex, 'float32')[Symbol.asyncIterator]();
+    const frequencies = reader.streamPrimitiveColumn(frequencyIndex, 'float')[Symbol.asyncIterator]();
     let activeRange = 0;
     try {
       for (let rowIndex = 0n; rowIndex < reader.numRows; rowIndex += 1n) {
@@ -736,7 +757,7 @@ async function readModernPartition(
       '_posting',
     );
     const lengths = await readPrimitiveColumn(reader, '_length', 'uint32');
-    const maxScores = await readPrimitiveColumn(reader, '_max_score', 'float32');
+    const maxScores = await readPrimitiveColumn(reader, '_max_score', 'float');
     if (postingLists.length !== lengths.length || postingLists.length !== maxScores.length) {
       throw new LanceError('CORRUPT_FILE', 'FTS posting columns have different lengths');
     }

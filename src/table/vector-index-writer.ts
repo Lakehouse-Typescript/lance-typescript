@@ -1402,7 +1402,7 @@ function encodeHnswIndexFile(
       { ...metadataField(1, '__neighbors', 'list', true), kind: 'repeated' },
       { ...metadataField(2, 'item', 'uint32', true), parentId: 1 },
       { ...metadataField(3, '_distance', 'list', true), kind: 'repeated' },
-      { ...metadataField(4, 'item', 'float32', true), parentId: 3 },
+      { ...metadataField(4, 'item', 'float', true), parentId: 3 },
     ],
     metadata: new Map([
       ['lance:index', new TextEncoder().encode(JSON.stringify({
@@ -1765,7 +1765,7 @@ export function buildLanceIvfRqIndexSegment(
     throw new LanceError('INVALID_ARGUMENT', 'IVF_RQ trained PCA model dimensions do not match the indexed vector field');
   }
   const indexDimension = pcaModel?.outputDimension ?? vectorType.dimension;
-  const indexItemType = pcaModel === undefined ? vectorType.itemType : 'float32';
+  const indexItemType = pcaModel === undefined ? vectorType.itemType : 'float';
   const indexedRows = pcaModel === undefined
     ? input.rows
     : input.rows.map((row) => ({
@@ -1900,9 +1900,9 @@ export function buildLanceIvfRqIndexSegment(
   const fields = [
     metadataField(0, '_rowaddr', 'uint64', true),
     metadataField(1, '_rabit_codes', `fixed_size_list:uint8:${codeBytes}`, true),
-    metadataField(2, '__add_factors', 'float32', true),
-    metadataField(3, '__scale_factors', 'float32', true),
-    metadataField(4, '__error_factors', 'float32', true),
+    metadataField(2, '__add_factors', 'float', true),
+    metadataField(3, '__scale_factors', 'float', true),
+    metadataField(4, '__error_factors', 'float', true),
   ];
   const columns: { fieldId: number; values: readonly LancePrimitiveColumnValue[] }[] = [
     { fieldId: 0, values: rowAddresses },
@@ -1914,8 +1914,8 @@ export function buildLanceIvfRqIndexSegment(
   if (exBits > 0) {
     fields.push(
       metadataField(5, '__blocked_ex_codes', `fixed_size_list:uint8:${exCodeBytes}`, true),
-      metadataField(6, '__add_factors_ex', 'float32', true),
-      metadataField(7, '__scale_factors_ex', 'float32', true),
+      metadataField(6, '__add_factors_ex', 'float', true),
+      metadataField(7, '__scale_factors_ex', 'float', true),
     );
     columns.push(
       { fieldId: 5, values: blockedExCodes },

@@ -10,6 +10,10 @@ import { LanceRoaringDeletionVectorBuilder, writeLanceRoaringDeletionVector } fr
 import { writeLanceRowAddrTreeMapFromBitmaps } from './row-addr-tree-map.js';
 import { readLanceZoneWriteSeedNullBitmap, readLanceZoneWriteSeeds } from './zone-write-seeds.js';
 import type { LanceManifestDataFile, LanceManifestFragment } from './manifest.js';
+import {
+  getLanceScalarIndexColumnMapping,
+  openLanceScalarIndexColumnReader,
+} from './scalar-index-reader.js';
 
 export interface LanceZoneMapSegment {
   readonly filePath: string;
@@ -359,26 +363,20 @@ export async function buildLanceZoneMapSegment(
       if (storeNullBitmap && fragment.physicalRows > 0n) nullBitmaps.set(fragment.id, new Uint8Array(0));
       continue;
     }
-    const fieldIndex = dataFile.fieldIds.indexOf(field.id);
-    const columnIndex = dataFile.columnIndices[fieldIndex];
-    if (columnIndex === undefined || columnIndex < 0) continue;
-    if (dataFile.fileMajorVersion !== 2) {
-      throw new LanceError('UNSUPPORTED_FEATURE', 'Zone Map creation currently reads Lance 2.x data files');
-    }
+    const mapping = getLanceScalarIndexColumnMapping(dataFile, field.id);
+    if (mapping === undefined) continue;
     const file = await openDataFile(storage, dataset, dataFile);
     try {
-      const reader = await LanceFileReader.open(file, {
-        ...(options.signal === undefined ? {} : { signal: options.signal }),
-        ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
-        ...(options.enableUnstableFileVersion23 ? { enableUnstableFileVersion23: true } : {}),
-      });
-      const storedField = reader.schema.fields.find((candidate) => candidate.id === field.id);
-      if (storedField === undefined || storedField.kind !== 'leaf' || storedField.parentId !== -1 ||
-          storedField.logicalType !== field.logicalType) {
-        throw new LanceError('CORRUPT_FILE', `Field ${field.id} does not match its stored Lance data column`);
-      }
-      if (useSeeds) {
-        const seeds = await readLanceZoneWriteSeeds(reader, storedField, rowsPerZone, options.signal);
+      const column = await openLanceScalarIndexColumnReader(
+        file,
+        dataFile,
+        mapping,
+        dataset.manifest.fields,
+        field,
+        options,
+      );
+      if (useSeeds && column.kind === 'v2') {
+        const seeds = await readLanceZoneWriteSeeds(column.reader, column.storedField, rowsPerZone, options.signal);
         if (seeds !== undefined) {
           let seedRow = 0n;
           for (const seed of seeds) {
@@ -403,14 +401,14 @@ export async function buildLanceZoneMapSegment(
               nullBitmaps.set(fragment.id, new Uint8Array(0));
             } else if (totalNullCount > 0n) {
               const seedBitmap = await readLanceZoneWriteSeedNullBitmap(
-                reader,
-                storedField,
+                column.reader,
+                column.storedField,
                 totalNullCount,
                 options.signal,
               );
               const bitmap = seedBitmap ?? await readNullBitmapFromColumn(
-                reader,
-                columnIndex,
+                column.reader,
+                column.columnIndex,
                 field.logicalType,
                 fragment.physicalRows,
                 totalNullCount,
@@ -438,7 +436,7 @@ export async function buildLanceZoneMapSegment(
       const fragmentStart = rows.min.length;
       let min: LancePrimitiveColumnValue | null = null;
       let max: LancePrimitiveColumnValue | null = null;
-      for await (const value of reader.streamPrimitiveColumn(columnIndex, field.logicalType)) {
+      for await (const value of column.values) {
         options.signal?.throwIfAborted();
         if (rowCount >= fragment.physicalRows) {
           throw new LanceError('CORRUPT_FILE', `Field ${field.id} has more values than fragment ${fragment.id}`);

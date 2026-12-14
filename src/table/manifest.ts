@@ -5,6 +5,7 @@ import {
 } from './deletion-vector.js';
 import {
   parseLanceFieldDescriptor,
+  validateLanceFieldParentGraph,
   type LanceFieldDescriptor,
 } from '../file/descriptor.js';
 import { lanceLogicalTypeUsesDecimal32Or64 } from '../file/decimal.js';
@@ -962,6 +963,7 @@ export function parseLanceManifest(bytes: Uint8Array): LanceManifest {
   if (schemaFields.some((field) => field.id < 0)) {
     throw new LanceError('CORRUPT_FILE', 'Lance manifest schema uses a reserved negative field id');
   }
+  validateLanceFieldParentGraph(schemaFields);
   const overlayFeatureFlag = 1n << 6n;
   const readerHasOverlayFlag = (readerFeatureFlags & overlayFeatureFlag) !== 0n;
   const writerHasOverlayFlag = (writerFeatureFlags & overlayFeatureFlag) !== 0n;
