@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { numberToFloatBits } from '../dist/file/pco.js';
 import { encodePcoFloatFile } from '../dist/file/pco-writer.js';
+import { decompressLanceBuffer } from '../dist/file/compression.js';
 import { LanceError } from '../dist/errors.js';
 import { decodePrimitiveColumnLevelsPage } from '../dist/file/primitive-reader.js';
 import { concatBytes as concat, encodeProtoBytes as bytes, encodeProtoUint as uint } from '../dist/protobuf/writer.js';
@@ -34,7 +35,7 @@ function fixture(dictionaryEncoding, dictionaryBytes) {
     readPageBuffers: async () => buffers,
     async decompressBuffer(scheme, data) {
       if (scheme !== 'zstd') throw new LanceError('UNSUPPORTED_FEATURE', 'Codec is unavailable');
-      return zstdDecompressSync(data);
+      return decompressLanceBuffer({ zstd: zstdDecompressSync }, scheme, data);
     },
   };
   return (logicalType) => decodePrimitiveColumnLevelsPage(reader, 0, 0, page, logicalType);
