@@ -66,6 +66,10 @@ export function assertScalarPredicate(
   if (predicate.operator === 'in' && !Array.isArray(predicate.values)) {
     throw new LanceError('INVALID_ARGUMENT', 'The in predicate requires a values array');
   }
+  if (predicate.operator !== 'in' && predicate.operator !== 'isNull' && predicate.operator !== 'isNotNull' &&
+      !('value' in predicate)) {
+    throw new LanceError('INVALID_ARGUMENT', 'Scalar predicate operator requires a comparison value');
+  }
   const values = predicate.operator === 'in'
     ? predicate.values
     : 'value' in predicate

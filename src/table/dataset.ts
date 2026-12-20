@@ -1,6 +1,7 @@
 import { LanceError } from '../errors.js';
 import { decodeLanceJsonText } from './jsonb.js';
 import { parseLanceDecimalType } from '../file/decimal.js';
+import { encodeFloat16 } from '../file/float16.js';
 import { fixedSizeListItemNullability } from '../file/fixed-size-list.js';
 import {
   Binary,
@@ -51,9 +52,11 @@ import {
   type Vector as ArrowVector,
 } from 'apache-arrow';
 import {
+  copyEncodedLanceManifestFields,
   countManifestRows,
   getLanceManifestFragmentOverlays,
   getLanceManifestOverlayCoverage,
+  validateLanceInlineDeletionMetadata,
   validateLanceRowLineageMetadata,
   type LanceManifest,
   type LanceManifestDataOverlay,
@@ -110,6 +113,7 @@ import {
   type LancePackedStructField,
   type LanceLegacyListPageRanges,
   isVariableWidthType,
+  lancePageLogicalRowCount,
 } from '../file/primitive-reader.js';
 import { primitiveByteWidth } from '../file/primitive-reader.js';
 import { readExact, type RandomAccessFile } from '../io/random-access-file.js';
@@ -220,11 +224,11 @@ interface LanceLegacySelectedListRowRange {
   readonly isNull: boolean;
 }
 
-const EMPTY_DELETION_VECTOR: LanceDeletionVector = {
+const EMPTY_DELETION_VECTOR: LanceDeletionVector = Object.freeze({
   cardinality: 0n,
   has: () => false,
   values: () => [],
-};
+});
 
 const ROW_LINEAGE_FIELDS = new Map<number, LanceFieldDescriptor>([
   [-3, {
@@ -281,9 +285,13 @@ function listChildField(
   return children[0]!;
 }
 
-function isLegacyListLogicalType(logicalType: string): boolean {
+function isListLogicalType(logicalType: string): boolean {
   return logicalType === 'list' || logicalType === 'large_list' ||
     logicalType === 'list.struct' || logicalType === 'large_list.struct';
+}
+
+function isLargeListLogicalType(logicalType: string): boolean {
+  return logicalType === 'large_list' || logicalType === 'large_list.struct';
 }
 
 function fixedSizeListType(logicalType: string): { readonly itemType: string; readonly dimension: number } | undefined {
@@ -389,6 +397,165 @@ function structChildFields(
     throw new LanceError('UNSUPPORTED_FEATURE', 'Struct scans require struct parent fields');
   }
   return fields.filter((candidate) => candidate.parentId === field.id);
+}
+
+function mapEntriesField(
+  field: LanceManifest['fields'][number],
+  fields: readonly LanceManifest['fields'][number][],
+): LanceManifest['fields'][number] {
+  const children = fields.filter((candidate) => candidate.parentId === field.id);
+  const entries = children[0];
+  if (field.kind !== 'repeated' || field.logicalType !== 'map' || children.length !== 1 ||
+      entries?.kind !== 'parent' || entries.logicalType !== 'struct' || entries.nullable) {
+    throw new LanceError('CORRUPT_FILE', 'Map field must contain one non-nullable entries Struct');
+  }
+  return entries;
+}
+
+function dataFileForField(
+  fragment: LanceManifestFragment,
+  field: LanceManifest['fields'][number],
+  fields: readonly LanceManifest['fields'][number][],
+): LanceManifestDataFile | undefined {
+  const direct = fragment.files.find((file) => file.fieldIds.includes(field.id));
+  if (direct !== undefined) return direct;
+  const packedRoot = packedStructFieldPath(field, fields)?.[0];
+  if (packedRoot !== undefined && packedRoot.id !== field.id) {
+    return fragment.files.find((file) => file.fieldIds.includes(packedRoot.id));
+  }
+  if (field.kind === 'leaf') return undefined;
+
+  // Lance 2.1+ files can list only physical leaves in their field mappings.
+  const fieldsById = new Map(fields.map((candidate) => [candidate.id, candidate]));
+  return fragment.files.find((file) => file.fileMajorVersion === 2 && file.fileMinorVersion >= 1 &&
+    file.fieldIds.some((id) => {
+      let current = fieldsById.get(id);
+      while (current !== undefined && current.parentId !== -1) {
+        if (current.parentId === field.id) return true;
+        current = fieldsById.get(current.parentId);
+      }
+      return false;
+    }));
+}
+
+function nonLeafColumnIndex(file: LanceManifestDataFile, fieldId: number): number | undefined {
+  const index = file.fieldIds.indexOf(fieldId);
+  if (index >= 0) return file.columnIndices[index];
+  return file.fileMajorVersion === 2 && file.fileMinorVersion >= 1 ? -1 : undefined;
+}
+
+function missingMapValueFields(
+  file: LanceManifestDataFile,
+  storedFields: ReadonlyMap<number, LanceManifest['fields'][number]>,
+  expectedFields: readonly LanceManifest['fields'][number][],
+  valueField: LanceManifest['fields'][number],
+): ReadonlySet<number> {
+  // A missing nullable subtree is supplied as null when reading an older file.
+  const expectedById = new Map(expectedFields.map((field) => [field.id, field]));
+  const missing = new Set<number>();
+  for (const expected of expectedFields) {
+    const stored = storedFields.get(expected.id);
+    if (stored !== undefined) {
+      if (stored.kind !== expected.kind || stored.parentId !== expected.parentId ||
+          stored.logicalType !== expected.logicalType || stored.nullable !== expected.nullable ||
+          !fixedSizeListItemNullabilityMatches(expected, stored) ||
+          (expectedById.has(expected.parentId) && !storedFields.has(expected.parentId))) {
+        throw new LanceError('CORRUPT_FILE', 'Data file schema does not match its Map fields');
+      }
+      continue;
+    }
+    let ancestor = expectedById.get(expected.parentId);
+    const visited = new Set<number>();
+    while (ancestor !== undefined && ancestor.id !== valueField.id && !visited.has(ancestor.id)) {
+      visited.add(ancestor.id);
+      ancestor = expectedById.get(ancestor.parentId);
+    }
+    if (ancestor?.id !== valueField.id || (storedFields.has(expected.parentId) && !expected.nullable) ||
+        file.fieldIds.includes(expected.id)) {
+      throw new LanceError('CORRUPT_FILE', 'Data file schema does not match its Map fields');
+    }
+    missing.add(expected.id);
+  }
+  return missing;
+}
+
+function evolvedValueCompletion(
+  root: LanceManifest['fields'][number],
+  fields: readonly LanceManifest['fields'][number][],
+  missing: ReadonlySet<number>,
+): (value: LanceScanValue) => LanceScanValue {
+  if (missing.size === 0) return (value) => value;
+  const byId = new Map(fields.map((field) => [field.id, field]));
+  const affected = new Set([...missing, root.id]);
+  for (const id of missing) {
+    let parent = byId.get(byId.get(id)!.parentId);
+    while (parent !== undefined && parent.id !== root.id) {
+      affected.add(parent.id);
+      parent = byId.get(parent.parentId);
+    }
+  }
+  const childrenByParent = new Map<number, LanceManifest['fields'][number][]>();
+  for (const field of fields) {
+    if (!affected.has(field.id) || field.id === root.id) continue;
+    const children = childrenByParent.get(field.parentId) ?? [];
+    children.push(field);
+    childrenByParent.set(field.parentId, children);
+  }
+  const complete = (field: LanceManifest['fields'][number], value: LanceScanValue): LanceScanValue => {
+    if (missing.has(field.id)) return null;
+    if (value === null || !affected.has(field.id)) return value;
+    const children = childrenByParent.get(field.id) ?? [];
+    if (field.kind === 'repeated') {
+      if (!Array.isArray(value) || children.length !== 1) {
+        throw new LanceError('CORRUPT_FILE', 'Value does not match its evolved schema');
+      }
+      return value.map((item) => complete(children[0]!, item));
+    }
+    if (field.kind !== 'parent' || typeof value !== 'object' || Array.isArray(value) || value instanceof Uint8Array) {
+      throw new LanceError('CORRUPT_FILE', 'Value does not match its evolved schema');
+    }
+    const result: Record<string, LanceScanValue> = { ...(value as LanceScanStruct) };
+    for (const child of children) {
+      const childValue = result[child.name];
+      if (!missing.has(child.id) && childValue === undefined) {
+        throw new LanceError('CORRUPT_FILE', 'Value is missing an existing Struct field');
+      }
+      result[child.name] = complete(child, childValue ?? null);
+    }
+    return result;
+  };
+  return (value) => complete(root, value);
+}
+
+function fieldColumnIndex(
+  file: LanceManifestDataFile,
+  field: LanceManifest['fields'][number],
+  fields: readonly LanceManifest['fields'][number][],
+): number | undefined {
+  const index = file.fieldIds.indexOf(field.id);
+  if (index >= 0) {
+    // V1 files identify columns by field ID and do not store column indices.
+    return file.columnIndices[index] ?? (file.fileMajorVersion === 0 ? index : undefined);
+  }
+  const root = packedStructFieldPath(field, fields)?.[0];
+  if (root !== undefined && root.id !== field.id) {
+    const rootIndex = file.fieldIds.indexOf(root.id);
+    const rootColumn = rootIndex < 0 ? undefined : file.columnIndices[rootIndex];
+    if (rootColumn !== undefined && rootColumn >= 0) return -1;
+  }
+  return field.kind === 'leaf' ? undefined : nonLeafColumnIndex(file, field.id);
+}
+
+function packedStructMappingsMatch(
+  file: LanceManifestDataFile,
+  fields: readonly LanceManifest['fields'][number][],
+  rootColumn: number,
+): boolean {
+  return fields.every((field, index) => {
+    const mappingIndex = file.fieldIds.indexOf(field.id);
+    if (mappingIndex < 0) return index !== 0;
+    return file.columnIndices[mappingIndex] === (index === 0 ? rootColumn : -1);
+  });
 }
 
 function validateBlobLogicalSchema(
@@ -655,10 +822,11 @@ function recursiveMapNode(
       skipBlobFields: true,
       allowFixedSizeListLeaves: true,
     });
+    const directLeafIds = new Set(valueStructLeaves.map((path) => path.field.id));
     valueStructNestedLeaves = listStructPrimitiveLeafPaths(value, fields, containers, {
       allowFixedSizeListLeaves: true,
       allowNestedMaps: true,
-    });
+    }).filter((path) => !directLeafIds.has(path.field.id));
     if (valueStructLeaves.length === 0 && valueStructNestedLeaves.length === 0) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Recursive Map Struct values require primitive leaves');
     }
@@ -673,7 +841,7 @@ function recursiveMapNode(
     let current = value;
     for (let depth = 0; depth < MAX_NESTED_REPEATED_FIELD_DEPTH; depth += 1) {
       if (current.kind !== 'repeated' ||
-          (current.logicalType !== 'list' && current.logicalType !== 'large_list')) {
+          !isListLogicalType(current.logicalType)) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Recursive Map scan paths exceed the supported nesting depth');
       }
       valueListFields.push(current);
@@ -687,6 +855,17 @@ function recursiveMapNode(
           throw new LanceError('UNSUPPORTED_FEATURE', 'Recursive Map List values require supported primitive or FixedSizeList leaves');
         }
         valueLeaf = listChild;
+        break;
+      }
+      if (listChild.kind === 'parent' && listChild.logicalType === 'struct') {
+        valueStructNestedLeaves = listStructPrimitiveLeafPaths(
+          listChild, fields, [...containers, ...valueListFields],
+          { allowFixedSizeListLeaves: true, allowNestedMaps: true, includeMapLeaves: true },
+        );
+        if (valueStructNestedLeaves.length === 0) {
+          throw new LanceError('UNSUPPORTED_FEATURE', 'Recursive Map List Struct values require primitive leaves');
+        }
+        valueListFields = undefined;
         break;
       }
       if (listChild.kind === 'repeated' && listChild.logicalType === 'map') {
@@ -710,7 +889,7 @@ function recursiveMapNode(
       }
       current = listChild;
     }
-    if (valueLeaf === undefined && childMap === undefined) {
+    if (valueLeaf === undefined && childMap === undefined && valueStructNestedLeaves === undefined) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Recursive Map values require a primitive List leaf');
     }
   } else {
@@ -899,7 +1078,7 @@ function normalizeRecursiveMapNestedLeafRow(
           return { [mapChild.name]: walk(mapChildValue, containerIndex + 2) };
         });
       }
-      if (container.logicalType !== 'list' && container.logicalType !== 'large_list') {
+      if (!isListLogicalType(container.logicalType)) {
         throw new LanceError('CORRUPT_FILE', `Repeated field ${container.id} is not a List or Map`);
       }
       if (!Array.isArray(value)) {
@@ -1084,8 +1263,7 @@ function mapStructLeafPaths(
         while (fixedSizeListType(scalarType) !== undefined) {
           scalarType = fixedSizeListType(scalarType)!.itemType;
         }
-        if ((fixedSizeList !== undefined && scalarType === 'null') ||
-            (fixedSizeList !== undefined && !options.allowFixedSizeListLeaves) ||
+        if ((fixedSizeList !== undefined && !options.allowFixedSizeListLeaves) ||
             (fixedSizeList !== undefined && isVariableWidthType(scalarType))) {
           throw new LanceError('UNSUPPORTED_FEATURE', 'Map Struct values require supported primitive leaves');
         }
@@ -1101,7 +1279,7 @@ function mapStructLeafPaths(
         if (options.skipBlobFields && isBlobField(child)) continue;
         visit(child, currentAncestors, depth + 1);
       } else if (child.kind === 'repeated' &&
-          (isLegacyListLogicalType(child.logicalType) || child.logicalType === 'map')) {
+          (isListLogicalType(child.logicalType) || child.logicalType === 'map')) {
         continue;
       } else {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Map Struct values support nested Structs with primitive leaves');
@@ -1133,7 +1311,7 @@ function listStructBlobLeafPaths(
         paths.push({ field: child, ancestors: currentAncestors, containers: currentContainers });
       } else if (child.kind === 'parent' && child.logicalType === 'struct') {
         visit(child, currentAncestors, currentContainers, depth + 1);
-      } else if (child.kind === 'repeated' && isLegacyListLogicalType(child.logicalType)) {
+      } else if (child.kind === 'repeated' && isListLogicalType(child.logicalType)) {
         visit(child, currentAncestors, currentContainers, depth + 1);
       }
     }
@@ -1155,6 +1333,7 @@ function listStructPrimitiveLeafPaths(
   options: {
     readonly allowFixedSizeListLeaves?: boolean;
     readonly allowNestedMaps?: boolean;
+    readonly includeMapLeaves?: boolean;
   } = {},
 ): readonly LanceListStructPrimitivePath[] {
   const paths: LanceListStructPrimitivePath[] = [];
@@ -1205,22 +1384,26 @@ function listStructPrimitiveLeafPaths(
           throw new LanceError('UNSUPPORTED_FEATURE', 'Interleaved Map/List FixedSizeList leaves require fixed-width primitive items');
         }
         if (scalarType === 'null' || fixedSizeList !== undefined) {
-          if (interleaved && (fixedSizeList === undefined || !options.allowFixedSizeListLeaves)) {
+          if (interleaved && fixedSizeList !== undefined && !options.allowFixedSizeListLeaves) {
             throw new LanceError('UNSUPPORTED_FEATURE', 'Nested Map values require supported primitive leaves');
           }
           if (fixedSizeList !== undefined && options.allowFixedSizeListLeaves &&
               !isVariableWidthType(scalarType)) {
-            try {
-              primitiveByteWidth(scalarType);
-            } catch {
-              throw new LanceError('UNSUPPORTED_FEATURE', 'Interleaved Map/List paths require supported primitive leaves');
-            }
-            if (interleaved) {
-              if (currentContainers.filter((container) => container.kind === 'repeated').length > MAX_NESTED_REPEATED_FIELD_DEPTH) {
-                throw new LanceError('UNSUPPORTED_FEATURE', 'Interleaved Map/List paths exceed the supported nesting depth');
+            if (scalarType !== 'null') {
+              try {
+                primitiveByteWidth(scalarType);
+              } catch {
+                throw new LanceError('UNSUPPORTED_FEATURE', 'Interleaved Map/List paths require supported primitive leaves');
               }
-              paths.push({ field: child, ancestors: currentAncestors, containers: currentContainers });
             }
+          }
+          if (((fixedSizeList !== undefined && options.allowFixedSizeListLeaves) ||
+              (fixedSizeList === undefined && scalarType === 'null')) &&
+              (interleaved || options.includeMapLeaves)) {
+            if (currentContainers.filter((container) => container.kind === 'repeated').length > MAX_NESTED_REPEATED_FIELD_DEPTH) {
+              throw new LanceError('UNSUPPORTED_FEATURE', 'Interleaved Map/List paths exceed the supported nesting depth');
+            }
+            paths.push({ field: child, ancestors: currentAncestors, containers: currentContainers });
           }
           continue;
         }
@@ -1231,14 +1414,14 @@ function listStructPrimitiveLeafPaths(
             throw new LanceError('UNSUPPORTED_FEATURE', 'Interleaved Map/List paths require supported primitive leaves');
           }
         }
-        if (interleaved) {
+        if (interleaved || options.includeMapLeaves) {
           if (currentContainers.filter((container) => container.kind === 'repeated').length > MAX_NESTED_REPEATED_FIELD_DEPTH) {
             throw new LanceError('UNSUPPORTED_FEATURE', 'Interleaved Map/List paths exceed the supported nesting depth');
           }
           paths.push({ field: child, ancestors: currentAncestors, containers: currentContainers });
         }
       } else if ((child.kind === 'parent' && child.logicalType === 'struct') ||
-          (child.kind === 'repeated' && isLegacyListLogicalType(child.logicalType))) {
+          (child.kind === 'repeated' && isListLogicalType(child.logicalType))) {
         visit(child, currentAncestors, currentContainers, depth + 1);
       } else if (child.kind === 'repeated' && child.logicalType === 'map') {
         const mapChildren = fields.filter((candidate) => candidate.parentId === child.id);
@@ -1299,9 +1482,6 @@ function mapStructValueFromLeaves(
         throw new LanceError('CORRUPT_FILE', 'Map Struct leaves disagree on a parent validity level');
       }
       validityByFieldId.set(ancestor.id, validity);
-      if (!validity && !ancestor.nullable) {
-        throw new LanceError('CORRUPT_FILE', 'Map Struct page marks a non-nullable parent as null');
-      }
     }
   }
 
@@ -1332,6 +1512,9 @@ function mapStructValueFromLeaves(
         continue;
       }
       if (!valid) {
+        if (!ancestor.nullable) {
+          throw new LanceError('CORRUPT_FILE', 'Map Struct contains null for a non-nullable field');
+        }
         current[ancestor.name] = null;
         leafVisible = false;
         break;
@@ -1349,6 +1532,9 @@ function mapStructValueFromLeaves(
       }
     }
     if (leafVisible) {
+      if (leaf.value === null && !path.field.nullable) {
+        throw new LanceError('CORRUPT_FILE', 'Map Struct contains null for a non-nullable leaf');
+      }
       if (Object.prototype.hasOwnProperty.call(current, path.field.name)) {
         throw new LanceError('CORRUPT_FILE', 'Map Struct schema has duplicate primitive field names');
       }
@@ -1397,7 +1583,7 @@ function listContainsMapField(
   }
   if (field.kind !== 'repeated') return false;
   if (field.logicalType === 'map') return true;
-  if (field.logicalType !== 'list' && field.logicalType !== 'large_list') return false;
+  if (!isListLogicalType(field.logicalType)) return false;
   return fields
     .filter((candidate) => candidate.parentId === field.id)
     .some((child) => listContainsMapField(child, fields, depth + 1));
@@ -1447,9 +1633,16 @@ function mapEntryFields(
     if (directLeaves.length > 0) valueStructLeaves = directLeaves;
     const nestedLeaves = listStructPrimitiveLeafPaths(value, fields, [field, entries[0]!], {
       allowFixedSizeListLeaves: true,
+      allowNestedMaps: true,
     });
-    if (nestedLeaves.length > 0) valueStructNestedLeaves = nestedLeaves;
-    if (valueStructLeaves === undefined && valueStructNestedLeaves === undefined) {
+    if (nestedLeaves.some((path) => path.containers.some((container) =>
+      container.id !== field.id && container.kind === 'repeated' && container.logicalType === 'map'))) {
+      recursiveMapPlan = recursiveMapNode(field, fields, [], true);
+      valueStructLeaves = undefined;
+    } else if (nestedLeaves.length > 0) {
+      valueStructNestedLeaves = nestedLeaves;
+    }
+    if (valueStructLeaves === undefined && valueStructNestedLeaves === undefined && recursiveMapPlan === undefined) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Map Struct values require at least one primitive leaf');
     }
   } else if (value.kind === 'repeated' && value.logicalType === 'map') {
@@ -1466,10 +1659,21 @@ function mapEntryFields(
         throw new LanceError('UNSUPPORTED_FEATURE', 'Map scan paths exceed the supported nesting depth');
       }
       valueListFields = path.lists;
-      if (path.leaves.some((leaf) => leaf.structFields.length > 0)) {
-        valueListStructLeaves = path.leaves;
+      const nestedLeaves = path.leaves.filter((leaf) => leaf.interleavedContainers !== undefined);
+      if (nestedLeaves.length > 0) {
+        valueStructNestedLeaves = nestedLeaves.map((leaf) => ({
+          field: leaf.field,
+          ancestors: leaf.structFields,
+          containers: [field, entries[0]!, ...leaf.interleavedContainers!],
+        }));
+      }
+      const directLeaves = path.leaves.filter((leaf) => leaf.interleavedContainers === undefined);
+      if (directLeaves.some((leaf) => leaf.structFields.length > 0)) {
+        valueListStructLeaves = directLeaves;
+      } else if (nestedLeaves.length > 0 && directLeaves.length === 0) {
+        valueListStructLeaves = undefined;
       } else {
-        valueLeaf = path.leaves[0]!.field;
+        valueLeaf = directLeaves[0]!.field;
       }
     }
   } else {
@@ -1538,13 +1742,9 @@ function structLeafFields(
     }
     for (const child of children) {
       if (child.kind === 'leaf') {
-        const fixedSizeList = fixedSizeListType(child.logicalType);
         let scalarType = child.logicalType;
         while (fixedSizeListType(scalarType) !== undefined) {
           scalarType = fixedSizeListType(scalarType)!.itemType;
-        }
-        if (fixedSizeList !== undefined && scalarType === 'null') {
-          throw new LanceError('UNSUPPORTED_FEATURE', 'Struct FixedSizeLists require primitive item values');
         }
         if (scalarType !== 'null' && !isVariableWidthType(scalarType)) {
           try {
@@ -1558,6 +1758,8 @@ function structLeafFields(
         visit(child, depth + 1);
       } else if (child.kind === 'repeated' && child.logicalType === 'map') {
         leaves.push(mapKeyField(child, fields));
+      } else if (child.kind === 'repeated' && isListLogicalType(child.logicalType)) {
+        leaves.push(...listLeafPaths(child, fields).leaves.map((path) => path.field));
       } else {
         throw new LanceError(
           'UNSUPPORTED_FEATURE',
@@ -1666,6 +1868,11 @@ function hasRepeatedAncestor(
   return false;
 }
 
+const sparseStructPages = new WeakMap<
+  LancePrimitiveLevelPage,
+  Map<number, NonNullable<LancePrimitiveLevelPage['sparseStructure']>>
+>();
+
 function structFieldIsValid(
   page: LancePrimitiveLevelPage,
   item: LancePrimitiveLevelItem | undefined,
@@ -1680,7 +1887,16 @@ function structFieldIsValid(
     throw new LanceError('CORRUPT_FILE', 'Struct field is missing from its primitive child path');
   }
   if (page.sparseStructure !== undefined) {
-    const structure = page.sparseStructure;
+    let structures = sparseStructPages.get(page);
+    if (structures === undefined) {
+      structures = new Map();
+      sparseStructPages.set(page, structures);
+    }
+    let structure = structures.get(leaf.id);
+    if (structure === undefined) {
+      structure = normalizeSparseListLayers(page.sparseStructure, [], leaf, path.slice(1), []);
+      structures.set(leaf.id, structure);
+    }
     const fixedSizeListLeaf = fixedSizeListType(leaf.logicalType) !== undefined;
     if (structure.layers.some((layer) => layer.kind === 'list')) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Sparse Struct validity cannot be read through List layers');
@@ -1733,15 +1949,28 @@ function structFieldIsValid(
     throw new LanceError('CORRUPT_FILE', 'Struct child page layers do not match its schema path');
   }
   let maximumDefinitionBeforeField = 0;
+  let maximumDefinition = 0;
   for (let layerIndex = 0; layerIndex < page.layers.length; layerIndex += 1) {
     const layer = page.layers[layerIndex]!;
     if (layer !== 1 && layer !== 3) {
       throw new LanceError('CORRUPT_FILE', 'Struct child page has an invalid item layer');
     }
-    if (layer === 3 && !path[layerIndex]!.nullable) {
-      throw new LanceError('CORRUPT_FILE', 'Struct child page marks a non-nullable field as nullable');
+    if (layer === 3) {
+      maximumDefinition += 1;
+      if (layerIndex < fieldLayer) maximumDefinitionBeforeField += 1;
     }
-    if (layerIndex < fieldLayer && layer === 3) maximumDefinitionBeforeField += 1;
+  }
+  // A nullable ancestor can give a non-nullable child a physical validity layer.
+  // Check nulls from the outermost field inward so masked children are skipped.
+  for (let layerIndex = path.length - 1; layerIndex >= 0; layerIndex -= 1) {
+    if (page.layers[layerIndex] !== 3) continue;
+    maximumDefinition -= 1;
+    if (item.definitionLevel > maximumDefinition) {
+      if (!path[layerIndex]!.nullable) {
+        throw new LanceError('CORRUPT_FILE', 'Struct child page contains null for a non-nullable field');
+      }
+      break;
+    }
   }
   return item.definitionLevel <= maximumDefinitionBeforeField;
 }
@@ -1760,14 +1989,17 @@ function mapStructFieldIsValid(
     const structure = page.sparseStructure;
     const outerNullableFields = [...outerStructFields].reverse().filter((candidate) => candidate.nullable);
     const valueNullableFields = [...ancestors].reverse().filter((candidate) => candidate.nullable);
-    if (leaf.nullable) valueNullableFields.push(leaf);
     const mapLayerIndex = outerNullableFields.length;
     const mapLayer = structure.layers[mapLayerIndex];
     const fixedSizeListLayers = structure.layers.filter((layer) => layer.kind === 'fixed_size_list');
+    const leafValidityIndex = mapLayerIndex + 1 + valueNullableFields.length;
+    if (leaf.nullable && (fixedSizeListType(leaf.logicalType) === undefined ||
+      structure.layers[leafValidityIndex]?.kind === 'validity')) valueNullableFields.push(leaf);
+    const terminalValidity = fixedSizeListLayers.length > 0 && structure.layers.at(-1)?.kind === 'validity';
     const valueDomainSize = fixedSizeListLayers[0]?.parentDomainSize ?? structure.terminalDomainSize;
     if (ancestorIndex < 0 || mapLayer?.kind !== 'list' ||
       structure.layers.length !== outerNullableFields.length + valueNullableFields.length +
-        fixedSizeListLayers.length + 1 ||
+        fixedSizeListLayers.length + 1 + Number(terminalValidity) ||
       structure.outerDomainSize !== Number(page.numRows) ||
       structure.terminalDomainSize !== page.items.length ||
       itemIndex < 0 || itemIndex >= valueDomainSize ||
@@ -1801,9 +2033,9 @@ function mapStructFieldIsValid(
   if (page.layers[entriesLayerIndex] !== 1 || ![2, 4, 5, 6].includes(mapLayer)) {
     throw new LanceError('CORRUPT_FILE', 'Map Struct page is missing its entries or Map layer');
   }
-  outerStructFields.forEach((outerField, index) => {
+  outerStructFields.forEach((_outerField, index) => {
     const layer = page.layers[entriesLayerIndex + 2 + index];
-    if ((layer !== 1 && layer !== 3) || (layer === 3 && !outerField.nullable)) {
+    if (layer !== 1 && layer !== 3) {
       throw new LanceError('CORRUPT_FILE', 'Map Struct page has an invalid outer Struct layer');
     }
   });
@@ -1813,10 +2045,6 @@ function mapStructFieldIsValid(
     const layer = page.layers[layerIndex]!;
     if (layer !== 1 && layer !== 3) {
       throw new LanceError('CORRUPT_FILE', 'Map Struct value has an invalid item layer');
-    }
-    const schemaField = layerIndex === 0 ? leaf : ancestors[layerIndex - 1]!;
-    if (layer === 3 && !schemaField.nullable) {
-      throw new LanceError('CORRUPT_FILE', 'Map Struct page marks a non-nullable field as nullable');
     }
     if (layerIndex < fieldLayerIndex && layer === 3) maximumDefinitionBeforeField += 1;
   }
@@ -1828,21 +2056,19 @@ function listStructFieldIsValid(
   item: LancePrimitiveLevelItem,
   field: LanceManifest['fields'][number],
   structFields: readonly LanceManifest['fields'][number][],
-  leaf: LanceManifest['fields'][number],
 ): boolean {
   const structIndex = structFields.findIndex((candidate) => candidate.id === field.id);
   if (structIndex < 0 || page.layers.length < structFields.length + 1) {
     throw new LanceError('CORRUPT_FILE', 'List Struct page layers do not match their schema path');
   }
   const leafLayer = page.layers[0]!;
-  if ((leafLayer !== 1 && leafLayer !== 3) || (leafLayer === 3 && !leaf.nullable)) {
+  if (leafLayer !== 1 && leafLayer !== 3) {
     throw new LanceError('CORRUPT_FILE', 'List Struct leaf nullability does not match its structural layer');
   }
   let maximumDefinitionBeforeField = leafLayer === 3 ? 1 : 0;
   for (let index = 0; index < structFields.length; index += 1) {
     const structLayer = page.layers[index + 1]!;
-    const structField = structFields[index]!;
-    if ((structLayer !== 1 && structLayer !== 3) || (structLayer === 3 && !structField.nullable)) {
+    if (structLayer !== 1 && structLayer !== 3) {
       throw new LanceError('CORRUPT_FILE', 'List Struct field nullability does not match its structural layer');
     }
     if (index < structIndex && structLayer === 3) maximumDefinitionBeforeField += 1;
@@ -1858,15 +2084,21 @@ function decodeListStructValue(
 ): LanceScanValue {
   const validities = new Map(structFields.map((field) => [
     field.id,
-    listStructFieldIsValid(page, item, field, structFields, leaf),
+    listStructFieldIsValid(page, item, field, structFields),
   ]));
   const root = structFields[structFields.length - 1]!;
+  if (!validities.get(root.id) && !root.nullable) {
+    throw new LanceError('CORRUPT_FILE', 'List Struct contains null for a non-nullable field');
+  }
   if (!validities.get(root.id)) return null;
   const value: Record<string, LanceScanValue> = {};
   let current = value;
   for (let index = structFields.length - 1; index >= 0; index -= 1) {
     const field = structFields[index]!;
     if (!validities.get(field.id)) {
+      if (!field.nullable) {
+        throw new LanceError('CORRUPT_FILE', 'List Struct contains null for a non-nullable field');
+      }
       if (index === structFields.length - 1) return null;
       current[field.name] = null;
       return value;
@@ -1878,6 +2110,9 @@ function decodeListStructValue(
   }
   if (item.value === undefined) {
     throw new LanceError('CORRUPT_FILE', 'Valid List Struct item has no primitive leaf value');
+  }
+  if (item.value === null && !leaf.nullable) {
+    throw new LanceError('CORRUPT_FILE', 'List Struct contains null for a non-nullable leaf');
   }
   current[leaf.name] = item.value;
   return value;
@@ -1927,7 +2162,7 @@ function repeatedLeafPath(
       throw new LanceError('CORRUPT_FILE', 'Blob field has a missing schema ancestor');
     }
     if (ancestor.kind === 'repeated') {
-      if (ancestor.logicalType !== 'list' && ancestor.logicalType !== 'large_list' &&
+      if (!isListLogicalType(ancestor.logicalType) &&
           ancestor.logicalType !== 'map') {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Blob scans require List, LargeList, or Map repeated ancestors');
       }
@@ -2008,8 +2243,12 @@ function interleavedLeafPath(
   }
   let seenList = false;
   let seenStructAfterList = false;
+  let mapNestedInList = false;
+  let seenSequence = false;
   const interleaved = containers.some((container) => {
     if (container.kind === 'repeated') {
+      if (container.logicalType === 'map' && seenSequence) mapNestedInList = true;
+      if (isListLogicalType(container.logicalType)) seenSequence = true;
       const matched = seenStructAfterList;
       seenList = true;
       return matched;
@@ -2033,7 +2272,7 @@ function interleavedLeafPath(
   return {
     field,
     containers,
-    interleaved,
+    interleaved: interleaved || mapNestedInList,
     listFields,
     structFields: containers.slice(lastListIndex + 1).reverse(),
     outerStructFields: containers.slice(0, firstListIndex).reverse(),
@@ -2065,7 +2304,7 @@ function listLeafPaths(
   const lists: LanceManifest['fields'][number][] = [];
   let current = field;
   for (let depth = 0; depth < 64; depth += 1) {
-    if (current.kind !== 'repeated' || !isLegacyListLogicalType(current.logicalType)) {
+    if (current.kind !== 'repeated' || !isListLogicalType(current.logicalType)) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Nested list scans require list or large-list fields');
     }
     lists.push(current);
@@ -2075,9 +2314,9 @@ function listLeafPaths(
       return { lists, leaves: [{ field: child, structFields: [] }] };
     }
     if (child.kind === 'parent' && child.logicalType === 'struct') {
-      const fixedSizeListOptions = options.allowMapStructFixedSizeListLeaves === undefined
-        ? {}
-        : { allowFixedSizeListLeaves: options.allowMapStructFixedSizeListLeaves };
+      const fixedSizeListOptions = {
+        allowFixedSizeListLeaves: options.allowMapStructFixedSizeListLeaves ?? true,
+      };
       const primitiveLeaves = mapStructLeafPaths(child, fields, {
         skipBlobFields: true,
         ...fixedSizeListOptions,
@@ -2087,7 +2326,7 @@ function listLeafPaths(
         child,
         fields,
         lists,
-        fixedSizeListOptions,
+        { ...fixedSizeListOptions, allowNestedMaps: true },
       );
       const leaves: LanceListLeafPath[] = [
         ...primitiveLeaves.map((path) => ({
@@ -2107,7 +2346,7 @@ function listLeafPaths(
           structFields: path.ancestors,
           ...(path.containers.some((container) => container.kind === 'repeated')
             ? { interleavedContainers: [...lists, ...path.containers] }
-            : {}),
+            : { sparseStructuralContainers: [...lists, ...path.containers] }),
         })),
       ];
       if (leaves.length === 0) {
@@ -2140,8 +2379,33 @@ function listLeafPaths(
           throw new LanceError('UNSUPPORTED_FEATURE', 'List scans support Maps with primitive scalar keys');
         }
       }
-      if (value.kind === 'repeated' &&
-          (value.logicalType === 'map' || listContainsMapField(value, fields))) {
+      const hasRepeatedStructValue = value.kind === 'parent' && value.logicalType === 'struct' &&
+        listStructPrimitiveLeafPaths(value, fields, [child, entries], {
+          allowFixedSizeListLeaves: true,
+          allowNestedMaps: true,
+        }).length > 0;
+      const hasInterleavedListValue = value.kind === 'repeated' && isListLogicalType(value.logicalType) &&
+        listStructPrimitiveLeafPaths(value, fields, [], {
+          allowFixedSizeListLeaves: true,
+          allowNestedMaps: true,
+        }).length > 0;
+      if (hasInterleavedListValue) {
+        const nestedPaths = listStructPrimitiveLeafPaths(entries, fields, [...lists, child], {
+          allowFixedSizeListLeaves: true,
+          allowNestedMaps: true,
+          includeMapLeaves: true,
+        });
+        return {
+          lists,
+          leaves: nestedPaths.map((path) => ({
+            field: path.field,
+            structFields: [],
+            interleavedContainers: path.containers,
+          })),
+        };
+      }
+      if (hasRepeatedStructValue || (value.kind === 'repeated' &&
+          (value.logicalType === 'map' || listContainsMapField(value, fields)))) {
         const mapPlan = recursiveMapNode(child, fields, [], true);
         const mapLeafPaths = recursiveMapLeafPaths(mapPlan);
         const outerListFields = [...lists];
@@ -2194,9 +2458,6 @@ function listLeafPaths(
       let valueLeaf: LanceManifest['fields'][number] | undefined;
       let valueStructLeaves: readonly LanceMapStructLeafPath[] | undefined;
       if (value.kind === 'leaf') {
-        if (fixedSizeListType(value.logicalType) !== undefined) {
-          throw new LanceError('UNSUPPORTED_FEATURE', 'List Map values require primitive scalars or nested primitive Lists');
-        }
         valueLeaf = value;
       } else if (value.kind === 'parent' && value.logicalType === 'struct') {
         valueStructLeaves = mapStructLeafPaths(value, fields, { allowFixedSizeListLeaves: true });
@@ -2205,7 +2466,7 @@ function listLeafPaths(
         let foundValuePath = false;
         for (let valueDepth = 0; valueDepth < MAX_NESTED_REPEATED_FIELD_DEPTH; valueDepth += 1) {
           if (currentValue.kind !== 'repeated' ||
-              (currentValue.logicalType !== 'list' && currentValue.logicalType !== 'large_list')) {
+              !isListLogicalType(currentValue.logicalType)) {
             throw new LanceError('UNSUPPORTED_FEATURE', 'List Map values support nested primitive Lists');
           }
           valueListFields.push(currentValue);
@@ -2215,9 +2476,6 @@ function listLeafPaths(
           }
           const valueChild = valueChildren[0]!;
           if (valueChild.kind === 'leaf') {
-            if (fixedSizeListType(valueChild.logicalType) !== undefined) {
-              throw new LanceError('UNSUPPORTED_FEATURE', 'List Map values require primitive scalar leaves');
-            }
             valueLeaf = valueChild;
             foundValuePath = true;
             break;
@@ -2249,6 +2507,7 @@ function listLeafPaths(
         ...(valueStructLeaves?.map((path) => path.field) ?? []),
         ...(valueLeaf === undefined ? [] : [valueLeaf]),
       ]) {
+        if (fixedSizeListType(leaf.logicalType) !== undefined) continue;
         if (leaf.logicalType !== 'null' && !isVariableWidthType(leaf.logicalType)) {
           try {
             primitiveByteWidth(leaf.logicalType);
@@ -2314,6 +2573,27 @@ function listLeafSchemaPath(
   return fields.concat([...path.structFields].reverse(), path.field);
 }
 
+function missingListFields(
+  lists: readonly LanceManifest['fields'][number][],
+  leaves: readonly LanceListLeafPath[],
+  hasLeaf: (field: LanceManifest['fields'][number]) => boolean,
+): ReadonlySet<number> {
+  const present = leaves.filter((path) => hasLeaf(path.field));
+  const missingFields = new Set<number>();
+  if (present.length === 0 || present.length === leaves.length) return missingFields;
+  const presentFields = new Set(present.flatMap((path) => listLeafSchemaPath(lists, path).map((field) => field.id)));
+  for (const path of leaves) {
+    if (hasLeaf(path.field)) continue;
+    const absent = listLeafSchemaPath(lists, path).filter((field) => !presentFields.has(field.id));
+    const missing = absent[0];
+    if (missing !== undefined && !missing.nullable) {
+      throw new LanceError('CORRUPT_FILE', 'List data is missing a non-nullable field');
+    }
+    for (const field of absent) missingFields.add(field.id);
+  }
+  return missingFields;
+}
+
 function wrapListMapLeafValue(value: LanceScanValue, path: LanceListLeafPath): LanceScanValue {
   const mapEntry = path.mapEntry;
   if (mapEntry === undefined) return value;
@@ -2326,7 +2606,7 @@ function wrapListMapLeafValue(value: LanceScanValue, path: LanceListLeafPath): L
       throw new LanceError('CORRUPT_FILE', 'List Map values do not match their repeated schema path');
     }
     if (repeatedField.logicalType !== 'map') {
-      if (repeatedField.logicalType !== 'list' && repeatedField.logicalType !== 'large_list') {
+      if (!isListLogicalType(repeatedField.logicalType)) {
         throw new LanceError('CORRUPT_FILE', 'List Map path contains an unsupported repeated field');
       }
       return item.map((child) => wrap(child, fieldIndex + 1));
@@ -2479,10 +2759,11 @@ async function decodeSelectedListLeafRows(
   for (let pageIndex = 0; pageIndex < column.pages.length; pageIndex += 1) {
     signal?.throwIfAborted();
     const page = column.pages[pageIndex]!;
-    const pageEnd = pageStart + page.numRows;
+    const logicalRows = lancePageLogicalRowCount(page);
+    const pageEnd = pageStart + logicalRows;
     const hasSelectedRows = [...selectedRows.keys()].some((row) => row >= pageStart && row < pageEnd);
     if (hasSelectedRows) {
-      if (page.numRows > BigInt(Number.MAX_SAFE_INTEGER)) {
+      if (logicalRows > BigInt(Number.MAX_SAFE_INTEGER)) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Selected Lance List page is too large for this runtime');
       }
       const options = {
@@ -2543,7 +2824,7 @@ async function decodeSelectedListLeafRows(
       const outerStructValidities = outerStructPath === undefined
         ? decodeListPageWithOuterStructValidities(decoded, pathLists, options, rows.length)
         : decodeInterleavedLeafOuterStructValidities(decoded, outerStructPath, rows.length);
-      if (BigInt(rows.length) !== page.numRows) {
+      if (BigInt(rows.length) !== logicalRows || decoded.numRows !== logicalRows) {
         throw new LanceError('CORRUPT_FILE', 'List child levels do not match the page row count');
       }
       for (const row of selectedRows.keys()) {
@@ -2620,7 +2901,13 @@ function structAncestorFields(
   return ancestors;
 }
 
+function dictionaryValueType(logicalType: string): string {
+  const dictionary = /^dict:(.+):(?:int8|int16|int32|int64|uint8|uint16|uint32|uint64):(?:true|false)$/u.exec(logicalType);
+  return dictionary?.[1] ?? logicalType;
+}
+
 function arrowPrimitiveType(logicalType: string): ArrowDataType {
+  logicalType = dictionaryValueType(logicalType);
   if (logicalType === 'null') return new Null();
   if (logicalType === 'bool') return new Bool();
   if (logicalType === 'int8') return new Int8();
@@ -2756,10 +3043,7 @@ function arrowFieldTypeForJsonOutput(
       )));
   }
   if (field.kind === 'repeated' && field.logicalType === 'map') {
-    const entries = structChildFields(field, fields)[0];
-    if (entries?.kind !== 'parent' || entries.logicalType !== 'struct') {
-      throw new LanceError('CORRUPT_FILE', 'Map field must contain an entries Struct');
-    }
+    const entries = mapEntriesField(field, fields);
     return new Map_(new ArrowField(
       entries.name,
       arrowFieldTypeForJsonOutput(entries, fields, jsonOutput, depth + 1) as Struct,
@@ -2767,7 +3051,7 @@ function arrowFieldTypeForJsonOutput(
       arrowFieldOutputMetadata(entries, jsonOutput),
     ), false);
   }
-  if (field.kind !== 'repeated' || (field.logicalType !== 'list' && field.logicalType !== 'large_list')) {
+  if (field.kind !== 'repeated' || !isListLogicalType(field.logicalType)) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Arrow batches currently require primitive or list fields');
   }
   if (depth >= 64) throw new LanceError('UNSUPPORTED_FEATURE', 'Nested list depth exceeds the supported limit');
@@ -2778,7 +3062,7 @@ function arrowFieldTypeForJsonOutput(
     child.nullable,
     arrowFieldOutputMetadata(child, jsonOutput),
   );
-  return field.logicalType === 'large_list' ? new LargeList(valueField) : new List(valueField);
+  return isLargeListLogicalType(field.logicalType) ? new LargeList(valueField) : new List(valueField);
 }
 
 function arrowValidity(values: readonly unknown[]): { readonly nullCount: number; readonly nullBitmap?: Uint8Array } {
@@ -2797,39 +3081,6 @@ function arrowValidity(values: readonly unknown[]): { readonly nullCount: number
   };
 }
 
-function arrowHalfBits(value: number): number {
-  const source = new ArrayBuffer(4);
-  const sourceView = new DataView(source);
-  sourceView.setFloat32(0, value, false);
-  const bits = sourceView.getUint32(0, false);
-  const sign = (bits >>> 16) & 0x8000;
-  let exponent = ((bits >>> 23) & 0xff) - 127;
-  let fraction = bits & 0x7f_ffff;
-  if (((bits >>> 23) & 0xff) === 0xff) return sign | (fraction === 0 ? 0x7c00 : 0x7e00);
-  if (exponent < -24) return sign;
-  if (exponent < -14) {
-    fraction |= 0x80_0000;
-    const shift = -exponent - 14;
-    const rounded = fraction >> (shift + 13);
-    const remainder = fraction & ((1 << (shift + 13)) - 1);
-    const halfway = 1 << (shift + 12);
-    return sign | rounded + Number(remainder > halfway || (remainder === halfway && (rounded & 1)));
-  }
-  if (exponent > 15) return sign | 0x7c00;
-  let halfExponent = exponent + 15;
-  let halfFraction = fraction >> 13;
-  const remainder = fraction & 0x1fff;
-  if (remainder > 0x1000 || (remainder === 0x1000 && (halfFraction & 1))) {
-    halfFraction += 1;
-    if (halfFraction === 0x400) {
-      halfFraction = 0;
-      halfExponent += 1;
-      if (halfExponent >= 0x1f) return sign | 0x7c00;
-    }
-  }
-  return sign | (halfExponent << 10) | halfFraction;
-}
-
 function bfloat16BytesToNumber(value: unknown): number | undefined {
   if (!(value instanceof Uint8Array) || value.byteLength !== 2) return undefined;
   const bits = new DataView(value.buffer, value.byteOffset, 2).getUint16(0, true);
@@ -2838,10 +3089,11 @@ function bfloat16BytesToNumber(value: unknown): number | undefined {
   return view.getFloat32(0, true);
 }
 
-function makeArrowPrimitiveVector(
+export function makeArrowPrimitiveVector(
   values: readonly LancePrimitiveValue[],
   logicalType: string,
 ): ArrowVector<ArrowDataType> {
+  logicalType = dictionaryValueType(logicalType);
   const type = arrowPrimitiveType(logicalType);
   const validity = arrowValidity(values);
   const props: Record<string, unknown> = {
@@ -2882,7 +3134,7 @@ function makeArrowPrimitiveVector(
   } else if (logicalType === 'uint64') {
     props.data = BigUint64Array.from(values, (value) => getBigInt(value));
   } else if (logicalType === 'halffloat') {
-    props.data = Uint16Array.from(values, (value) => value === null ? 0 : arrowHalfBits(getNumber(value)));
+    props.data = Uint16Array.from(values, (value) => value === null ? 0 : encodeFloat16(getNumber(value)));
   } else if (logicalType === 'float') {
     props.data = Float32Array.from(values, (value) => getNumber(value));
   } else if (logicalType === 'double') {
@@ -2993,10 +3245,7 @@ function makeArrowFieldVector(
     } as never)) as ArrowVector<ArrowDataType>;
   }
   if (field.kind === 'repeated' && field.logicalType === 'map') {
-    const entries = structChildFields(field, fields)[0];
-    if (entries?.kind !== 'parent' || entries.logicalType !== 'struct') {
-      throw new LanceError('CORRUPT_FILE', 'Map field must contain an entries Struct');
-    }
+    const entries = mapEntriesField(field, fields);
     const offsets = new Int32Array(values.length + 1);
     const validity = arrowValidity(values);
     const entryValues: LanceScanValue[] = [];
@@ -3023,12 +3272,12 @@ function makeArrowFieldVector(
       child: entriesVector.data[0]!,
     } as never)) as ArrowVector<ArrowDataType>;
   }
-  if (field.kind !== 'repeated' || (field.logicalType !== 'list' && field.logicalType !== 'large_list')) {
+  if (field.kind !== 'repeated' || !isListLogicalType(field.logicalType)) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Arrow vector construction requires a primitive field or list');
   }
   const child = listChildField(field, fields);
   const listType = arrowFieldTypeForJsonOutput(field, fields, jsonOutput);
-  const listOffsets = field.logicalType === 'large_list'
+  const listOffsets = isLargeListLogicalType(field.logicalType)
     ? new BigInt64Array(values.length + 1)
     : new Int32Array(values.length + 1);
   const validity = arrowValidity(values);
@@ -3093,6 +3342,81 @@ function makeArrowFixedSizeListVector(
   } as never)) as ArrowVector<ArrowDataType>;
 }
 
+function normalizeSparseListLayers(
+  structure: NonNullable<LancePrimitiveLevelPage['sparseStructure']>,
+  listFields: readonly LanceManifest['fields'][number][],
+  leafField: LanceManifest['fields'][number],
+  structFields: readonly LanceManifest['fields'][number][],
+  outerStructFields: readonly LanceManifest['fields'][number][],
+): NonNullable<LancePrimitiveLevelPage['sparseStructure']> {
+  type Slot = { readonly kind: 'list' } | { readonly kind: 'validity'; readonly nullable: boolean };
+  const slots: Slot[] = [];
+  const addStruct = (field: LanceManifest['fields'][number]) =>
+    slots.push({ kind: 'validity', nullable: field.nullable });
+  for (const field of [...outerStructFields].reverse()) addStruct(field);
+  for (const field of listFields) {
+    slots.push({ kind: 'list' });
+    if (field.logicalType === 'map') slots.push({ kind: 'validity', nullable: false });
+  }
+  for (const field of [...structFields].reverse()) addStruct(field);
+  // A structural FixedSizeList carries its own validity. Dense tensor values
+  // instead use a separate validity layer at the leaf domain.
+  if (fixedSizeListType(leafField.logicalType) === undefined ||
+      !structure.layers.some((layer) => layer.kind === 'fixed_size_list')) {
+    addStruct(leafField);
+  }
+
+  const layers: typeof structure.layers[number][] = [];
+  let sourceIndex = 0;
+  let visible = new Uint8Array(structure.outerDomainSize).fill(1);
+  for (let slotIndex = 0; slotIndex < slots.length; slotIndex += 1) {
+    const slot = slots[slotIndex]!;
+    if (slot.kind === 'list') {
+      const layer = structure.layers[sourceIndex];
+      if (layer?.kind !== 'list') return structure;
+      if (layer.parentDomainSize !== visible.length || layer.valid.length !== visible.length ||
+          layer.offsets.length !== visible.length + 1) return structure;
+      const children = new Uint8Array(layer.childDomainSize);
+      for (let parent = 0; parent < visible.length; parent += 1) {
+        const start = layer.offsets[parent]!;
+        const end = layer.offsets[parent + 1]!;
+        if (start < 0 || end < start || end > children.length) return structure;
+        children.fill(visible[parent] && layer.valid[parent] ? 1 : 0, start, end);
+      }
+      visible = children;
+      layers.push(layer);
+      sourceIndex += 1;
+      continue;
+    }
+    const layer = structure.layers[sourceIndex];
+    if (layer?.kind !== 'validity') continue;
+    if (layer.parentDomainSize !== visible.length || layer.childDomainSize !== visible.length ||
+        layer.valid.length !== visible.length) return structure;
+    if (!slot.nullable) {
+      let followingNullable = 0;
+      for (let index = slotIndex + 1; index < slots.length; index += 1) {
+        const following = slots[index]!;
+        if (following.kind === 'list') break;
+        if (following.nullable) followingNullable += 1;
+      }
+      let available = 0;
+      while (structure.layers[sourceIndex + available]?.kind === 'validity') available += 1;
+      if (available <= followingNullable) continue;
+      // Writers may retain validity for non-nullable children masked by a null parent.
+      if (layer.valid.some((valid, index) => visible[index] && !valid)) {
+        throw new LanceError('CORRUPT_FILE', 'Sparse Struct contains a null for a non-nullable field');
+      }
+      sourceIndex += 1;
+    } else {
+      layers.push(layer);
+      sourceIndex += 1;
+    }
+    visible = visible.map((active, index) => active && layer.valid[index] ? 1 : 0);
+  }
+  layers.push(...structure.layers.slice(sourceIndex));
+  return { ...structure, layers };
+}
+
 function decodeSparseListPage(
   page: LancePrimitiveLevelPage & {
     readonly sparseStructure: NonNullable<LancePrimitiveLevelPage['sparseStructure']>;
@@ -3116,7 +3440,13 @@ function decodeSparseListPage(
     (sparseMapStruct && !listFields.some((field) => field.logicalType === 'map'))) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Sparse planar List and Map scans require primitive leaves or Map Struct values');
   }
-  const structure = page.sparseStructure;
+  const structure = normalizeSparseListLayers(
+    page.sparseStructure,
+    listFields,
+    leafField,
+    structFields,
+    outerStructFields,
+  );
   if (structure.outerDomainSize !== Number(page.numRows) ||
     page.items.length !== structure.terminalDomainSize) {
     throw new LanceError('CORRUPT_FILE', 'Sparse planar List domains do not match the decoded page');
@@ -3167,14 +3497,24 @@ function decodeSparseListPage(
     }
   }
 
+  const structValidityFields = [...structFields].reverse().filter((field) => field.nullable);
+  const leafValidityIndex = outerNullableStructFields.length + listFields.length + structValidityFields.length;
+  if (leafField.nullable && (fixedSizeListType(leafField.logicalType) === undefined ||
+      structure.layers[leafValidityIndex]?.kind === 'validity')) {
+    structValidityFields.push(leafField);
+  }
+
   if (sparseMapStruct) {
-    const expectedValidityFields = [...structFields].reverse().filter((field) => field.nullable);
-    if (leafField.nullable) expectedValidityFields.push(leafField);
+    const expectedValidityFields = structValidityFields;
     const outerLayerCount = outerNullableStructFields.length;
     const listLayerStart = outerLayerCount;
     const validityLayerStart = listLayerStart + listFields.length;
     const fixedSizeListLayerStart = validityLayerStart + expectedValidityFields.length;
-    if (structure.layers.length !== fixedSizeListLayerStart + fixedSizeListLayers.length ||
+    const terminalValidity = fixedSizeListLayers.length > 0
+      ? structure.layers[fixedSizeListLayerStart + fixedSizeListLayers.length]
+      : undefined;
+    const hasTerminalValidity = terminalValidity?.kind === 'validity';
+    if (structure.layers.length !== fixedSizeListLayerStart + fixedSizeListLayers.length + Number(hasTerminalValidity) ||
       structure.layers.slice(0, outerLayerCount).some((layer) => layer.kind !== 'validity' ||
         layer.parentDomainSize !== structure.outerDomainSize ||
         layer.childDomainSize !== structure.outerDomainSize ||
@@ -3204,8 +3544,15 @@ function decodeSparseListPage(
         throw new LanceError('CORRUPT_FILE', 'Sparse Map Struct validity layers do not match their entry domain');
       }
     }
-    if (structure.layers.slice(fixedSizeListLayerStart).some((layer) => layer.kind !== 'fixed_size_list')) {
+    if (structure.layers.slice(fixedSizeListLayerStart, fixedSizeListLayerStart + fixedSizeListLayers.length)
+      .some((layer) => layer.kind !== 'fixed_size_list')) {
       throw new LanceError('CORRUPT_FILE', 'Sparse Map Struct FixedSizeList layers do not match their value schema');
+    }
+    if (hasTerminalValidity && (terminalValidity.parentDomainSize !== structure.terminalDomainSize ||
+      terminalValidity.childDomainSize !== structure.terminalDomainSize ||
+      terminalValidity.valid.length !== structure.terminalDomainSize ||
+      (!(fixedSizeListItemValidities.at(-1) ?? true) && terminalValidity.valid.some((valid) => !valid)))) {
+      throw new LanceError('CORRUPT_FILE', 'Sparse Map Struct terminal validity does not match its value schema');
     }
   } else {
     const leadingValidityLayers = structure.layers.slice(0, outerNullableStructFields.length);
@@ -3227,9 +3574,13 @@ function decodeSparseListPage(
       if (lastLayer !== validity || validity.parentDomainSize !== structure.terminalDomainSize) {
         throw new LanceError('CORRUPT_FILE', 'Sparse List leaf validity layer is outside its terminal domain');
       }
-      const terminalNullable = expectedDimensions.length === 0
-        ? leafField.nullable
-        : fixedSizeListItemValidities.at(-1) ?? true;
+      const terminalNullable = (page.valueFixedSizeListDimensions?.length ?? 0) > 0
+        ? fixedSizeListLayers.length === 0
+          ? leafField.nullable
+          : fixedSizeListItemValidities[fixedSizeListLayers.length - 1] ?? true
+        : expectedDimensions.length === 0
+          ? leafField.nullable
+          : fixedSizeListItemValidities.at(-1) ?? true;
       if (!terminalNullable &&
         validity.valid.some((valid) => !valid)) {
         throw new LanceError('CORRUPT_FILE', 'Sparse planar List leaf contains nulls for a non-nullable item field');
@@ -3240,8 +3591,34 @@ function decodeSparseListPage(
   let values: LanceScanValue[] = page.items.map((item) => item.value === undefined
     ? null
     : item.value as LanceScanValue);
+  const decodeStructItems = sparseMapStruct && options.decodeStructItems === true;
+  const structValidityStart = outerNullableStructFields.length + listFields.length;
   for (let index = structure.layers.length - 1; index >= 0; index -= 1) {
     const layer = structure.layers[index]!;
+    if (decodeStructItems && index >= structValidityStart &&
+        index < structValidityStart + structValidityFields.length) continue;
+    if (decodeStructItems && index === structValidityStart - 1) {
+      const validityById = new Map<number, readonly boolean[]>();
+      for (let offset = 0; offset < structValidityFields.length; offset += 1) {
+        const validity = structure.layers[structValidityStart + offset]!;
+        if (validity.kind !== 'validity' || validity.valid.length !== values.length) {
+          throw new LanceError('CORRUPT_FILE', 'Sparse Struct validity does not match its value domain');
+        }
+        validityById.set(structValidityFields[offset]!.id, validity.valid);
+      }
+      const leafValidity = validityById.get(leafField.id);
+      if (leafValidity !== undefined) {
+        values = values.map((value, position) => leafValidity[position] ? value : null);
+      }
+      let child = leafField;
+      for (const field of structFields) {
+        const validity = validityById.get(field.id);
+        const childName = child.name;
+        values = values.map((value, position) => validity?.[position] === false
+          ? null : { [childName]: value });
+        child = field;
+      }
+    }
     if (layer.parentDomainSize > Number.MAX_SAFE_INTEGER || layer.childDomainSize > Number.MAX_SAFE_INTEGER ||
       values.length !== layer.childDomainSize) {
       throw new LanceError('CORRUPT_FILE', 'Sparse planar structural domains do not join');
@@ -3325,7 +3702,7 @@ export function decodeListPage(
     throw new LanceError('UNSUPPORTED_FEATURE', 'Nested list scan depth does not match its structural layers');
   }
   const leafLayer = page.layers[0]!;
-  if ((leafLayer !== 1 && leafLayer !== 3) || (leafLayer === 3 && !leafField.nullable)) {
+  if (leafLayer !== 1 && leafLayer !== 3) {
     throw new LanceError('CORRUPT_FILE', 'Primitive list child nullability does not match its structural layer');
   }
 
@@ -3336,15 +3713,14 @@ export function decodeListPage(
   }
   options.outerStructFields?.forEach((field, index) => {
     const layer = page.layers[outerStructLayerIndex + index];
-    if (field.kind !== 'parent' || field.logicalType !== 'struct' ||
-        (layer !== 1 && layer !== 3) || (layer === 3 && !field.nullable)) {
+    if (field.kind !== 'parent' || field.logicalType !== 'struct' || (layer !== 1 && layer !== 3)) {
       throw new LanceError('CORRUPT_FILE', 'Outer Struct nullability does not match its structural layer');
     }
   });
   if (options.structFields !== undefined) {
-    options.structFields.forEach((field, index) => {
+    options.structFields.forEach((_field, index) => {
       const layer = page.layers[index + 1]!;
-      if ((layer !== 1 && layer !== 3) || (layer === 3 && !field.nullable)) {
+      if (layer !== 1 && layer !== 3) {
         throw new LanceError('CORRUPT_FILE', 'List Struct field nullability does not match its structural layer');
       }
     });
@@ -3360,9 +3736,6 @@ export function decodeListPage(
     const listLayer = listLayers[listIndex]!;
     if (![2, 4, 5, 6].includes(listLayer)) {
       throw new LanceError('CORRUPT_FILE', 'Nested list has an unknown structural layer');
-    }
-    if ((listLayer === 4 || listLayer === 6) && !listFields[listIndex]!.nullable) {
-      throw new LanceError('CORRUPT_FILE', 'Null list value is not allowed by the schema');
     }
     if (listLayer === 4) nullDefinitions[listIndex] = childMaxDefinitionLevel + 1;
     else if (listLayer === 5) emptyDefinitions[listIndex] = childMaxDefinitionLevel + 1;
@@ -3402,7 +3775,7 @@ export function decodeListPage(
     }
 
     const structHidden = options.structFields?.some((field) =>
-      !listStructFieldIsValid(page, item, field, options.structFields!, leafField)) ?? false;
+      !listStructFieldIsValid(page, item, field, options.structFields!)) ?? false;
     let maximumDefinitionBeforeOuterStruct = childMaxDefinitionLevel;
     let outerStructHidden = false;
     for (let index = 0; index < (options.outerStructFields?.length ?? 0); index += 1) {
@@ -3414,7 +3787,6 @@ export function decodeListPage(
     }
     if ((markerDepth >= 0 && item.value !== undefined) ||
         (markerDepth < 0 && item.value === undefined && !structHidden && !outerStructHidden) ||
-        (markerDepth < 0 && item.value !== undefined && (structHidden || outerStructHidden)) ||
         (outerStructHidden && markerDepth >= 0)) {
       throw new LanceError('CORRUPT_FILE', 'List definition level does not identify a value or container marker');
     }
@@ -3427,6 +3799,9 @@ export function decodeListPage(
       currentLists.fill(undefined);
       rows.push(null);
       continue;
+    }
+    if (markerDepth >= 0 && markerValue === null && !listFields[markerDepth]!.nullable) {
+      throw new LanceError('CORRUPT_FILE', 'Null list value is not allowed by the schema');
     }
     if (beginsRow) {
       currentLists.fill(undefined);
@@ -3473,6 +3848,9 @@ export function decodeListPage(
     if (leafList === undefined || (item.value === undefined && !structHidden)) {
       throw new LanceError('CORRUPT_FILE', 'Primitive list item has no leaf list or value');
     }
+    if (structLayerCount === 0 && item.value === null && !leafField.nullable) {
+      throw new LanceError('CORRUPT_FILE', 'List contains null for a non-nullable leaf');
+    }
     leafList.push(structLayerCount > 0 && (!options.mapEntriesStruct || options.decodeStructItems)
       ? decodeListStructValue(page, item, leafField, options.structFields!)
       : item.value ?? null);
@@ -3506,9 +3884,28 @@ function decodeInterleavedSparseLeafPage(
   const fixedSizeListLayers: Extract<SparseLayer, { readonly kind: 'fixed_size_list' }>[] = [];
   let layerIndex = 0;
   let domainSize = structure.outerDomainSize;
-  for (const container of containers) {
+  for (const [containerIndex, container] of containers.entries()) {
     if (container.kind === 'parent' && container.logicalType === 'struct') {
-      if (!container.nullable) continue;
+      if (!container.nullable) {
+        // Older files can omit all-valid Struct layers. Consume an extra
+        // all-valid layer when it is present, keeping the nullable layers
+        // that follow it in the same slot domain.
+        let required = 0;
+        let reachesLeaf = true;
+        for (const following of containers.slice(containerIndex + 1)) {
+          if (following.kind === 'repeated') {
+            reachesLeaf = false;
+            break;
+          }
+          if (following.nullable) required += 1;
+        }
+        if (reachesLeaf && path.field.nullable && fixedSizeListType(path.field.logicalType) === undefined) {
+          required += 1;
+        }
+        let available = 0;
+        while (structure.layers[layerIndex + available]?.kind === 'validity') available += 1;
+        if (available <= required) continue;
+      }
       const layer = structure.layers[layerIndex++];
       if (layer?.kind !== 'validity' || layer.parentDomainSize !== domainSize ||
           layer.childDomainSize !== domainSize || layer.valid.length !== domainSize) {
@@ -3518,15 +3915,14 @@ function decodeInterleavedSparseLeafPage(
       continue;
     }
     if (container.kind !== 'repeated' ||
-        (container.logicalType !== 'list' && container.logicalType !== 'large_list' &&
+        (!isListLogicalType(container.logicalType) &&
           container.logicalType !== 'map')) {
       throw new LanceError('CORRUPT_FILE', 'Sparse interleaved paths require Struct, List, and Map containers');
     }
     const layer = structure.layers[layerIndex++];
     if (layer?.kind !== 'list' || layer.parentDomainSize !== domainSize ||
         layer.offsets.length !== domainSize + 1 || layer.valid.length !== domainSize ||
-        layer.offsets[0] !== 0 || layer.offsets[layer.offsets.length - 1] !== layer.childDomainSize ||
-        !container.nullable && layer.valid.some((valid) => !valid)) {
+        layer.offsets[0] !== 0 || layer.offsets[layer.offsets.length - 1] !== layer.childDomainSize) {
       throw new LanceError('CORRUPT_FILE', 'Sparse List structure does not match the interleaved schema path');
     }
     listLayers.set(container.id, layer);
@@ -3552,12 +3948,6 @@ function decodeInterleavedSparseLeafPage(
     if (!Number.isSafeInteger(expectedChildDomain) || layer.childDomainSize !== expectedChildDomain) {
       throw new LanceError('CORRUPT_FILE', 'Sparse FixedSizeList child domain does not match its dimension');
     }
-    const nullable = expectedDimensionIndex === 0
-      ? path.field.nullable
-      : itemNullabilities[expectedDimensionIndex - 1] ?? true;
-    if (!nullable && layer.valid.some((valid) => !valid)) {
-      throw new LanceError('CORRUPT_FILE', 'Sparse FixedSizeList contains nulls for a non-nullable value');
-    }
     fixedSizeListLayers.push(layer);
     domainSize = layer.childDomainSize;
     expectedDimensionIndex += 1;
@@ -3573,9 +3963,10 @@ function decodeInterleavedSparseLeafPage(
   }
 
   let leafValidity: Extract<SparseLayer, { readonly kind: 'validity' }> | undefined;
+  let valueDomainNullable = true;
   if (layerIndex < structure.layers.length) {
     const layer = structure.layers[layerIndex++];
-    const valueDomainNullable = valueFixedSizeListDimensions.length > 0
+    valueDomainNullable = valueFixedSizeListDimensions.length > 0
       ? fixedSizeListLayers.length === 0
         ? path.field.nullable
         : itemNullabilities[fixedSizeListLayers.length - 1] ?? true
@@ -3583,7 +3974,7 @@ function decodeInterleavedSparseLeafPage(
         ? path.field.nullable
         : itemNullabilities.at(-1) ?? true;
     if (layer?.kind !== 'validity' || layer.parentDomainSize !== domainSize ||
-        layer.childDomainSize !== domainSize || layer.valid.length !== domainSize || !valueDomainNullable) {
+        layer.childDomainSize !== domainSize || layer.valid.length !== domainSize) {
       throw new LanceError('CORRUPT_FILE', 'Sparse primitive validity does not match the interleaved leaf');
     }
     leafValidity = layer;
@@ -3598,11 +3989,17 @@ function decodeInterleavedSparseLeafPage(
     if (container.kind === 'parent') {
       const validity = structLayers.get(container.id)?.valid;
       if (validity !== undefined) {
+        if (!container.nullable && validity.some((valid, index) => materialized[index] && !valid)) {
+          throw new LanceError('CORRUPT_FILE', 'Sparse Struct contains nulls for a non-nullable value');
+        }
         materialized = materialized.map((active, index) => active && validity[index]!);
       }
       continue;
     }
     const layer = listLayers.get(container.id)!;
+    if (!container.nullable && layer.valid.some((valid, index) => materialized[index] && !valid)) {
+      throw new LanceError('CORRUPT_FILE', 'Sparse List contains nulls for a non-nullable value');
+    }
     const childMaterialized = new Array<boolean>(layer.childDomainSize);
     for (let parent = 0; parent < layer.parentDomainSize; parent += 1) {
       const parentMaterialized = materialized[parent]! && layer.valid[parent]!;
@@ -3612,7 +4009,11 @@ function decodeInterleavedSparseLeafPage(
     }
     materialized = childMaterialized;
   }
-  for (const layer of fixedSizeListLayers) {
+  for (const [index, layer] of fixedSizeListLayers.entries()) {
+    const nullable = index === 0 ? path.field.nullable : itemNullabilities[index - 1] ?? true;
+    if (!nullable && layer.valid.some((valid, position) => materialized[position] && !valid)) {
+      throw new LanceError('CORRUPT_FILE', 'Sparse FixedSizeList contains nulls for a non-nullable value');
+    }
     const childMaterialized = new Array<boolean>(layer.childDomainSize);
     for (let parent = 0; parent < layer.parentDomainSize; parent += 1) {
       const childIsMaterialized = materialized[parent]! && layer.valid[parent]!;
@@ -3625,6 +4026,9 @@ function decodeInterleavedSparseLeafPage(
   }
   const materializedBeforeLeaf = materialized;
   if (leafValidity !== undefined) {
+    if (!valueDomainNullable && leafValidity.valid.some((valid, index) => materialized[index] && !valid)) {
+      throw new LanceError('CORRUPT_FILE', 'Sparse primitive validity does not match the interleaved leaf');
+    }
     materialized = materialized.map((active, index) => active && leafValidity!.valid[index]!);
   }
   if (materialized.length !== page.items.length) {
@@ -3646,8 +4050,6 @@ function decodeInterleavedSparseLeafPage(
           throw new LanceError('CORRUPT_FILE', 'Sparse interleaved leaf has a null value for a non-nullable field');
         }
       }
-    } else if (leafValidity?.valid[index] === false) {
-      throw new LanceError('CORRUPT_FILE', 'Sparse interleaved leaf marks a hidden parent value null');
     }
   }
 
@@ -3719,17 +4121,17 @@ function decodeInterleavedLeafPage(
     throw new LanceError('CORRUPT_FILE', 'Interleaved leaf page does not match its schema path');
   }
   const leafLayer = page.layers[0]!;
-  if ((leafLayer !== 1 && leafLayer !== 3) || (leafLayer === 3 && !path.field.nullable)) {
+  if (leafLayer !== 1 && leafLayer !== 3) {
     throw new LanceError('CORRUPT_FILE', 'Interleaved leaf nullability does not match its schema');
   }
   for (let index = 0; index < containers.length; index += 1) {
     const field = containers[index]!;
     const layer = page.layers[containers.length - index]!;
     if (field.kind === 'repeated') {
-      if (![2, 4, 5, 6].includes(layer) || ((layer === 4 || layer === 6) && !field.nullable)) {
+      if (![2, 4, 5, 6].includes(layer)) {
         throw new LanceError('CORRUPT_FILE', 'Interleaved List nullability does not match its schema');
       }
-    } else if ((layer !== 1 && layer !== 3) || (layer === 3 && !field.nullable)) {
+    } else if (layer !== 1 && layer !== 3) {
       throw new LanceError('CORRUPT_FILE', 'Interleaved Struct nullability does not match its schema');
     }
   }
@@ -3751,6 +4153,9 @@ function decodeInterleavedLeafPage(
       const base = definitionThrough(layerIndex - 1);
       if ((layer === 4 && definition === base + 1) ||
           (layer === 6 && definition === base + 1)) {
+        if (!field.nullable) {
+          throw new LanceError('CORRUPT_FILE', 'Interleaved leaf contains null for a non-nullable List');
+        }
         return { index: containers.findIndex((candidate) => candidate.id === field.id), value: null };
       }
       if ((layer === 5 && definition === base + 1) ||
@@ -3764,8 +4169,12 @@ function decodeInterleavedLeafPage(
     for (const field of containers) {
       if (field.kind !== 'parent') continue;
       const layerIndex = layerIndexByContainer.get(field.id)!;
-      if (page.layers[layerIndex] === 3 && definition === definitionThrough(layerIndex)) return containers
-        .findIndex((candidate) => candidate.id === field.id);
+      if (page.layers[layerIndex] === 3 && definition === definitionThrough(layerIndex)) {
+        if (!field.nullable) {
+          throw new LanceError('CORRUPT_FILE', 'Interleaved leaf contains null for a non-nullable Struct');
+        }
+        return containers.findIndex((candidate) => candidate.id === field.id);
+      }
     }
     return undefined;
   };
@@ -3831,15 +4240,21 @@ function decodeInterleavedLeafPage(
     let markerIndex: number | undefined;
     let markerValue: LanceScanValue | undefined;
     let leafValue: LanceScanValue | undefined;
-    if (item.value === null && page.layers[0] === 3 && definition === 1) {
+    // Physical nullable layers can contain placeholder values for a null ancestor.
+    if (definition === 1 && page.layers[0] === 3 && item.value === null) {
+      if (!path.field.nullable) {
+        throw new LanceError('CORRUPT_FILE', 'Interleaved leaf contains null for a non-nullable field');
+      }
       leafValue = null;
-    } else if (item.value !== undefined) {
-      const invalidValue = isBlobField(path.field)
-        ? typeof item.value !== 'object' || item.value === null || Array.isArray(item.value) ||
-          item.value instanceof Uint8Array
-        : Array.isArray(item.value) || (typeof item.value === 'object' &&
-          item.value !== null && !(item.value instanceof Uint8Array));
-      if (definition !== 0 || invalidValue) {
+    } else if (definition === 0 && item.value !== undefined) {
+      const invalidValue = fixedSizeListType(path.field.logicalType) !== undefined
+        ? item.value !== null && !Array.isArray(item.value)
+        : isBlobField(path.field)
+          ? typeof item.value !== 'object' || item.value === null || Array.isArray(item.value) ||
+            item.value instanceof Uint8Array
+          : Array.isArray(item.value) || (typeof item.value === 'object' &&
+            item.value !== null && !(item.value instanceof Uint8Array));
+      if (invalidValue || (item.value === null && !path.field.nullable)) {
         throw new LanceError('CORRUPT_FILE', 'Interleaved leaf has a value at an invalid definition level');
       }
       leafValue = item.value as LanceScanValue;
@@ -3920,6 +4335,23 @@ function decodeInterleavedLeafPage(
   return rows;
 }
 
+function maskOuterStructValidities(
+  fields: readonly LanceManifest['fields'][number][],
+  validities: Map<number, readonly boolean[]>,
+): Map<number, readonly boolean[]> {
+  let ancestor: readonly boolean[] | undefined;
+  for (const field of [...fields].reverse()) {
+    const validity = validities.get(field.id);
+    if (validity === undefined) {
+      throw new LanceError('CORRUPT_FILE', 'A Struct validity layer is missing');
+    }
+    const masked = ancestor === undefined ? validity : validity.map((valid, index) => valid && ancestor![index]!);
+    validities.set(field.id, masked);
+    ancestor = masked;
+  }
+  return validities;
+}
+
 function decodeInterleavedLeafOuterStructValidities(
   page: LancePrimitiveLevelPage,
   path: LanceRepeatedLeafPath,
@@ -3934,7 +4366,8 @@ function decodeInterleavedLeafOuterStructValidities(
     const firstListIndex = path.containers.findIndex((field) => field.kind === 'repeated');
     const validities = new Map<number, readonly boolean[]>();
     let layerIndex = 0;
-    for (const field of path.containers.slice(0, firstListIndex)) {
+    const outerFields = path.containers.slice(0, firstListIndex);
+    for (const [fieldIndex, field] of outerFields.entries()) {
       if (field.kind !== 'parent' || field.logicalType !== 'struct') {
         throw new LanceError('CORRUPT_FILE', 'Sparse interleaved outer Struct path is invalid');
       }
@@ -3946,10 +4379,17 @@ function decodeInterleavedLeafOuterStructValidities(
         }
         validities.set(field.id, layer.valid);
       } else {
+        const layer = sparseStructure.layers[layerIndex];
+        const remainingNullable = outerFields.slice(fieldIndex + 1).filter((candidate) => candidate.nullable).length;
+        let available = 0;
+        while (sparseStructure.layers[layerIndex + available]?.kind === 'validity') available += 1;
+        if (available > remainingNullable && layer?.kind === 'validity' && layer.valid.every(Boolean)) {
+          layerIndex += 1;
+        }
         validities.set(field.id, new Array<boolean>(rowCount).fill(true));
       }
     }
-    return validities;
+    return maskOuterStructValidities(path.outerStructFields, validities);
   }
   const layerIndexByContainer = new Map(path.containers.map((container, index) => [
     container.id,
@@ -3965,26 +4405,29 @@ function decodeInterleavedLeafOuterStructValidities(
     if (rowIndex >= rowCount) {
       throw new LanceError('CORRUPT_FILE', 'Interleaved leaf levels contain more rows than their page metadata');
     }
-    for (const field of fields) {
+    let hiddenByAncestor = false;
+    for (const field of [...fields].reverse()) {
       const layerIndex = layerIndexByContainer.get(field.id);
       const layer = layerIndex === undefined ? undefined : page.layers[layerIndex];
       if (field.kind !== 'parent' || layerIndex === undefined || (layer !== 1 && layer !== 3)) {
         throw new LanceError('CORRUPT_FILE', 'Interleaved leaf outer Struct layer does not match its schema');
       }
-      if (layer === 3 && !field.nullable) {
-        throw new LanceError('CORRUPT_FILE', 'Interleaved leaf page contains null for a non-nullable Struct');
-      }
       const definitionBeforeField = page.layers
         .slice(0, layerIndex)
         .reduce((total, current) => total + layerWidth(current), 0);
-      validities.get(field.id)![rowIndex] = layer === 1 || item.definitionLevel <= definitionBeforeField;
+      const valid = layer === 1 || item.definitionLevel <= definitionBeforeField;
+      if (!hiddenByAncestor && !valid && !field.nullable) {
+        throw new LanceError('CORRUPT_FILE', 'Interleaved leaf page contains null for a non-nullable Struct');
+      }
+      validities.get(field.id)![rowIndex] = valid;
+      hiddenByAncestor ||= !valid;
     }
     rowIndex += 1;
   }
   if (rowIndex !== rowCount) {
     throw new LanceError('CORRUPT_FILE', 'Interleaved leaf levels do not cover outer Struct validity rows');
   }
-  return validities;
+  return maskOuterStructValidities(path.outerStructFields, validities);
 }
 
 function decodeListPageWithOuterStructValidities(
@@ -4004,22 +4447,29 @@ function decodeListPageWithOuterStructValidities(
 
   const sparseStructure = page.sparseStructure;
   if (sparseStructure !== undefined) {
-    const nullableFields = [...outerStructFields].reverse().filter((field) => field.nullable);
-    for (const field of outerStructFields) {
+    const outerFields = [...outerStructFields].reverse();
+    let layerIndex = 0;
+    for (const [fieldIndex, field] of outerFields.entries()) {
       if (!field.nullable) {
+        const layer = sparseStructure.layers[layerIndex];
+        const remainingNullable = outerFields.slice(fieldIndex + 1).filter((candidate) => candidate.nullable).length;
+        let available = 0;
+        while (sparseStructure.layers[layerIndex + available]?.kind === 'validity') available += 1;
+        if (available > remainingNullable && layer?.kind === 'validity' && layer.valid.every(Boolean)) {
+          layerIndex += 1;
+        }
         validities.set(field.id, new Array<boolean>(rowCount).fill(true));
         continue;
       }
-      const layerIndex = nullableFields.findIndex((candidate) => candidate.id === field.id);
-      const layer = sparseStructure.layers[layerIndex];
-      if (layerIndex < 0 || layer?.kind !== 'validity' ||
+      const layer = sparseStructure.layers[layerIndex++];
+      if (layer?.kind !== 'validity' ||
           layer.parentDomainSize !== rowCount || layer.childDomainSize !== rowCount ||
           layer.valid.length !== rowCount) {
         throw new LanceError('CORRUPT_FILE', 'Sparse List page is missing outer Struct validity');
       }
       validities.set(field.id, layer.valid);
     }
-    return validities;
+    return maskOuterStructValidities(outerStructFields, validities);
   }
 
   const depth = listFields.length;
@@ -4066,7 +4516,7 @@ function decodeListPageWithOuterStructValidities(
     throw new LanceError('CORRUPT_FILE', 'List levels do not cover outer Struct validity rows');
   }
   for (const [fieldId, fieldValidities] of fieldsById) validities.set(fieldId, fieldValidities);
-  return validities;
+  return maskOuterStructValidities(outerStructFields, validities);
 }
 
 function safeLegacyCursorCount(count: bigint): number {
@@ -4739,8 +5189,7 @@ function estimateArrowFieldValueBytes(
     );
   }
   if (field.logicalType === 'map') {
-    const entries = structChildFields(field, fields)[0];
-    if (entries === undefined) return validityBytes + 4;
+    const entries = mapEntriesField(field, fields);
     const rows = Array.isArray(value) ? value as readonly LanceScanValue[] : [];
     return validityBytes + 4 + rows.reduce<number>(
       (bytes, entry) => bytes + estimateArrowFieldValueBytes(entry, entries, fields, jsonOutput),
@@ -4749,7 +5198,7 @@ function estimateArrowFieldValueBytes(
   }
   const child = listChildField(field, fields);
   const rows = Array.isArray(value) ? value as readonly LanceScanValue[] : [];
-  const offsetBytes = field.logicalType === 'large_list' ? 8 : 4;
+  const offsetBytes = isLargeListLogicalType(field.logicalType) ? 8 : 4;
   return validityBytes + offsetBytes + rows.reduce<number>(
     (bytes, item) => bytes + estimateArrowFieldValueBytes(item, child, fields, jsonOutput),
     0,
@@ -4842,6 +5291,7 @@ export class LanceDataset {
   readonly maxDecompressedBufferBytes: number;
   private readonly compressionCodecs: LanceCompressionCodecs | undefined;
   private readonly enableUnstableFileVersion23: boolean;
+  private readonly dataFileMappings = new WeakMap<RandomAccessFile, LanceManifestDataFile>();
 
   private constructor(
     storage: LanceStorage,
@@ -4979,7 +5429,13 @@ export class LanceDataset {
             options.resolveFragmentTreeLeafSchema,
           ),
         };
+        copyEncodedLanceManifestFields(manifest, opened.manifest);
       }
+      validateLanceInlineDeletionMetadata(
+        manifest.readerFeatureFlags,
+        manifest.writerFeatureFlags,
+        manifest.fragments,
+      );
       validateLanceRowLineageMetadata(
         manifest.readerFeatureFlags,
         manifest.writerFeatureFlags,
@@ -5061,29 +5517,58 @@ export class LanceDataset {
   }
 
   private openDataFile(dataFile: LanceManifestDataFile): Promise<RandomAccessFile> {
+    if (dataFile.fileMajorVersion === 2) {
+      const physicalColumns = new Set<number>();
+      const duplicateColumns = new Set<number>();
+      for (const column of dataFile.columnIndices) {
+        if (column < 0) continue;
+        if (physicalColumns.has(column)) duplicateColumns.add(column);
+        physicalColumns.add(column);
+      }
+      if (duplicateColumns.size > 0) {
+        if (dataFile.fileMinorVersion === 0 && dataFile.fieldIds.some((id, index) =>
+          duplicateColumns.has(dataFile.columnIndices[index]!) && this.manifest.fields.some((field) =>
+            field.id === id && field.kind === 'parent' && field.logicalType === 'struct'))) {
+          throw new LanceError('CORRUPT_FILE', 'Lance 2.0 SimpleStruct has an invalid field-to-column mapping');
+        }
+        throw new LanceError('CORRUPT_FILE', 'Data file has invalid field-to-column mappings');
+      }
+    }
     const relativePath = validateRelativeDataPath(dataFile.path);
+    let opened: Promise<RandomAccessFile>;
     if (dataFile.baseId === undefined) {
-      return this.storage.open(`data/${relativePath}`);
+      opened = this.storage.open(`data/${relativePath}`);
+    } else {
+      const basePath = this.manifest.basePaths.find((base) => base.id === dataFile.baseId);
+      if (basePath === undefined) {
+        throw new LanceError('CORRUPT_FILE', `Data file references missing base path ${dataFile.baseId}`);
+      }
+      if (this.storage.openBasePath === undefined) {
+        throw new LanceError('UNSUPPORTED_FEATURE', 'Storage adapter does not support external Lance base paths');
+      }
+      const path = basePath.isDatasetRoot ? `data/${relativePath}` : relativePath;
+      opened = this.storage.openBasePath(basePath.path, path);
     }
-    const basePath = this.manifest.basePaths.find((base) => base.id === dataFile.baseId);
-    if (basePath === undefined) {
-      throw new LanceError('CORRUPT_FILE', `Data file references missing base path ${dataFile.baseId}`);
-    }
-    if (this.storage.openBasePath === undefined) {
-      throw new LanceError('UNSUPPORTED_FEATURE', 'Storage adapter does not support external Lance base paths');
-    }
-    const path = basePath.isDatasetRoot ? `data/${relativePath}` : relativePath;
-    return this.storage.openBasePath(basePath.path, path);
+    return opened.then((file) => {
+      this.dataFileMappings.set(file, dataFile);
+      return file;
+    });
   }
 
-  private openDataFileReader(file: RandomAccessFile, signal?: AbortSignal): Promise<LanceFileReader> {
-    return LanceFileReader.open(file, {
+  private async openDataFileReader(file: RandomAccessFile, signal?: AbortSignal): Promise<LanceFileReader> {
+    const reader = await LanceFileReader.open(file, {
       ...(signal === undefined ? {} : { signal }),
       ...(this.compressionCodecs === undefined ? {} : { compressionCodecs: this.compressionCodecs }),
       maxMaterializedPageRows: this.maxMaterializedPageRows,
       maxDecompressedBufferBytes: this.maxDecompressedBufferBytes,
       ...(this.enableUnstableFileVersion23 ? { enableUnstableFileVersion23: true } : {}),
     });
+    const dataFile = this.dataFileMappings.get(file);
+    if (dataFile?.fileMajorVersion === 2 &&
+        dataFile.columnIndices.some((column) => column >= reader.footer.numColumns)) {
+      throw new LanceError('CORRUPT_FILE', 'Data file has invalid field-to-column mappings');
+    }
+    return reader;
   }
 
   private openBlobSidecar(
@@ -5096,7 +5581,8 @@ export class LanceDataset {
       throw new LanceError('CORRUPT_FILE', 'Blob sidecar owner path must end in .lance');
     }
     const dataFileKey = fileName.slice(0, -'.lance'.length);
-    const sidecarPath = `${relativePath}/${dataFileKey}/${blobSidecarName(blobId)}`;
+    const directory = relativePath.slice(0, relativePath.length - fileName.length);
+    const sidecarPath = `${directory}${dataFileKey}/${blobSidecarName(blobId)}`;
     if (dataFile.baseId === undefined) {
       return this.storage.open(`data/${sidecarPath}`);
     }
@@ -5227,6 +5713,48 @@ export class LanceDataset {
     return readExact(payloadFile, position, safeBlobReadLength(readLength), signal);
   }
 
+  private createBlobMaterializer(dataFile: LanceManifestDataFile, ownerFile: RandomAccessFile, signal?: AbortSignal) {
+    const files = new Map<string, Promise<RandomAccessFile>>();
+    const openPayload = (key: string, open: () => Promise<RandomAccessFile>): Promise<RandomAccessFile> => {
+      let file = files.get(key);
+      if (file === undefined) {
+        file = open();
+        files.set(key, file);
+      }
+      return file;
+    };
+    const materialize = async (value: LanceScanValue): Promise<LanceScanValue> => {
+      if (value === null || value instanceof Uint8Array || typeof value !== 'object') return value;
+      if (Array.isArray(value)) return Promise.all(value.map(materialize));
+      const record = value as LanceScanStruct;
+      if (Object.hasOwn(record, 'kind') && Object.hasOwn(record, 'position') && Object.hasOwn(record, 'size') &&
+          Object.hasOwn(record, 'blob_id') && Object.hasOwn(record, 'blob_uri')) {
+        return record.kind === null ? null : this.readBlobPayload(record, dataFile, ownerFile, openPayload, signal);
+      }
+      const result: Record<string, LanceScanValue> = {};
+      for (const [name, child] of Object.entries(record)) result[name] = await materialize(child);
+      return result;
+    };
+    const close = async (): Promise<void> => {
+      await Promise.allSettled([...files.values()].map(async (pending) => (await pending).close?.()));
+    };
+    return { materialize, close };
+  }
+
+  private async *materializeBlobLeafRows(
+    rows: AsyncIterable<LanceScanValue>,
+    dataFile: LanceManifestDataFile,
+    ownerFile: RandomAccessFile,
+    signal?: AbortSignal,
+  ): AsyncIterable<LanceScanValue> {
+    const materializer = this.createBlobMaterializer(dataFile, ownerFile, signal);
+    try {
+      for await (const row of rows) yield await materializer.materialize(row);
+    } finally {
+      await materializer.close();
+    }
+  }
+
   private openDeletionFile(
     fragmentId: bigint,
     deletionFile: NonNullable<LanceManifestFragment['deletionFile']>,
@@ -5267,9 +5795,10 @@ export class LanceDataset {
     fragment: LanceManifestFragment,
     signal?: AbortSignal,
   ): Promise<LanceDeletionVector> {
+    signal?.throwIfAborted();
     const deletion = fragment.deletionFile;
     if (deletion === undefined) {
-      return { cardinality: 0n, has: () => false, values: () => [] };
+      return EMPTY_DELETION_VECTOR;
     }
     let bytes: Uint8Array;
     if (deletion.inline !== undefined) {
@@ -5288,9 +5817,13 @@ export class LanceDataset {
         await file.close?.();
       }
     }
-    const vector = deletion.fileType === 0
-      ? parseLanceArrowDeletionVector(bytes, fragment.physicalRows)
+    signal?.throwIfAborted();
+    const vector = deletion.inline === undefined && deletion.fileType === 0
+      ? await parseLanceArrowDeletionVector(
+        bytes, fragment.physicalRows, this.compressionCodecs, this.maxDecompressedBufferBytes,
+      )
       : parseLanceRoaringDeletionVector(bytes, fragment.physicalRows);
+    signal?.throwIfAborted();
     if (deletion.numDeletedRows !== undefined && vector.cardinality !== deletion.numDeletedRows) {
       throw new LanceError('CORRUPT_FILE', 'Deletion vector count does not match its manifest metadata');
     }
@@ -5367,7 +5900,7 @@ export class LanceDataset {
       }
 
       if (field.kind !== 'repeated' ||
-        (field.logicalType !== 'list' && field.logicalType !== 'large_list')) {
+        !isListLogicalType(field.logicalType)) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Overlays on Struct parent fields are not supported');
       }
       const { lists, leaves } = listLeafPaths(field, this.manifest.fields);
@@ -5507,6 +6040,13 @@ export class LanceDataset {
           ? fragment.createdAtVersionSequence
           : fragment.lastUpdatedAtVersionSequence;
       if (sequenceMetadata === undefined) {
+        // Legacy rows without version tracking use version 1.
+        if (fieldId === -4 || fieldId === -5) {
+          for (let offset = 0n; offset < fragment.physicalRows; offset += 1n) {
+            if (!deletedRows.has(offset)) yield 1n;
+          }
+          continue;
+        }
         throw new LanceError('UNSUPPORTED_FEATURE', 'Lance fragment has no requested row-lineage sequence');
       }
       if (sequenceMetadata.kind === 'inline') {
@@ -5587,7 +6127,7 @@ export class LanceDataset {
       options.signal?.throwIfAborted();
       const deletedRows = await this.readDeletionVector(fragment, options.signal);
       const overlayValues = await this.readOverlayValues(fragment, field, options.signal);
-      const dataFile = fragment.files.find((candidate) => candidate.fieldIds.includes(fieldId));
+      const dataFile = dataFileForField(fragment, field, this.manifest.fields);
       if (dataFile === undefined) {
         const nullableStructChild = hasNullableStructAncestor(field, this.manifest.fields);
         for (let row = 0n; row < fragment.physicalRows; row += 1n) {
@@ -5599,8 +6139,8 @@ export class LanceDataset {
         }
         continue;
       }
-      const mappingIndex = dataFile.fieldIds.indexOf(fieldId);
-      if (mappingIndex < 0) {
+      const columnIndex = fieldColumnIndex(dataFile, field, this.manifest.fields);
+      if (columnIndex === undefined) {
         throw new LanceError('CORRUPT_FILE', 'Leaf field has no field-to-column mapping');
       }
       const file = await this.openDataFile(dataFile);
@@ -5629,10 +6169,6 @@ export class LanceDataset {
           }
           continue;
         }
-        const columnIndex = dataFile.columnIndices[mappingIndex];
-        if (columnIndex === undefined) {
-          throw new LanceError('CORRUPT_FILE', 'Leaf field has no field-to-column mapping');
-        }
         const reader = await this.openDataFileReader(file, options.signal);
         if (reader.numRows !== fragment.physicalRows) {
           throw new LanceError('CORRUPT_FILE', 'Data file row count does not match its fragment');
@@ -5652,19 +6188,15 @@ export class LanceDataset {
           const rootColumnIndex = rootMappingIndex < 0 ? undefined : dataFile.columnIndices[rootMappingIndex];
           const packedFields = root === undefined ? [] : packedStructSchemaFields(root, this.manifest.fields);
           if (path === undefined || root === undefined || rootColumnIndex === undefined || rootColumnIndex < 0 ||
-              packedFields.some((candidate) =>
-                !dataFile.fieldIds.includes(candidate.id) ||
-                !isPackedStructChild(candidate, this.manifest.fields, dataFile.fileMinorVersion))) {
+              !packedStructMappingsMatch(dataFile, packedFields, rootColumnIndex) ||
+              !isPackedStructChild(root, this.manifest.fields, dataFile.fileMinorVersion)) {
             throw new LanceError('UNSUPPORTED_FEATURE', 'Leaf field has no readable primitive or packed data column');
           }
           const schemaFields = this.manifest.fields;
           const storedFields = new Map(reader.schema.fields.map((candidate) => [candidate.id, candidate]));
           for (const expected of packedFields) {
             const stored = storedFields.get(expected.id);
-            const expectedColumn = expected.id === root.id ? rootColumnIndex : -1;
-            const mappingIndex = dataFile.fieldIds.indexOf(expected.id);
-            if (mappingIndex < 0 || dataFile.columnIndices[mappingIndex] !== expectedColumn ||
-                stored === undefined || stored.kind !== expected.kind ||
+            if (stored === undefined || stored.kind !== expected.kind ||
                 stored.parentId !== expected.parentId || stored.logicalType !== expected.logicalType ||
                 stored.nullable !== expected.nullable) {
               throw new LanceError('CORRUPT_FILE', 'Packed Struct schema or field mapping does not match its manifest');
@@ -5705,7 +6237,8 @@ export class LanceDataset {
           const structAncestors = hasNullableStructAncestor(field, this.manifest.fields)
             ? structColumnPath(field, this.manifest.fields).slice(1)
             : [];
-          if (structAncestors.some((ancestor) => ancestor.kind === 'parent' && ancestor.nullable)) {
+          if (dataFile.fileMinorVersion !== 0 &&
+              structAncestors.some((ancestor) => ancestor.kind === 'parent' && ancestor.nullable)) {
             values = (async function* () {
               for await (const page of reader.streamPrimitiveColumnLevels(columnIndex, field.logicalType)) {
                 for (let itemIndex = 0; itemIndex < page.items.length; itemIndex += 1) {
@@ -5950,7 +6483,7 @@ export class LanceDataset {
       options.signal?.throwIfAborted();
       const deletedRows = await this.readDeletionVector(fragment, options.signal);
       const overlayValues = await this.readOverlayValues(fragment, field, options.signal);
-      const dataFile = fragment.files.find((candidate) => candidate.fieldIds.includes(fieldId));
+      const dataFile = dataFileForField(fragment, field, this.manifest.fields);
       if (dataFile === undefined) {
         for (let row = 0n; row < fragment.physicalRows; row += 1n) {
           if (!deletedRows.has(row)) {
@@ -5989,9 +6522,8 @@ export class LanceDataset {
         }
         continue;
       }
-      const mappingIndex = dataFile.fieldIds.indexOf(fieldId);
-      const columnIndex = dataFile.columnIndices[mappingIndex];
-      if (mappingIndex < 0 || columnIndex === undefined || columnIndex < -1) {
+      const columnIndex = fieldColumnIndex(dataFile, field, this.manifest.fields);
+      if (columnIndex === undefined || columnIndex < -1) {
         throw new LanceError('CORRUPT_FILE', 'FixedSizeList field has an invalid field-to-column mapping');
       }
       const packedPath = columnIndex === -1 ? packedStructFieldPath(field, this.manifest.fields) : undefined;
@@ -6019,16 +6551,13 @@ export class LanceDataset {
           const rootColumn = rootIndex < 0 ? undefined : dataFile.columnIndices[rootIndex];
           const packedFields = packedStructSchemaFields(packedRoot, this.manifest.fields);
           if (rootColumn === undefined || rootColumn < 0 ||
-              packedFields.some((candidate) => !dataFile.fieldIds.includes(candidate.id))) {
+              !packedStructMappingsMatch(dataFile, packedFields, rootColumn)) {
             throw new LanceError('CORRUPT_FILE', 'Packed FixedSizeList field has no encoded Struct root');
           }
           const storedFields = new Map(reader.schema.fields.map((candidate) => [candidate.id, candidate]));
           for (const expected of packedFields) {
             const stored = storedFields.get(expected.id);
-            const storedIndex = dataFile.fieldIds.indexOf(expected.id);
-            const expectedColumn = expected.id === packedRoot.id ? rootColumn : -1;
-            if (storedIndex < 0 || dataFile.columnIndices[storedIndex] !== expectedColumn ||
-                stored === undefined || stored.kind !== expected.kind ||
+            if (stored === undefined || stored.kind !== expected.kind ||
                 stored.parentId !== expected.parentId || stored.logicalType !== expected.logicalType ||
                 stored.nullable !== expected.nullable ||
                 !fixedSizeListItemNullabilityMatches(expected, stored)) {
@@ -6107,7 +6636,7 @@ export class LanceDataset {
     for (const fragment of this.manifest.fragments) {
       signal?.throwIfAborted();
       this.assertNoStructOverlays(fragment, field);
-      const dataFile = fragment.files.find((candidate) => candidate.fieldIds.includes(field.id));
+      const dataFile = dataFileForField(fragment, field, this.manifest.fields);
       if (dataFile === undefined) continue;
       if (dataFile.fileMajorVersion === 0) {
         const file = await this.openDataFile(dataFile);
@@ -6126,13 +6655,13 @@ export class LanceDataset {
         }
         continue;
       }
-      const mappingIndex = dataFile.fieldIds.indexOf(field.id);
-      const columnIndex = dataFile.columnIndices[mappingIndex];
-      if (mappingIndex < 0 || columnIndex === undefined) {
+      const columnIndex = nonLeafColumnIndex(dataFile, field.id);
+      if (columnIndex === undefined) {
         throw new LanceError('CORRUPT_FILE', 'Struct field has no field-to-column mapping');
       }
       if (dataFile.fileMajorVersion === 2 && dataFile.fileMinorVersion === 0) {
-        if (structFieldNeedsValidity(field, this.manifest.fields)) {
+        if (structFieldNeedsValidity(field, this.manifest.fields) &&
+            packedStructFieldPath(field, this.manifest.fields) !== undefined) {
           throw new LanceError('UNSUPPORTED_FEATURE', 'Nullable Struct scans require Lance 2.1 or later');
         }
         if (columnIndex < 0) {
@@ -6143,17 +6672,11 @@ export class LanceDataset {
           const packedFields = packedStructSchemaFields(field, this.manifest.fields);
           if (children.length === 0 ||
               !isPackedStructChild(field, this.manifest.fields, dataFile.fileMinorVersion) ||
-              packedFields.some((candidate) => !dataFile.fieldIds.includes(candidate.id))) {
+              !packedStructMappingsMatch(dataFile, packedFields, columnIndex)) {
             throw new LanceError(
               'UNSUPPORTED_FEATURE',
               'Packed Struct scans require a root Struct with supported non-nullable descendants',
             );
-          }
-          for (const candidate of packedFields.slice(1)) {
-            const childIndex = dataFile.fieldIds.indexOf(candidate.id);
-            if (dataFile.columnIndices[childIndex] !== -1) {
-              throw new LanceError('CORRUPT_FILE', 'Packed Struct descendants must not have separate columns');
-            }
           }
           const file = await this.openDataFile(dataFile);
           try {
@@ -6215,17 +6738,11 @@ export class LanceDataset {
         const packedFields = packedStructSchemaFields(field, this.manifest.fields);
         if (!isPackedStructRootField(field) || children.length === 0 ||
             !isPackedStructChild(field, this.manifest.fields, dataFile.fileMinorVersion) ||
-            packedFields.some((candidate) => !dataFile.fieldIds.includes(candidate.id))) {
+            !packedStructMappingsMatch(dataFile, packedFields, columnIndex)) {
           throw new LanceError(
             'UNSUPPORTED_FEATURE',
             'Packed Struct scans require a root Struct with supported non-nullable descendants',
           );
-        }
-        for (const candidate of packedFields.slice(1)) {
-          const childIndex = dataFile.fieldIds.indexOf(candidate.id);
-          if (dataFile.columnIndices[childIndex] !== -1) {
-            throw new LanceError('CORRUPT_FILE', 'Packed Struct descendants must not have separate columns');
-          }
         }
         const file = await this.openDataFile(dataFile);
         try {
@@ -6255,9 +6772,27 @@ export class LanceDataset {
     leaf: LanceManifest['fields'][number],
     options: ScanPrimitiveColumnOptions,
   ): AsyncIterable<boolean> {
-    let blobField: LanceManifest['fields'][number] | undefined;
+    for (const fragment of this.manifest.fragments) {
+      options.signal?.throwIfAborted();
+      // A newly added child may be absent from an older fragment. Its siblings
+      // can still carry the validity of the enclosing Struct.
+      const source = dataFileForField(fragment, leaf, this.manifest.fields) !== undefined
+        ? leaf
+        : structLeafFields(field, this.manifest.fields).find((candidate) =>
+          dataFileForField(fragment, candidate, this.manifest.fields) !== undefined) ?? leaf;
+      yield* this.scanStructParentValidityForFragment(field, source, fragment, options);
+    }
+  }
+
+  private async *scanStructParentValidityForFragment(
+    field: LanceManifest['fields'][number],
+    leaf: LanceManifest['fields'][number],
+    fragment: LanceManifestFragment,
+    options: ScanPrimitiveColumnOptions,
+  ): AsyncIterable<boolean> {
+    let blobField: LanceManifest['fields'][number] | undefined = isBlobField(leaf) ? leaf : undefined;
     let ancestorId = leaf.parentId;
-    while (ancestorId !== -1) {
+    while (blobField === undefined && ancestorId !== -1) {
       const ancestor = this.manifest.fields.find((candidate) => candidate.id === ancestorId);
       if (ancestor === undefined) break;
       if (isBlobField(ancestor)) {
@@ -6267,8 +6802,14 @@ export class LanceDataset {
       ancestorId = ancestor.parentId;
     }
     if (blobField !== undefined) {
+      const repeatedPath = hasRepeatedAncestor(blobField, this.manifest.fields)
+        ? repeatedLeafPath(blobField, this.manifest.fields)
+        : undefined;
+      if (repeatedPath !== undefined && !repeatedPath.outerStructFields.some((ancestor) => ancestor.id === field.id)) {
+        throw new LanceError('UNSUPPORTED_FEATURE', 'Blob validity requires an outer Struct ancestor');
+      }
       const blobPath: LanceManifest['fields'][number][] = [blobField];
-      let blobParentId = blobField.parentId;
+      let blobParentId = repeatedPath === undefined ? blobField.parentId : -1;
       while (blobParentId !== -1) {
         const parent = this.manifest.fields.find((candidate) => candidate.id === blobParentId);
         if (parent === undefined) {
@@ -6281,77 +6822,97 @@ export class LanceDataset {
         blobParentId = parent.parentId;
       }
       const fieldLayer = blobPath.findIndex((candidate) => candidate.id === field.id);
-      if (fieldLayer < 1) {
+      if (repeatedPath === undefined && fieldLayer < 1) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Blob validity requires a Struct ancestor path');
       }
-      const nullableLayers = blobPath.map((candidate) => candidate.nullable);
-      for (const fragment of this.manifest.fragments) {
-        options.signal?.throwIfAborted();
-        const deletedRows = await this.readDeletionVector(fragment, options.signal);
-        const dataFile = fragment.files.find((candidate) => candidate.fieldIds.includes(blobField!.id));
-        if (dataFile === undefined) {
-          for (let row = 0n; row < fragment.physicalRows; row += 1n) {
-            if (!deletedRows.has(row)) yield false;
-          }
-          continue;
+      const nullableLayers = repeatedPath?.nullableLayers ?? blobPath.map((candidate) => candidate.nullable);
+      options.signal?.throwIfAborted();
+      const deletedRows = await this.readDeletionVector(fragment, options.signal);
+      const dataFile = fragment.files.find((candidate) => candidate.fieldIds.includes(blobField!.id));
+      if (dataFile === undefined) {
+        for (let row = 0n; row < fragment.physicalRows; row += 1n) {
+          if (!deletedRows.has(row)) yield false;
         }
-        const mappingIndex = dataFile.fieldIds.indexOf(blobField.id);
-        const columnIndex = dataFile.columnIndices[mappingIndex];
-        if (mappingIndex < 0 || columnIndex === undefined || columnIndex < 0) {
-          throw new LanceError('CORRUPT_FILE', 'Blob validity has no physical descriptor column');
+        return;
+      }
+      const mappingIndex = dataFile.fieldIds.indexOf(blobField.id);
+      const columnIndex = dataFile.columnIndices[mappingIndex];
+      if (mappingIndex < 0 || columnIndex === undefined || columnIndex < 0) {
+        throw new LanceError('CORRUPT_FILE', 'Blob validity has no physical descriptor column');
+      }
+      const file = await this.openDataFile(dataFile);
+      try {
+        const reader = await this.openDataFileReader(file, options.signal);
+        if (reader.numRows !== fragment.physicalRows) {
+          throw new LanceError('CORRUPT_FILE', 'Data file row count does not match its fragment');
         }
-        const file = await this.openDataFile(dataFile);
-        try {
-          const reader = await this.openDataFileReader(file, options.signal);
-          if (reader.numRows !== fragment.physicalRows) {
-            throw new LanceError('CORRUPT_FILE', 'Data file row count does not match its fragment');
-          }
-          const storedRoot = reader.schema.fields.find((candidate) => candidate.id === blobField!.id);
-          if (storedRoot === undefined || storedRoot.parentId !== blobField.parentId ||
-              storedRoot.nullable !== blobField.nullable) {
-            throw new LanceError('CORRUPT_FILE', 'Blob validity descriptor does not match the manifest field');
-          }
-          const descriptorFields = blobDescriptorFields(storedRoot, reader.schema.fields);
-          let rowOffset = 0n;
-          for await (const page of reader.streamPackedStructColumnLevels(
-            columnIndex,
-            descriptorFields,
-            nullableLayers.some(Boolean),
-            nullableLayers,
-          )) {
-            if (page.numRows > BigInt(Number.MAX_SAFE_INTEGER) ||
-                page.items.length !== Number(page.numRows) || page.layers.length !== blobPath.length) {
-              throw new LanceError('CORRUPT_FILE', 'Blob validity page does not match its Struct path');
+        const storedRoot = reader.schema.fields.find((candidate) => candidate.id === blobField!.id);
+        if (storedRoot === undefined || storedRoot.parentId !== blobField.parentId ||
+            storedRoot.nullable !== blobField.nullable) {
+          throw new LanceError('CORRUPT_FILE', 'Blob validity descriptor does not match the manifest field');
+        }
+        const descriptorFields = blobDescriptorFields(storedRoot, reader.schema.fields);
+        let rowOffset = 0n;
+        for await (const page of reader.streamPackedStructColumnLevels(
+          columnIndex,
+          descriptorFields,
+          nullableLayers.some(Boolean),
+          nullableLayers,
+          repeatedPath?.structuralLayers,
+        )) {
+          if (repeatedPath !== undefined) {
+            if (page.numRows > BigInt(Number.MAX_SAFE_INTEGER)) {
+              throw new LanceError('UNSUPPORTED_FEATURE', 'Blob validity page exceeds the supported row count');
             }
-            let maximumDefinitionBeforeField = 0;
-            for (let layer = 0; layer < fieldLayer; layer += 1) {
-              if (blobPath[layer]!.nullable) maximumDefinitionBeforeField += 1;
-              if (page.layers[layer] !== (blobPath[layer]!.nullable ? 3 : 1)) {
-                throw new LanceError('CORRUPT_FILE', 'Blob validity layers do not match their schema fields');
+            const rowCount = Number(page.numRows);
+            const validities = page.sparseStructure !== undefined || repeatedPath.interleaved
+              ? decodeInterleavedLeafOuterStructValidities(page, repeatedPath, rowCount)
+              : decodeListPageWithOuterStructValidities(page, repeatedPath.listFields, {
+                structFields: repeatedPath.structFields,
+                outerStructFields: repeatedPath.outerStructFields,
+              }, rowCount);
+            const fieldValidities = validities.get(field.id);
+            if (fieldValidities === undefined || fieldValidities.length !== rowCount) {
+              throw new LanceError('CORRUPT_FILE', 'Blob pages do not cover nullable Struct validity rows');
+            }
+            for (const valid of fieldValidities) {
+              if (!deletedRows.has(rowOffset)) yield valid;
+              rowOffset += 1n;
+            }
+            continue;
+          }
+          if (page.numRows > BigInt(Number.MAX_SAFE_INTEGER) ||
+              page.items.length !== Number(page.numRows) || page.layers.length !== blobPath.length) {
+            throw new LanceError('CORRUPT_FILE', 'Blob validity page does not match its Struct path');
+          }
+          let maximumDefinitionBeforeField = 0;
+          for (let layer = 0; layer < fieldLayer; layer += 1) {
+            if (blobPath[layer]!.nullable) maximumDefinitionBeforeField += 1;
+            if (page.layers[layer] !== (blobPath[layer]!.nullable ? 3 : 1)) {
+              throw new LanceError('CORRUPT_FILE', 'Blob validity layers do not match their schema fields');
+            }
+          }
+          for (let itemIndex = 0; itemIndex < page.items.length; itemIndex += 1) {
+            const rowOffsetAtItem = rowOffset + BigInt(itemIndex);
+            if (!deletedRows.has(rowOffsetAtItem)) {
+              const item = page.items[itemIndex]!;
+              if (item.definitionLevel > maximumDefinitionBeforeField) {
+                yield false;
+              } else {
+                yield true;
               }
             }
-            for (let itemIndex = 0; itemIndex < page.items.length; itemIndex += 1) {
-              const rowOffsetAtItem = rowOffset + BigInt(itemIndex);
-              if (!deletedRows.has(rowOffsetAtItem)) {
-                const item = page.items[itemIndex]!;
-                if (item.definitionLevel > maximumDefinitionBeforeField) {
-                  yield false;
-                } else {
-                  yield true;
-                }
-              }
-            }
-            if (page.layers.at(-1) !== (blobPath.at(-1)!.nullable ? 3 : 1)) {
-              throw new LanceError('CORRUPT_FILE', 'Blob validity layers do not match their outer Struct field');
-            }
-            rowOffset += BigInt(page.items.length);
           }
-          if (rowOffset !== fragment.physicalRows) {
-            throw new LanceError('CORRUPT_FILE', 'Blob validity rows do not cover the fragment');
+          if (page.layers.at(-1) !== (blobPath.at(-1)!.nullable ? 3 : 1)) {
+            throw new LanceError('CORRUPT_FILE', 'Blob validity layers do not match their outer Struct field');
           }
-        } finally {
-          await file.close?.();
+          rowOffset += BigInt(page.items.length);
         }
+        if (rowOffset !== fragment.physicalRows) {
+          throw new LanceError('CORRUPT_FILE', 'Blob validity rows do not cover the fragment');
+        }
+      } finally {
+        await file.close?.();
       }
       return;
     }
@@ -6359,114 +6920,95 @@ export class LanceDataset {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Struct validity scans require a primitive leaf');
     }
     const mapField = mapAncestorField(leaf, this.manifest.fields);
-    const mapPlan = mapField === undefined ? undefined : mapEntryFields(mapField, this.manifest.fields);
+    // A Map below a repeated field needs the complete path to recover outer Struct validity.
+    const nestedMap = mapField !== undefined && hasRepeatedAncestor(mapField, this.manifest.fields);
+    const mapPlan = mapField === undefined || nestedMap ? undefined : mapEntryFields(mapField, this.manifest.fields);
+    const listPath = mapPlan === undefined && hasRepeatedAncestor(leaf, this.manifest.fields)
+      ? repeatedLeafPath(leaf, this.manifest.fields)
+      : undefined;
     if (mapPlan !== undefined && !mapPlan.outerStructFields.some((ancestor) => ancestor.id === field.id)) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Map Struct validity requires an ancestor Struct field');
     }
-    for (const fragment of this.manifest.fragments) {
-      options.signal?.throwIfAborted();
-      const deletedRows = await this.readDeletionVector(fragment, options.signal);
-      const dataFile = fragment.files.find((candidate) => candidate.fieldIds.includes(field.id));
-      if (dataFile === undefined) {
-        for (let row = 0n; row < fragment.physicalRows; row += 1n) {
-          if (!deletedRows.has(row)) yield false;
-        }
-        continue;
+    if (listPath !== undefined && !listPath.outerStructFields.some((ancestor) => ancestor.id === field.id)) {
+      throw new LanceError('UNSUPPORTED_FEATURE', 'Struct validity requires an outer Struct ancestor');
+    }
+    options.signal?.throwIfAborted();
+    const deletedRows = await this.readDeletionVector(fragment, options.signal);
+    const dataFile = dataFileForField(fragment, leaf, this.manifest.fields) ??
+      dataFileForField(fragment, field, this.manifest.fields);
+    if (dataFile === undefined) {
+      for (let row = 0n; row < fragment.physicalRows; row += 1n) {
+        if (!deletedRows.has(row)) yield false;
       }
-      if (dataFile.fileMajorVersion === 0) {
-        const file = await this.openDataFile(dataFile);
-        try {
-          const reader = await LanceV1FileReader.open(
-            file,
-            this.manifest.fields,
-            dataFile.fieldIds,
-            options.signal === undefined ? {} : { signal: options.signal },
-          );
-          if (reader.numRows !== fragment.physicalRows) {
-            throw new LanceError('CORRUPT_FILE', 'Data file row count does not match its fragment');
-          }
-          let rowOffset = 0n;
-          while (rowOffset < fragment.physicalRows) {
-            options.signal?.throwIfAborted();
-            if (!deletedRows.has(rowOffset)) yield true;
-            rowOffset += 1n;
-          }
-        } finally {
-          await file.close?.();
+      return;
+    }
+    if (dataFile.fileMajorVersion === 0) {
+      const file = await this.openDataFile(dataFile);
+      try {
+        const reader = await LanceV1FileReader.open(
+          file,
+          this.manifest.fields,
+          dataFile.fieldIds,
+          options.signal === undefined ? {} : { signal: options.signal },
+        );
+        if (reader.numRows !== fragment.physicalRows) {
+          throw new LanceError('CORRUPT_FILE', 'Data file row count does not match its fragment');
         }
-        continue;
-      }
-      const parentIndex = dataFile.fieldIds.indexOf(field.id);
-      const parentColumn = dataFile.columnIndices[parentIndex];
-      if (parentIndex < 0 || parentColumn === undefined || parentColumn < -1) {
-        throw new LanceError('CORRUPT_FILE', 'Struct field has an invalid field-to-column mapping');
-      }
-      const packedPath = packedStructFieldPath(field, this.manifest.fields);
-      if (packedPath !== undefined) {
-        const packedRoot = packedPath[0]!;
-        if (!isPackedStructRootField(packedRoot)) {
-          throw new LanceError('CORRUPT_FILE', 'Packed Struct path does not start at its encoded root');
+        let rowOffset = 0n;
+        while (rowOffset < fragment.physicalRows) {
+          options.signal?.throwIfAborted();
+          if (!deletedRows.has(rowOffset)) yield true;
+          rowOffset += 1n;
         }
-        const packedRootIndex = dataFile.fieldIds.indexOf(packedRoot.id);
-        const packedRootColumn = packedRootIndex < 0 ? undefined : dataFile.columnIndices[packedRootIndex];
-        const packedFields = packedStructSchemaFields(packedRoot, this.manifest.fields);
-        if (packedRootColumn === undefined || packedRootColumn < 0 ||
-            packedFields.some((candidate) => !dataFile.fieldIds.includes(candidate.id))) {
-          throw new LanceError('CORRUPT_FILE', 'Packed Struct validity has no encoded root column');
-        }
-        const file = await this.openDataFile(dataFile);
-        try {
-          const reader = await this.openDataFileReader(file, options.signal);
-          if (reader.numRows !== fragment.physicalRows) {
-            throw new LanceError('CORRUPT_FILE', 'Data file row count does not match its fragment');
-          }
-          const storedFields = new Map(reader.schema.fields.map((candidate) => [candidate.id, candidate]));
-          for (const expected of packedFields) {
-            const stored = storedFields.get(expected.id);
-            const mappingIndex = dataFile.fieldIds.indexOf(expected.id);
-            const expectedColumn = expected.id === packedRoot.id ? packedRootColumn : -1;
-            if (stored === undefined || stored.kind !== expected.kind ||
-                stored.parentId !== expected.parentId || stored.logicalType !== expected.logicalType ||
-                stored.nullable !== expected.nullable || dataFile.columnIndices[mappingIndex] !== expectedColumn) {
-              throw new LanceError('CORRUPT_FILE', 'Packed Struct schema or field mapping does not match its manifest');
-            }
-          }
-          let rowOffset = 0n;
-          for await (const packed of reader.streamPackedStructColumn(
-            packedRootColumn,
-            packedStructReaderFields(packedRoot, this.manifest.fields),
-            packedRoot.nullable,
-          )) {
-            let current: LanceScanValue = packed;
-            for (const pathField of packedPath.slice(1)) {
-              if (current === null) break;
-              if (typeof current !== 'object' || Array.isArray(current) || current instanceof Uint8Array) {
-                throw new LanceError('CORRUPT_FILE', 'Packed Struct validity path has a non-Struct value');
-              }
-              const next: LanceScanValue | undefined = (current as LanceScanStruct)[pathField.name];
-              if (next === undefined) {
-                throw new LanceError('CORRUPT_FILE', `Packed Struct has no value for field ${pathField.name}`);
-              }
-              current = next;
-            }
-            if (!deletedRows.has(rowOffset)) yield current !== null;
-            rowOffset += 1n;
-          }
-          if (rowOffset !== fragment.physicalRows) {
-            throw new LanceError('CORRUPT_FILE', 'Packed Struct validity rows do not cover the fragment');
-          }
-        } finally {
-          await file.close?.();
-        }
-        continue;
+      } finally {
+        await file.close?.();
       }
-      if (parentColumn >= 0) {
-        throw new LanceError('UNSUPPORTED_FEATURE', 'Struct parent validity cannot read this physical column layout');
+      return;
+    }
+    const markerFile = dataFileForField(fragment, field, this.manifest.fields);
+    if (markerFile?.fileMajorVersion === 2 && markerFile.fileMinorVersion === 0 &&
+        packedStructFieldPath(field, this.manifest.fields) === undefined) {
+      const markerColumn = nonLeafColumnIndex(markerFile, field.id);
+      if (markerColumn === undefined || markerColumn < 0) {
+        throw new LanceError('CORRUPT_FILE', 'Lance 2.0 Struct field has no physical marker column');
       }
-      const childIndex = dataFile.fieldIds.indexOf(leaf.id);
-      const childColumn = dataFile.columnIndices[childIndex];
-      if (childIndex < 0 || childColumn === undefined || childColumn < 0) {
-        throw new LanceError('UNSUPPORTED_FEATURE', 'Nullable Struct has no physical primitive child column');
+      const file = await this.openDataFile(markerFile);
+      try {
+        const reader = await this.openDataFileReader(file, options.signal);
+        if (reader.numRows !== fragment.physicalRows) {
+          throw new LanceError('CORRUPT_FILE', 'Data file row count does not match its fragment');
+        }
+        const stored = reader.schema.fields.find((candidate) => candidate.id === field.id);
+        if (stored === undefined || stored.kind !== field.kind || stored.parentId !== field.parentId ||
+            stored.logicalType !== field.logicalType || stored.nullable !== field.nullable) {
+          throw new LanceError('CORRUPT_FILE', 'Data file schema does not match its manifest Struct field');
+        }
+        await validateLegacySimpleStructColumn(reader, markerColumn, fragment.physicalRows);
+      } finally {
+        await file.close?.();
+      }
+      // SimpleStruct pages in Lance 2.0 represent all-valid Structs.
+      for (let row = 0n; row < fragment.physicalRows; row += 1n) {
+        if (!deletedRows.has(row)) yield true;
+      }
+      return;
+    }
+    const parentColumn = nonLeafColumnIndex(dataFile, field.id);
+    if (parentColumn === undefined || parentColumn < -1) {
+      throw new LanceError('CORRUPT_FILE', 'Struct field has an invalid field-to-column mapping');
+    }
+    const packedPath = packedStructFieldPath(field, this.manifest.fields);
+    if (packedPath !== undefined) {
+      const packedRoot = packedPath[0]!;
+      if (!isPackedStructRootField(packedRoot)) {
+        throw new LanceError('CORRUPT_FILE', 'Packed Struct path does not start at its encoded root');
+      }
+      const packedRootIndex = dataFile.fieldIds.indexOf(packedRoot.id);
+      const packedRootColumn = packedRootIndex < 0 ? undefined : dataFile.columnIndices[packedRootIndex];
+      const packedFields = packedStructSchemaFields(packedRoot, this.manifest.fields);
+      if (packedRootColumn === undefined || packedRootColumn < 0 ||
+          !packedStructMappingsMatch(dataFile, packedFields, packedRootColumn)) {
+        throw new LanceError('CORRUPT_FILE', 'Packed Struct validity has no encoded root column');
       }
       const file = await this.openDataFile(dataFile);
       try {
@@ -6475,60 +7017,126 @@ export class LanceDataset {
           throw new LanceError('CORRUPT_FILE', 'Data file row count does not match its fragment');
         }
         const storedFields = new Map(reader.schema.fields.map((candidate) => [candidate.id, candidate]));
-        const storedParent = storedFields.get(field.id);
-        const storedLeaf = storedFields.get(leaf.id);
-        if (storedParent === undefined || storedParent.kind !== field.kind ||
-          storedParent.parentId !== field.parentId || storedParent.logicalType !== field.logicalType ||
-          storedParent.nullable !== field.nullable || storedLeaf === undefined ||
-          storedLeaf.kind !== leaf.kind || storedLeaf.parentId !== leaf.parentId ||
-          storedLeaf.logicalType !== leaf.logicalType || storedLeaf.nullable !== leaf.nullable) {
-          throw new LanceError('CORRUPT_FILE', 'Data file schema does not match its nullable Struct fields');
+        for (const expected of packedFields) {
+          const stored = storedFields.get(expected.id);
+          if (stored === undefined || stored.kind !== expected.kind ||
+              stored.parentId !== expected.parentId || stored.logicalType !== expected.logicalType ||
+              stored.nullable !== expected.nullable) {
+            throw new LanceError('CORRUPT_FILE', 'Packed Struct schema or field mapping does not match its manifest');
+          }
         }
         let rowOffset = 0n;
-        for await (const page of reader.streamPrimitiveColumnLevels(childColumn, leaf.logicalType)) {
-          if (page.numRows > BigInt(Number.MAX_SAFE_INTEGER)) {
-            throw new LanceError('UNSUPPORTED_FEATURE', 'Struct child page exceeds the supported row count');
+        for await (const packed of reader.streamPackedStructColumn(
+          packedRootColumn,
+          packedStructReaderFields(packedRoot, this.manifest.fields),
+          packedRoot.nullable,
+        )) {
+          let current: LanceScanValue = packed;
+          for (const pathField of packedPath.slice(1)) {
+            if (current === null) break;
+            if (typeof current !== 'object' || Array.isArray(current) || current instanceof Uint8Array) {
+              throw new LanceError('CORRUPT_FILE', 'Packed Struct validity path has a non-Struct value');
+            }
+            const next: LanceScanValue | undefined = (current as LanceScanStruct)[pathField.name];
+            if (next === undefined) {
+              throw new LanceError('CORRUPT_FILE', `Packed Struct has no value for field ${pathField.name}`);
+            }
+            current = next;
           }
-          const pageRowCount = Number(page.numRows);
-          if (mapPlan !== undefined && mapField !== undefined) {
-            const validities = decodeListPageWithOuterStructValidities(
-              page,
-              [mapField],
-              { mapEntriesStruct: true, outerStructFields: mapPlan.outerStructFields },
-              pageRowCount,
-            );
-            const fieldValidities = validities.get(field.id);
-            if (fieldValidities === undefined || fieldValidities.length !== pageRowCount) {
-              throw new LanceError('CORRUPT_FILE', 'Map pages do not cover nullable Struct validity rows');
-            }
-            for (let itemIndex = 0; itemIndex < pageRowCount; itemIndex += 1) {
-              if (!deletedRows.has(rowOffset)) yield fieldValidities[itemIndex]!;
-              rowOffset += 1n;
-            }
-          } else {
-            if (page.sparseStructure === undefined) {
-              if (page.numRows !== BigInt(page.items.length)) {
-                throw new LanceError('CORRUPT_FILE', 'Struct child levels do not match the page row count');
-              }
-            } else if (page.sparseStructure.outerDomainSize !== pageRowCount ||
-                page.sparseStructure.terminalDomainSize !== page.items.length) {
-              throw new LanceError('CORRUPT_FILE', 'Sparse Struct child domains do not match the page');
-            }
-            for (let itemIndex = 0; itemIndex < pageRowCount; itemIndex += 1) {
-              const item = page.items[itemIndex];
-              if (!deletedRows.has(rowOffset)) {
-                yield structFieldIsValid(page, item, field, leaf, this.manifest.fields, itemIndex);
-              }
-              rowOffset += 1n;
-            }
-          }
+          if (!deletedRows.has(rowOffset)) yield current !== null;
+          rowOffset += 1n;
         }
         if (rowOffset !== fragment.physicalRows) {
-          throw new LanceError('CORRUPT_FILE', 'Struct child levels do not cover the fragment row count');
+          throw new LanceError('CORRUPT_FILE', 'Packed Struct validity rows do not cover the fragment');
         }
       } finally {
         await file.close?.();
       }
+      return;
+    }
+    if (parentColumn >= 0) {
+      throw new LanceError('UNSUPPORTED_FEATURE', 'Struct parent validity cannot read this physical column layout');
+    }
+    const childIndex = dataFile.fieldIds.indexOf(leaf.id);
+    const childColumn = dataFile.columnIndices[childIndex];
+    if (childIndex < 0 || childColumn === undefined || childColumn < 0) {
+      throw new LanceError('UNSUPPORTED_FEATURE', 'Nullable Struct has no physical primitive child column');
+    }
+    const file = await this.openDataFile(dataFile);
+    try {
+      const reader = await this.openDataFileReader(file, options.signal);
+      if (reader.numRows !== fragment.physicalRows) {
+        throw new LanceError('CORRUPT_FILE', 'Data file row count does not match its fragment');
+      }
+      const storedFields = new Map(reader.schema.fields.map((candidate) => [candidate.id, candidate]));
+      const storedParent = storedFields.get(field.id);
+      const storedLeaf = storedFields.get(leaf.id);
+      if (storedParent === undefined || storedParent.kind !== field.kind ||
+        storedParent.parentId !== field.parentId || storedParent.logicalType !== field.logicalType ||
+        storedParent.nullable !== field.nullable || storedLeaf === undefined ||
+        storedLeaf.kind !== leaf.kind || storedLeaf.parentId !== leaf.parentId ||
+        storedLeaf.logicalType !== leaf.logicalType || storedLeaf.nullable !== leaf.nullable) {
+        throw new LanceError('CORRUPT_FILE', 'Data file schema does not match its nullable Struct fields');
+      }
+      let rowOffset = 0n;
+      for await (const page of reader.streamPrimitiveColumnLevels(childColumn, leaf.logicalType)) {
+        if (page.numRows > BigInt(Number.MAX_SAFE_INTEGER)) {
+          throw new LanceError('UNSUPPORTED_FEATURE', 'Struct child page exceeds the supported row count');
+        }
+        const pageRowCount = Number(page.numRows);
+        if (listPath !== undefined) {
+          const validities = listPath.interleaved
+            ? decodeInterleavedLeafOuterStructValidities(page, listPath, pageRowCount)
+            : decodeListPageWithOuterStructValidities(page, listPath.listFields, {
+              structFields: listPath.structFields,
+              outerStructFields: listPath.outerStructFields,
+            }, pageRowCount);
+          const fieldValidities = validities.get(field.id);
+          if (fieldValidities === undefined || fieldValidities.length !== pageRowCount) {
+            throw new LanceError('CORRUPT_FILE', 'List pages do not cover nullable Struct validity rows');
+          }
+          for (let itemIndex = 0; itemIndex < pageRowCount; itemIndex += 1) {
+            if (!deletedRows.has(rowOffset)) yield fieldValidities[itemIndex]!;
+            rowOffset += 1n;
+          }
+        } else if (mapPlan !== undefined && mapField !== undefined) {
+          const validities = decodeListPageWithOuterStructValidities(
+            page,
+            [mapField],
+            { mapEntriesStruct: true, outerStructFields: mapPlan.outerStructFields },
+            pageRowCount,
+          );
+          const fieldValidities = validities.get(field.id);
+          if (fieldValidities === undefined || fieldValidities.length !== pageRowCount) {
+            throw new LanceError('CORRUPT_FILE', 'Map pages do not cover nullable Struct validity rows');
+          }
+          for (let itemIndex = 0; itemIndex < pageRowCount; itemIndex += 1) {
+            if (!deletedRows.has(rowOffset)) yield fieldValidities[itemIndex]!;
+            rowOffset += 1n;
+          }
+        } else {
+          if (page.sparseStructure === undefined) {
+            if (page.numRows !== BigInt(page.items.length)) {
+              throw new LanceError('CORRUPT_FILE', 'Struct child levels do not match the page row count');
+            }
+          } else if (page.sparseStructure.outerDomainSize !== pageRowCount ||
+              page.sparseStructure.terminalDomainSize !== page.items.length) {
+            throw new LanceError('CORRUPT_FILE', 'Sparse Struct child domains do not match the page');
+          }
+          for (let itemIndex = 0; itemIndex < pageRowCount; itemIndex += 1) {
+            const item = page.items[itemIndex];
+            if (!deletedRows.has(rowOffset)) {
+              yield structFieldIsValid(page, item, field, leaf, this.manifest.fields, itemIndex);
+            }
+            rowOffset += 1n;
+          }
+        }
+      }
+      if (rowOffset !== fragment.physicalRows) {
+        throw new LanceError('CORRUPT_FILE', 'Struct child levels do not cover the fragment row count');
+      }
+    } finally {
+      await file.close?.();
     }
   }
 
@@ -6557,7 +7165,9 @@ export class LanceDataset {
           ? child
           : child.kind === 'repeated' && child.logicalType === 'map'
             ? mapKeyField(child, this.manifest.fields)
-            : structLeafFields(child, this.manifest.fields)[0]!;
+            : child.kind === 'repeated' && isListLogicalType(child.logicalType)
+              ? listLeafPaths(child, this.manifest.fields).leaves[0]!.field
+              : structLeafFields(child, this.manifest.fields)[0]!;
         return this.scanStructParentValidity(field, leaf, options)[Symbol.asyncIterator]();
       })
       : [];
@@ -6667,9 +7277,6 @@ export class LanceDataset {
         if (reader.version.major !== 2 || reader.version.minor !== 0) {
           throw new LanceError('UNSUPPORTED_FEATURE', 'Legacy List Struct markers require Lance 2.0 pages');
         }
-        if (field.nullable) {
-          throw new LanceError('UNSUPPORTED_FEATURE', 'Nullable Struct values in Lists require Lance 2.1 pages');
-        }
         const children = [];
         for (const childField of structChildFields(field, this.manifest.fields)) {
           children.push({
@@ -6680,7 +7287,7 @@ export class LanceDataset {
         return new LegacyStructValueCursor(reader, columnIndex, children);
       }
       if (field.kind !== 'repeated' ||
-        (field.logicalType !== 'list' && field.logicalType !== 'large_list')) {
+        !isListLogicalType(field.logicalType)) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Legacy List scans require primitive, Struct, or nested-list children');
       }
       if (reader.version.major !== 2 || reader.version.minor !== 0) {
@@ -6780,7 +7387,7 @@ export class LanceDataset {
         }
         return new LegacyV1StructValueCursor(children);
       }
-      if (field.kind !== 'repeated' || !isLegacyListLogicalType(field.logicalType)) {
+      if (field.kind !== 'repeated' || !isListLogicalType(field.logicalType)) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Legacy List scans require primitive, Struct, or nested List children');
       }
       const childField = listChildField(field, this.manifest.fields);
@@ -6842,7 +7449,7 @@ export class LanceDataset {
     for (const fragment of this.manifest.fragments) {
       options.signal?.throwIfAborted();
       const deletedRows = await this.readDeletionVector(fragment, options.signal);
-      const rootDataFile = fragment.files.find((candidate) => candidate.fieldIds.includes(field.id));
+      const rootDataFile = dataFileForField(fragment, field, this.manifest.fields);
       if (leaves.some((path) => path.mapEntry !== undefined) && rootDataFile !== undefined &&
           (rootDataFile.fileMajorVersion !== 2 || rootDataFile.fileMinorVersion < 2)) {
         throw new LanceError('UNSUPPORTED_VERSION', 'List Map scans require Lance data files at version 2.2 or later');
@@ -6850,10 +7457,6 @@ export class LanceDataset {
       if (hasMapFixedSizeListLeaves && rootDataFile !== undefined &&
           (rootDataFile.fileMajorVersion !== 2 || rootDataFile.fileMinorVersion < 3)) {
         throw new LanceError('UNSUPPORTED_VERSION', 'FixedSizeList Map values require Lance data files at version 2.3 or later');
-      }
-      if (rootDataFile?.fileMajorVersion === 2 && rootDataFile.fileMinorVersion === 0 &&
-          outerStructFields.some((ancestor) => ancestor.nullable)) {
-        throw new LanceError('UNSUPPORTED_FEATURE', 'Nullable Struct ancestors in Lance 2.0 List scans require Lance 2.1 pages');
       }
       const overlayValues = await this.readOverlayValues(fragment, field, options.signal);
       if (rootDataFile?.fileMajorVersion === 0) {
@@ -6872,6 +7475,9 @@ export class LanceDataset {
         path,
         dataFile: fragment.files.find((candidate) => candidate.fieldIds.includes(path.field.id)),
       }));
+      const missing = missingListFields(lists, leaves, (leaf) =>
+        pathFiles.some((entry) => entry.path.field.id === leaf.id && entry.dataFile !== undefined));
+      const complete = evolvedValueCompletion(field, this.manifest.fields, missing);
       if (pathFiles.some(({ path, dataFile }) => path.mapEntry !== undefined && dataFile !== undefined &&
           (dataFile.fileMajorVersion !== 2 || dataFile.fileMinorVersion < 2))) {
         throw new LanceError('UNSUPPORTED_VERSION', 'List Map scans require Lance data files at version 2.2 or later');
@@ -6930,20 +7536,15 @@ export class LanceDataset {
           if (!schemaMatches) {
             throw new LanceError('CORRUPT_FILE', 'Data file schema does not match its manifest List path');
           }
-          streams.push(streamDecodedListLeafRows(reader, columnIndex, lists, path, outerStructFields));
+          const rows = streamDecodedListLeafRows(reader, columnIndex, lists, path, outerStructFields);
+          streams.push(isBlobField(path.field)
+            ? this.materializeBlobLeafRows(rows, dataFile, reader.file, options.signal)
+            : rows);
         }
         let rowOffset = 0n;
-        if (streams.length === 0) {
-          for (let row = 0n; row < fragment.physicalRows; row += 1n) {
-            if (!deletedRows.has(row)) {
-              yield overlayValues.has(row) ? overlayValues.get(row)! : null;
-            }
-          }
-          continue;
-        }
         for await (const row of mergeDecodedListLeafRows(streams)) {
           if (!deletedRows.has(rowOffset)) {
-            yield overlayValues.has(rowOffset) ? overlayValues.get(rowOffset)! : row;
+            yield overlayValues.has(rowOffset) ? overlayValues.get(rowOffset)! : complete(row);
           }
           rowOffset += 1n;
         }
@@ -6962,7 +7563,6 @@ export class LanceDataset {
     outerStructFields: readonly LanceManifest['fields'][number][],
     options: ScanPrimitiveColumnOptions,
   ): AsyncIterable<LanceScanValue> {
-    const leafPaths = recursiveMapLeafPaths(plan);
     const expectedFields = [...new Map([
       ...recursiveMapSchemaFields(plan),
       ...outerStructFields,
@@ -6978,7 +7578,7 @@ export class LanceDataset {
           }
         }
       }
-      const dataFile = fragment.files.find((candidate) => candidate.fieldIds.includes(field.id));
+      const dataFile = dataFileForField(fragment, field, this.manifest.fields);
       if (dataFile === undefined) {
         for (let row = 0n; row < fragment.physicalRows; row += 1n) {
           if (!deletedRows.has(row)) yield null;
@@ -6988,24 +7588,10 @@ export class LanceDataset {
       if (dataFile.fileMajorVersion !== 2 || dataFile.fileMinorVersion < 2) {
         throw new LanceError('UNSUPPORTED_VERSION', 'Map fields require Lance data files at version 2.2 or later');
       }
-      if (leafPaths.some((path) => fixedSizeListType(path.field.logicalType) !== undefined) &&
-          dataFile.fileMinorVersion < 3) {
-        throw new LanceError('UNSUPPORTED_VERSION', 'FixedSizeList recursive Map values require Lance data files at version 2.3 or later');
-      }
       const nonLeafColumns = expectedFields
         .filter((candidate) => candidate.kind !== 'leaf')
-        .map((candidate) => {
-          const index = dataFile.fieldIds.indexOf(candidate.id);
-          return index < 0 ? undefined : dataFile.columnIndices[index];
-        });
-      const leafColumns = leafPaths.map((path) => {
-        const index = dataFile.fieldIds.indexOf(path.field.id);
-        return index < 0 ? undefined : dataFile.columnIndices[index];
-      });
-      if (!dataFile.fieldIds.includes(field.id) ||
-          nonLeafColumns.some((column) => column !== -1) ||
-          leafColumns.some((column) => column === undefined || column < 0) ||
-          new Set(leafColumns).size !== leafColumns.length) {
+        .map((candidate) => nonLeafColumnIndex(dataFile, candidate.id));
+      if (nonLeafColumns.some((column) => column !== -1)) {
         throw new LanceError('CORRUPT_FILE', 'Recursive Map fields have invalid field-to-column mappings');
       }
 
@@ -7016,14 +7602,23 @@ export class LanceDataset {
           throw new LanceError('CORRUPT_FILE', 'Data file row count does not match its fragment');
         }
         const storedFields = new Map(reader.schema.fields.map((candidate) => [candidate.id, candidate]));
-        for (const expected of expectedFields) {
-          const stored = storedFields.get(expected.id);
-          if (stored === undefined || stored.kind !== expected.kind ||
-              stored.parentId !== expected.parentId || stored.logicalType !== expected.logicalType ||
-              stored.nullable !== expected.nullable ||
-              !fixedSizeListItemNullabilityMatches(expected, stored)) {
-            throw new LanceError('CORRUPT_FILE', 'Data file schema does not match its recursive Map fields');
-          }
+        const missing = missingMapValueFields(dataFile, storedFields, expectedFields, plan.value);
+        const physicalPlan = missing.size === 0 ? plan : recursiveMapNode(
+          field, this.manifest.fields.filter((candidate) => !missing.has(candidate.id)), [], true,
+        );
+        const physicalPaths = recursiveMapLeafPaths(physicalPlan);
+        if (physicalPaths.some((path) => fixedSizeListType(path.field.logicalType) !== undefined) &&
+            dataFile.fileMinorVersion < 3) {
+          throw new LanceError('UNSUPPORTED_VERSION', 'FixedSizeList recursive Map values require Lance data files at version 2.3 or later');
+        }
+        const complete = evolvedValueCompletion(field, this.manifest.fields, missing);
+        const leafColumns = physicalPaths.map((path) => {
+          const index = dataFile.fieldIds.indexOf(path.field.id);
+          return index < 0 ? undefined : dataFile.columnIndices[index];
+        });
+        if (leafColumns.some((column) => column === undefined || column < 0) ||
+            new Set(leafColumns).size !== leafColumns.length) {
+          throw new LanceError('CORRUPT_FILE', 'Recursive Map fields have invalid field-to-column mappings');
         }
 
         const manifestFields = this.manifest.fields;
@@ -7055,7 +7650,7 @@ export class LanceDataset {
                 : rows.map((row) => normalizeRecursiveMapNestedLeafRow(row, path, manifestFields));
             }
           })();
-        const iterators = leafPaths.map((path, index) =>
+        const iterators = physicalPaths.map((path, index) =>
           streamRows(leafColumns[index]!, path)[Symbol.asyncIterator]());
         let rowOffset = 0n;
         try {
@@ -7067,10 +7662,10 @@ export class LanceDataset {
               throw new LanceError('CORRUPT_FILE', 'Recursive Map leaf columns have different row counts');
             }
             const leafValues = new Map<number, LanceScanValue>();
-            for (let index = 0; index < leafPaths.length; index += 1) {
-              leafValues.set(leafPaths[index]!.field.id, next[index]!.value!);
+            for (let index = 0; index < physicalPaths.length; index += 1) {
+              leafValues.set(physicalPaths[index]!.field.id, next[index]!.value!);
             }
-            const value = assembleRecursiveMapValue(plan, [], leafValues);
+            const value = complete(assembleRecursiveMapValue(physicalPlan, [], leafValues));
             if (!deletedRows.has(rowOffset)) yield value;
             rowOffset += 1n;
           }
@@ -7152,7 +7747,7 @@ export class LanceDataset {
           }
         }
       }
-      const dataFile = fragment.files.find((candidate) => candidate.fieldIds.includes(field.id));
+      const dataFile = dataFileForField(fragment, field, this.manifest.fields);
       if (dataFile === undefined) {
         for (let row = 0n; row < fragment.physicalRows; row += 1n) {
           if (!deletedRows.has(row)) yield null;
@@ -7162,32 +7757,17 @@ export class LanceDataset {
       if (dataFile.fileMajorVersion !== 2 || dataFile.fileMinorVersion < 2) {
         throw new LanceError('UNSUPPORTED_VERSION', 'Map fields require Lance data files at version 2.2 or later');
       }
-      if (valueLeafFields.some((leaf) => fixedSizeListType(leaf.logicalType) !== undefined) &&
-          dataFile.fileMinorVersion < 3) {
-        throw new LanceError('UNSUPPORTED_VERSION', 'FixedSizeList Map values require Lance data files at version 2.3 or later');
-      }
-      const mapIndex = dataFile.fieldIds.indexOf(field.id);
-      const entriesIndex = dataFile.fieldIds.indexOf(entries.id);
       const keyIndex = dataFile.fieldIds.indexOf(key.id);
-      const mapColumn = dataFile.columnIndices[mapIndex];
-      const entriesColumn = dataFile.columnIndices[entriesIndex];
+      const mapColumn = nonLeafColumnIndex(dataFile, field.id);
+      const entriesColumn = nonLeafColumnIndex(dataFile, entries.id);
       const keyColumn = dataFile.columnIndices[keyIndex];
-      const valueColumns = valueLeafFields.map((leaf) => {
-        const index = dataFile.fieldIds.indexOf(leaf.id);
-        return index < 0 ? undefined : dataFile.columnIndices[index];
-      });
-      const nestedListColumns = valueListFields.map((list) =>
-        dataFile.columnIndices[dataFile.fieldIds.indexOf(list.id)]);
-      const nonLeafColumns = [field, entries, ...valueListFields, ...valueStructParents, ...outerStructFields].map((candidate) => {
-        const index = dataFile.fieldIds.indexOf(candidate.id);
-        return index < 0 ? undefined : dataFile.columnIndices[index];
-      });
-      if (mapIndex < 0 || entriesIndex < 0 || keyIndex < 0 ||
+      const nestedListColumns = valueListFields.map((list) => nonLeafColumnIndex(dataFile, list.id));
+      const nonLeafColumns = [field, entries, ...valueListFields, ...valueStructParents, ...outerStructFields]
+        .map((candidate) => nonLeafColumnIndex(dataFile, candidate.id));
+      if (keyIndex < 0 ||
           mapColumn !== -1 || entriesColumn !== -1 || keyColumn === undefined || keyColumn < 0 ||
           nonLeafColumns.some((column) => column !== -1) ||
-          nestedListColumns.some((column) => column !== -1) ||
-          valueColumns.some((column) => column === undefined || column < 0 || column === keyColumn) ||
-          new Set(valueColumns).size !== valueColumns.length) {
+          nestedListColumns.some((column) => column !== -1)) {
         throw new LanceError('CORRUPT_FILE', 'Map fields have invalid field-to-column mappings');
       }
 
@@ -7198,14 +7778,24 @@ export class LanceDataset {
           throw new LanceError('CORRUPT_FILE', 'Data file row count does not match its fragment');
         }
         const storedFields = new Map(reader.schema.fields.map((candidate) => [candidate.id, candidate]));
-        for (const expected of expectedFields) {
-          const stored = storedFields.get(expected.id);
-          if (stored === undefined || stored.kind !== expected.kind ||
-              stored.parentId !== expected.parentId || stored.logicalType !== expected.logicalType ||
-              stored.nullable !== expected.nullable ||
-              !fixedSizeListItemNullabilityMatches(expected, stored)) {
-            throw new LanceError('CORRUPT_FILE', 'Data file schema does not match its Map fields');
-          }
+        const missing = missingMapValueFields(dataFile, storedFields, expectedFields, value);
+        const complete = evolvedValueCompletion(value, this.manifest.fields, missing);
+        const activeStructLeaves = valueStructLeaves?.filter((path) => !missing.has(path.field.id));
+        const activeNestedLeaves = valueStructNestedLeaves?.filter((path) => !missing.has(path.field.id));
+        const activeListLeaves = valueListStructLeaves?.filter((path) => !missing.has(path.field.id));
+        const presentLeaves = valueLeafFields.filter((leaf) => !missing.has(leaf.id));
+        if (presentLeaves.some((leaf) => fixedSizeListType(leaf.logicalType) !== undefined) &&
+            dataFile.fileMinorVersion < 3) {
+          throw new LanceError('UNSUPPORTED_VERSION', 'FixedSizeList Map values require Lance data files at version 2.3 or later');
+        }
+        const valueColumns = presentLeaves.map((leaf) => {
+          const index = dataFile.fieldIds.indexOf(leaf.id);
+          return index < 0 ? undefined : dataFile.columnIndices[index];
+        });
+        if (valueColumns.length === 0 ||
+            valueColumns.some((column) => column === undefined || column < 0 || column === keyColumn) ||
+            new Set(valueColumns).size !== valueColumns.length) {
+          throw new LanceError('CORRUPT_FILE', 'Map fields have invalid field-to-column mappings');
         }
 
         const streamRows = (
@@ -7230,7 +7820,13 @@ export class LanceDataset {
           path: LanceMapStructLeafPath,
         ) =>
           (async function* (): AsyncIterable<LanceScanValue> {
-            for await (const page of reader.streamPrimitiveColumnLevels(columnIndex, path.field.logicalType)) {
+            for await (const rawPage of reader.streamPrimitiveColumnLevels(columnIndex, path.field.logicalType)) {
+              const page = rawPage.sparseStructure === undefined ? rawPage : {
+                ...rawPage,
+                sparseStructure: normalizeSparseListLayers(
+                  rawPage.sparseStructure, [field], path.field, path.ancestors, outerStructFields,
+                ),
+              };
               const rows = decodeListPage(page, [field], path.field, {
                 mapEntriesStruct: true,
                 structFields: path.ancestors,
@@ -7265,13 +7861,19 @@ export class LanceDataset {
                   entryItems.push(rowItems);
                 }
               } else {
+                // A null Struct entry can have a physical placeholder value.
+                // Only List markers fall beyond the inner definition levels.
+                const maxEntryDefinition = page.layers.slice(0, path.ancestors.length + 2)
+                  .reduce((total, layer) => total + Number(layer === 3), 0);
                 for (let itemIndex = 0; itemIndex < page.items.length; itemIndex += 1) {
                   const item = page.items[itemIndex]!;
                   if (item.repetitionLevel === 1) entryItems.push([]);
                   else if (entryItems.length === 0) {
                     throw new LanceError('CORRUPT_FILE', 'Map Struct continuation has no parent row');
                   }
-                  if (item.value !== undefined) entryItems[entryItems.length - 1]!.push({ item, index: itemIndex });
+                  if (item.definitionLevel <= maxEntryDefinition) {
+                    entryItems[entryItems.length - 1]!.push({ item, index: itemIndex });
+                  }
                 }
               }
               if (BigInt(rows.length) !== page.numRows || entryItems.length !== rows.length) {
@@ -7350,13 +7952,13 @@ export class LanceDataset {
           })();
         const keyIterator = streamRows(keyColumn, key, [])[Symbol.asyncIterator]();
         const valueIterators = [
-          ...(valueStructLeaves ?? []).map((path, index) =>
+          ...(activeStructLeaves ?? []).map((path, index) =>
             streamStructRows(valueColumns[index]!, path)[Symbol.asyncIterator]()),
-          ...(valueStructNestedLeaves ?? []).map((path, index) =>
-            streamNestedStructRows(valueColumns[(valueStructLeaves?.length ?? 0) + index]!, path)[Symbol.asyncIterator]()),
-          ...(valueListStructLeaves ?? []).map((path, index) =>
+          ...(activeNestedLeaves ?? []).map((path, index) =>
+            streamNestedStructRows(valueColumns[(activeStructLeaves?.length ?? 0) + index]!, path)[Symbol.asyncIterator]()),
+          ...(activeListLeaves ?? []).map((path, index) =>
             streamListStructRows(
-              valueColumns[(valueStructLeaves?.length ?? 0) + (valueStructNestedLeaves?.length ?? 0) + index]!,
+              valueColumns[(activeStructLeaves?.length ?? 0) + (activeNestedLeaves?.length ?? 0) + index]!,
               path,
             )[Symbol.asyncIterator]()),
           ...(valueStructLeaves === undefined && valueStructNestedLeaves === undefined &&
@@ -7393,16 +7995,16 @@ export class LanceDataset {
               if (valueEntryRows.some((row) => row.length !== keyValues.length)) {
                 throw new LanceError('CORRUPT_FILE', 'Map key and value columns have different entry counts');
               }
-              const directRows = valueEntryRows.slice(0, valueStructLeaves?.length ?? 0);
+              const directRows = valueEntryRows.slice(0, activeStructLeaves?.length ?? 0);
               const nestedStart = directRows.length;
               const nestedRows = valueEntryRows.slice(
                 nestedStart,
-                nestedStart + (valueStructNestedLeaves?.length ?? 0),
+                nestedStart + (activeNestedLeaves?.length ?? 0),
               );
               const listStructStart = nestedStart + nestedRows.length;
               const listStructRows = valueEntryRows.slice(
                 listStructStart,
-                listStructStart + (valueListStructLeaves?.length ?? 0),
+                listStructStart + (activeListLeaves?.length ?? 0),
               );
               const entriesValue: LanceScanValue[] = [];
               for (let index = 0; index < keyValues.length; index += 1) {
@@ -7411,10 +8013,10 @@ export class LanceDataset {
                   throw new LanceError('CORRUPT_FILE', 'Map key column contains a null key');
                 }
                 let valueValue: LanceScanValue | undefined;
-                if (structValue) {
+                if (activeStructLeaves !== undefined && activeStructLeaves.length > 0) {
                   valueValue = mapStructValueFromLeaves(
                     value,
-                    valueStructLeaves,
+                    activeStructLeaves,
                     directRows.map((row) => {
                       const candidate = row[index];
                       if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate) ||
@@ -7425,7 +8027,7 @@ export class LanceDataset {
                     }),
                   );
                 }
-                if (nestedStructValue) {
+                if (activeNestedLeaves !== undefined && activeNestedLeaves.length > 0) {
                   const nestedValue = nestedRows.slice(1).reduce<LanceScanValue>(
                     (merged, row) => mergeListLeafValues(merged, row[index]!),
                     nestedRows[0]![index]!,
@@ -7434,7 +8036,7 @@ export class LanceDataset {
                     ? nestedValue
                     : mergeListLeafValues(valueValue, nestedValue);
                 }
-                if (listStructValue) {
+                if (activeListLeaves !== undefined && activeListLeaves.length > 0) {
                   const listValue = listStructRows.slice(1).reduce<LanceScanValue>(
                     (merged, row) => mergeListLeafValues(merged, row[index]!),
                     listStructRows[0]![index]!,
@@ -7446,7 +8048,7 @@ export class LanceDataset {
                 if (valueValue === undefined) valueValue = valueEntryRows[0]![index]!;
                 entriesValue.push({
                   [key.name]: keyValue,
-                  [value.name]: valueValue,
+                  [value.name]: complete(valueValue),
                 });
               }
               mapValue = entriesValue;
@@ -7920,7 +8522,7 @@ export class LanceDataset {
           continue;
         }
         if (child.kind !== 'repeated' ||
-            (child.logicalType !== 'list' && child.logicalType !== 'large_list')) return false;
+            !isListLogicalType(child.logicalType)) return false;
         let path: ReturnType<typeof listLeafPaths>;
         try {
           path = listLeafPaths(child, this.manifest.fields);
@@ -7963,8 +8565,8 @@ export class LanceDataset {
         const dataFile = fragment.files.find((candidate) => candidate.fieldIds.includes(parent.id));
         if (dataFile === undefined) continue;
         if (dataFile.fileMajorVersion !== 2 ||
-            (dataFile.fileMinorVersion === 0 &&
-              (parent.nullable || hasNullableStructAncestor(parent, this.manifest.fields)))) return false;
+            (dataFile.fileMinorVersion === 0 && structFieldNeedsValidity(parent, this.manifest.fields) &&
+              packedStructFieldPath(parent, this.manifest.fields) !== undefined)) return false;
         const mappingIndex = dataFile.fieldIds.indexOf(parent.id);
         const columnIndex = dataFile.columnIndices[mappingIndex];
         if (mappingIndex < 0 || columnIndex === undefined || columnIndex < -1) return false;
@@ -8013,7 +8615,13 @@ export class LanceDataset {
           dataFile.fileMinorVersion === 0 && legacyRoot !== undefined &&
           this.canTakeLegacyListByPage(legacyRoot, fragment);
         const legacyScalar = !listLeafIds.has(leaf.id) && dataFile.fileMajorVersion === 2 &&
-          dataFile.fileMinorVersion === 0 && !hasNullableStructAncestor(leaf, this.manifest.fields);
+          dataFile.fileMinorVersion === 0;
+        if (legacyScalar && hasNullableStructAncestor(leaf, this.manifest.fields) &&
+            structColumnPath(leaf, this.manifest.fields).slice(1).some((parent) => {
+              const marker = fragment.files.find((file) => file.fieldIds.includes(parent.id));
+              return marker?.fileMajorVersion !== 2 || marker.fileMinorVersion !== 0 ||
+                packedStructFieldPath(parent, this.manifest.fields) !== undefined;
+            })) return false;
         if (dataFile.fileMajorVersion !== 2 ||
             (dataFile.fileMinorVersion < 1 && !legacyList && !legacyScalar)) return false;
         const mappingIndex = dataFile.fieldIds.indexOf(leaf.id);
@@ -8032,7 +8640,7 @@ export class LanceDataset {
     fragment: LanceManifestFragment,
   ): boolean {
     if (field.kind !== 'repeated' ||
-        (field.logicalType !== 'list' && field.logicalType !== 'large_list')) return false;
+        !isListLogicalType(field.logicalType)) return false;
     let path: ReturnType<typeof listLeafPaths>;
     let outerStructFields: readonly LanceManifest['fields'][number][];
     try {
@@ -8042,8 +8650,7 @@ export class LanceDataset {
       return false;
     }
     if (path.leaves.length === 0 || path.leaves.some((leaf) =>
-      leaf.structFields.some((parent) => parent.nullable)) ||
-        outerStructFields.some((parent) => parent.nullable)) return false;
+      leaf.interleavedContainers !== undefined)) return false;
     const itemStructFields = [...new Map(path.leaves.flatMap((leaf) => leaf.structFields)
       .map((parent) => [parent.id, parent])).values()];
     const itemStructFieldIds = new Set(itemStructFields.map((parent) => parent.id));
@@ -8056,7 +8663,7 @@ export class LanceDataset {
     for (const candidate of candidates) {
       const dataFile = fragment.files.find((entry) => entry.fieldIds.includes(candidate.id));
       if (dataFile === undefined) {
-        if (itemStructFieldIds.has(candidate.id)) return false;
+        if (itemStructFieldIds.has(candidate.id) || (candidate.kind === 'parent' && candidate.nullable)) return false;
         continue;
       }
       if (dataFile.fileMajorVersion !== 2 || dataFile.fileMinorVersion !== 0) return false;
@@ -8077,7 +8684,7 @@ export class LanceDataset {
         continue;
       }
       const nestedList = field.kind === 'repeated' &&
-        (field.logicalType === 'list' || field.logicalType === 'large_list') &&
+        isListLogicalType(field.logicalType) &&
         !hasRepeatedAncestor(field, this.manifest.fields);
       if ((hasNullableStructAncestor(field, this.manifest.fields) && !nestedList) ||
           hasRepeatedAncestor(field, this.manifest.fields)) return false;
@@ -8089,15 +8696,16 @@ export class LanceDataset {
         }
       } else if (field.kind !== 'leaf' &&
           !(field.kind === 'repeated' &&
-            (field.logicalType === 'list' || field.logicalType === 'large_list'))) {
+            isListLogicalType(field.logicalType))) {
         return false;
       }
     }
     for (const fragment of this.manifest.fragments) {
       for (const field of fields) {
-        const dataFile = fragment.files.find((candidate) => candidate.fieldIds.includes(field.id));
+        const dataFile = dataFileForField(fragment, field, this.manifest.fields);
+        if (dataFile?.fileMajorVersion === 0) return false;
         if (field.kind === 'repeated' &&
-            (field.logicalType === 'list' || field.logicalType === 'large_list')) {
+            isListLogicalType(field.logicalType)) {
           try {
             const path = listLeafPaths(field, this.manifest.fields);
             const pathFields = [
@@ -8118,10 +8726,10 @@ export class LanceDataset {
         }
         if (dataFile === undefined) continue;
         const nestedList = field.kind === 'repeated' &&
-          (field.logicalType === 'list' || field.logicalType === 'large_list') &&
+          isListLogicalType(field.logicalType) &&
           !hasRepeatedAncestor(field, this.manifest.fields);
         const legacyListFragment = field.kind === 'repeated' &&
-          (field.logicalType === 'list' || field.logicalType === 'large_list') &&
+          isListLogicalType(field.logicalType) &&
           dataFile.fileMajorVersion === 2 && dataFile.fileMinorVersion === 0 &&
           this.canTakeLegacyListByPage(field, fragment);
         if (field.kind === 'repeated' && dataFile.fileMajorVersion === 2 &&
@@ -8146,9 +8754,8 @@ export class LanceDataset {
             return false;
           }
         }
-        const mappingIndex = dataFile.fieldIds.indexOf(field.id);
-        const columnIndex = dataFile.columnIndices[mappingIndex];
-        if (mappingIndex < 0 || columnIndex === undefined) {
+        const columnIndex = fieldColumnIndex(dataFile, field, this.manifest.fields);
+        if (columnIndex === undefined) {
           throw new LanceError('CORRUPT_FILE', 'Primitive field has no field-to-column mapping');
         }
         if (columnIndex < -1) {
@@ -8157,7 +8764,8 @@ export class LanceDataset {
         if (field.kind === 'leaf' && columnIndex === -1) return false;
         if (field.kind === 'repeated' &&
             (legacyListFragment ? columnIndex < 0 : columnIndex !== -1)) return false;
-        if (field.kind === 'parent' && columnIndex >= 0 && !isPackedStructRootField(field)) return false;
+        if (field.kind === 'parent' && columnIndex >= 0 && !isPackedStructRootField(field) &&
+            !(dataFile.fileMajorVersion === 2 && dataFile.fileMinorVersion === 0)) return false;
       }
     }
     return true;
@@ -8175,10 +8783,8 @@ export class LanceDataset {
       this.manifest.fields,
       { allowNullableStructs: true },
     );
-    if (leaves.length === 0 || leaves.some((leaf) =>
-      leaf.structFields.some((parent) => parent.nullable)) ||
-        outerStructFields.some((parent) => parent.nullable)) {
-      throw new LanceError('UNSUPPORTED_FEATURE', 'Lance 2.0 selected List reads require supported leaves and all-valid Structs');
+    if (leaves.length === 0) {
+      throw new LanceError('UNSUPPORTED_FEATURE', 'Lance 2.0 selected List reads require primitive leaves');
     }
 
     const values = new Map<bigint, LanceScanValue>();
@@ -8493,11 +9099,14 @@ export class LanceDataset {
     signal?: AbortSignal,
   ): Promise<LanceSelectedStructRows> {
     if (field.kind !== 'repeated' ||
-        (field.logicalType !== 'list' && field.logicalType !== 'large_list')) {
+        !isListLogicalType(field.logicalType)) {
       throw new LanceError('INVALID_ARGUMENT', 'Page-directed List selection requires a List field');
     }
     const { lists, leaves } = listLeafPaths(field, this.manifest.fields);
     const outerStructFields = structAncestorFields(field, this.manifest.fields, { allowNullableStructs: true });
+    const missing = missingListFields(lists, leaves, (leaf) =>
+      fragment.files.some((file) => file.fieldIds.includes(leaf.id)));
+    const complete = evolvedValueCompletion(field, this.manifest.fields, missing);
     if (leaves.some((path) => path.mapEntry !== undefined) &&
         leaves.some((path) => {
           const dataFile = fragment.files.find((entry) => entry.fieldIds.includes(path.field.id));
@@ -8583,8 +9192,16 @@ export class LanceDataset {
           {},
           signal,
         );
-        for (const [row, value] of leafRows.values) {
-          values.set(row, values.has(row) ? mergeListLeafValues(values.get(row)!, value) : value);
+        const materializer = isBlobField(path.field)
+          ? this.createBlobMaterializer(dataFile, reader.file, signal)
+          : undefined;
+        try {
+          for (const [row, storedValue] of leafRows.values) {
+            const value = materializer === undefined ? storedValue : await materializer.materialize(storedValue);
+            values.set(row, values.has(row) ? mergeListLeafValues(values.get(row)!, value) : value);
+          }
+        } finally {
+          await materializer?.close();
         }
         for (const [fieldId, rows] of leafRows.validities) {
           let fieldValues = validities.get(fieldId);
@@ -8605,6 +9222,7 @@ export class LanceDataset {
         for (const row of selectedRows.keys()) {
           values.set(row, null);
           for (const parent of outerStructFields) {
+            if (dataFileForField(fragment, parent, this.manifest.fields) !== undefined) continue;
             let fieldValues = validities.get(parent.id);
             if (fieldValues === undefined) {
               fieldValues = new Map();
@@ -8615,6 +9233,9 @@ export class LanceDataset {
         }
       } else if ([...selectedRows.keys()].some((row) => !values.has(row))) {
         throw new LanceError('CORRUPT_FILE', 'List fields did not produce every selected row');
+      }
+      if (missing.size > 0) {
+        for (const [row, value] of values) values.set(row, complete(value));
       }
       return { values, validities };
     } finally {
@@ -8726,7 +9347,7 @@ export class LanceDataset {
         }
       }
     }
-    const dataFile = fragment.files.find((candidate) => candidate.fieldIds.includes(field.id));
+    const dataFile = dataFileForField(fragment, field, this.manifest.fields);
     if (dataFile === undefined) {
       const validities = new Map<number, Map<bigint, boolean>>();
       for (const row of selectedRows.keys()) values.set(row, null);
@@ -8739,22 +9360,9 @@ export class LanceDataset {
     if (dataFile.fileMajorVersion !== 2 || dataFile.fileMinorVersion < 2) {
       throw new LanceError('UNSUPPORTED_VERSION', 'Map fields require Lance data files at version 2.2 or later');
     }
-    if (valuePaths.some((path) => fixedSizeListType(path.field.logicalType) !== undefined) &&
-        dataFile.fileMinorVersion < 3) {
-      throw new LanceError('UNSUPPORTED_VERSION', 'FixedSizeList Map values require Lance data files at version 2.3 or later');
-    }
-    const leafColumns = selectedLeafPaths.map((path) => {
-      const index = dataFile.fieldIds.indexOf(path.field.id);
-      return index < 0 ? undefined : dataFile.columnIndices[index];
-    });
-    const nonLeafColumns = expectedFields.filter((candidate) => candidate.kind !== 'leaf').map((candidate) => {
-      const index = dataFile.fieldIds.indexOf(candidate.id);
-      return index < 0 ? undefined : dataFile.columnIndices[index];
-    });
-    if (!dataFile.fieldIds.includes(field.id) ||
-        nonLeafColumns.some((column) => column !== -1) ||
-        leafColumns.some((column) => column === undefined || column < 0) ||
-        new Set(leafColumns).size !== leafColumns.length) {
+    const nonLeafColumns = expectedFields.filter((candidate) => candidate.kind !== 'leaf')
+      .map((candidate) => nonLeafColumnIndex(dataFile, candidate.id));
+    if (nonLeafColumns.some((column) => column !== -1)) {
       throw new LanceError('CORRUPT_FILE', 'Map fields have invalid field-to-column mappings');
     }
 
@@ -8765,19 +9373,29 @@ export class LanceDataset {
         throw new LanceError('CORRUPT_FILE', 'Data file row count does not match its fragment');
       }
       const storedFields = new Map(reader.schema.fields.map((candidate) => [candidate.id, candidate]));
-      for (const expected of expectedFields) {
-        const stored = storedFields.get(expected.id);
-        if (stored === undefined || stored.kind !== expected.kind ||
-            stored.parentId !== expected.parentId || stored.logicalType !== expected.logicalType ||
-            stored.nullable !== expected.nullable ||
-            !fixedSizeListItemNullabilityMatches(expected, stored)) {
-          throw new LanceError('CORRUPT_FILE', 'Data file schema does not match its Map fields');
-        }
+      const missing = missingMapValueFields(dataFile, storedFields, expectedFields, value);
+      if (valuePaths.some((path) => !missing.has(path.field.id) && fixedSizeListType(path.field.logicalType) !== undefined) &&
+          dataFile.fileMinorVersion < 3) {
+        throw new LanceError('UNSUPPORTED_VERSION', 'FixedSizeList Map values require Lance data files at version 2.3 or later');
+      }
+      const physicalRecursivePlan = recursiveMapPlan === undefined || missing.size === 0 ? recursiveMapPlan : recursiveMapNode(
+        field, this.manifest.fields.filter((candidate) => !missing.has(candidate.id)), [], true,
+      );
+      const complete = evolvedValueCompletion(recursiveMapPlan === undefined ? value : field, this.manifest.fields, missing);
+      const leafColumns = selectedLeafPaths.map((path) => {
+        const index = dataFile.fieldIds.indexOf(path.field.id);
+        return index < 0 ? undefined : dataFile.columnIndices[index];
+      });
+      const presentColumns = leafColumns.filter((_column, index) => !missing.has(selectedLeafPaths[index]!.field.id));
+      if (presentColumns.some((column) => column === undefined || column < 0) ||
+          new Set(presentColumns).size !== presentColumns.length) {
+        throw new LanceError('CORRUPT_FILE', 'Map fields have invalid field-to-column mappings');
       }
       const rowsByLeaf = new Map<number, LanceSelectedStructRows>();
       for (let pathIndex = 0; pathIndex < selectedLeafPaths.length; pathIndex += 1) {
         signal?.throwIfAborted();
         const path = selectedLeafPaths[pathIndex]!;
+        if (missing.has(path.field.id)) continue;
         const columnIndex = leafColumns[pathIndex]!;
         const decoded = await decodeSelectedListLeafRows(
           reader,
@@ -8836,21 +9454,23 @@ export class LanceDataset {
         }
       }
       for (const row of selectedRows.keys()) {
-        if (recursiveMapPlan !== undefined) {
+        if (physicalRecursivePlan !== undefined) {
           const leafValues = new Map<number, LanceScanValue>();
           for (const path of recursivePaths) {
+            if (missing.has(path.field.id)) continue;
             const leafValue = rowsByLeaf.get(path.field.id)?.values.get(row);
             if (leafValue === undefined) {
               throw new LanceError('CORRUPT_FILE', 'Recursive Map pages did not produce every selected row');
             }
             leafValues.set(path.field.id, leafValue);
           }
-          values.set(row, assembleRecursiveMapValue(recursiveMapPlan, [], leafValues));
+          values.set(row, complete(assembleRecursiveMapValue(physicalRecursivePlan, [], leafValues)));
           continue;
         }
 
         const keyRow = rowsByLeaf.get(key.id)?.values.get(row);
-        const decodedValueRows = valuePaths.map((path) => rowsByLeaf.get(path.field.id)?.values.get(row));
+        const decodedValueRows = valuePaths.filter((path) => !missing.has(path.field.id))
+          .map((path) => rowsByLeaf.get(path.field.id)?.values.get(row));
         if (keyRow === undefined || decodedValueRows.some((valueRow) => valueRow === undefined)) {
           throw new LanceError('CORRUPT_FILE', 'Map pages did not produce every selected row');
         }
@@ -8882,7 +9502,7 @@ export class LanceDataset {
           }
           mapValue.push({
             [key.name]: keyValue,
-            [value.name]: mapEntryValue,
+            [value.name]: complete(mapEntryValue),
           });
         }
         values.set(row, mapValue);
@@ -8911,11 +9531,13 @@ export class LanceDataset {
     for (const [row, value] of overlayValues) {
       if (selectedRows.has(row)) values.set(row, value);
     }
-    const dataFile = fragment.files.find((candidate) => candidate.fieldIds.includes(field.id));
+    const dataFile = dataFileForField(fragment, field, this.manifest.fields);
     if (dataFile === undefined) {
       for (const row of selectedRows.keys()) {
         if (!values.has(row)) values.set(row, null);
         for (const parent of structParents) {
+          // A present parent gets its validity from the physical sibling columns.
+          if (dataFileForField(fragment, parent, this.manifest.fields) !== undefined) continue;
           let parentValues = validities.get(parent.id);
           if (parentValues === undefined) {
             parentValues = new Map();
@@ -8927,9 +9549,8 @@ export class LanceDataset {
       return { values, validities };
     }
 
-    const mappingIndex = dataFile.fieldIds.indexOf(field.id);
-    const columnIndex = dataFile.columnIndices[mappingIndex];
-    if (mappingIndex < 0 || columnIndex === undefined || columnIndex < -1) {
+    const columnIndex = fieldColumnIndex(dataFile, field, this.manifest.fields);
+    if (columnIndex === undefined || columnIndex < -1) {
       throw new LanceError('CORRUPT_FILE', 'Struct leaf has an invalid field-to-column mapping');
     }
     const file = await this.openDataFile(dataFile);
@@ -8966,15 +9587,12 @@ export class LanceDataset {
         const rootColumn = rootIndex < 0 ? undefined : dataFile.columnIndices[rootIndex];
         packedFields = packedStructSchemaFields(packedRoot, this.manifest.fields);
         if (rootColumn === undefined || rootColumn < 0 ||
-            packedFields.some((candidate) => !dataFile.fieldIds.includes(candidate.id))) {
+            !packedStructMappingsMatch(dataFile, packedFields, rootColumn)) {
           throw new LanceError('CORRUPT_FILE', 'Packed Struct leaf has no encoded root column');
         }
         for (const expected of packedFields) {
           const stored = storedFields.get(expected.id);
-          const index = dataFile.fieldIds.indexOf(expected.id);
-          const expectedColumn = expected.id === packedRoot.id ? rootColumn : -1;
-          if (index < 0 || dataFile.columnIndices[index] !== expectedColumn ||
-              stored === undefined || stored.kind !== expected.kind ||
+          if (stored === undefined || stored.kind !== expected.kind ||
               stored.parentId !== expected.parentId || stored.logicalType !== expected.logicalType ||
               stored.nullable !== expected.nullable) {
             throw new LanceError('CORRUPT_FILE', 'Packed Struct schema or field mapping does not match its manifest');
@@ -8983,16 +9601,51 @@ export class LanceDataset {
         physicalColumn = rootColumn;
       }
 
+      const legacySimpleStructs = dataFile.fileMajorVersion === 2 && dataFile.fileMinorVersion === 0 &&
+        packedPath === undefined && needsValidity;
+      if (legacySimpleStructs) {
+        for (const parent of structParents) {
+          const marker = fragment.files.find((candidate) => candidate.fieldIds.includes(parent.id));
+          const markerIndex = marker?.fieldIds.indexOf(parent.id) ?? -1;
+          const markerColumn = markerIndex < 0 ? undefined : marker?.columnIndices[markerIndex];
+          if (marker?.fileMajorVersion !== 2 || marker.fileMinorVersion !== 0 ||
+              markerColumn === undefined || markerColumn < 0) {
+            throw new LanceError('CORRUPT_FILE', 'Lance 2.0 Struct field has no physical marker column');
+          }
+          const validateMarker = async (markerReader: LanceFileReader): Promise<void> => {
+            const stored = markerReader.schema.fields.find((candidate) => candidate.id === parent.id);
+            if (markerReader.numRows !== fragment.physicalRows || stored === undefined ||
+                stored.kind !== parent.kind || stored.parentId !== parent.parentId ||
+                stored.logicalType !== parent.logicalType || stored.nullable !== parent.nullable) {
+              throw new LanceError('CORRUPT_FILE', 'Data file schema does not match its manifest Struct field');
+            }
+            await validateLegacySimpleStructColumn(markerReader, markerColumn, fragment.physicalRows);
+          };
+          if (marker === dataFile) {
+            await validateMarker(reader);
+          } else {
+            const markerFile = await this.openDataFile(marker);
+            try {
+              await validateMarker(await this.openDataFileReader(markerFile, signal));
+            } finally {
+              await markerFile.close?.();
+            }
+          }
+          validities.set(parent.id, new Map([...selectedRows.keys()].map((row) => [row, true])));
+        }
+      }
+
       const column = await reader.readColumn(physicalColumn);
       let pageStart = 0n;
       for (let pageIndex = 0; pageIndex < column.pages.length; pageIndex += 1) {
         signal?.throwIfAborted();
         const page = column.pages[pageIndex]!;
-        const pageEnd = pageStart + page.numRows;
+        const logicalRows = lancePageLogicalRowCount(page);
+        const pageEnd = pageStart + logicalRows;
         const selectedInPage = [...selectedRows.keys()].filter((row) => row >= pageStart && row < pageEnd);
         const rowsToDecode = selectedInPage.filter((row) => needsValidity || !overlayValues.has(row));
         if (rowsToDecode.length > 0) {
-          if (page.numRows > BigInt(Number.MAX_SAFE_INTEGER)) {
+          if (logicalRows > BigInt(Number.MAX_SAFE_INTEGER)) {
             throw new LanceError('UNSUPPORTED_FEATURE', 'Selected Struct page is too large for this runtime');
           }
           if (packedPath !== undefined && packedRoot !== undefined) {
@@ -9003,7 +9656,7 @@ export class LanceDataset {
               packedStructReaderFields(packedRoot, this.manifest.fields),
               packedRoot.nullable,
             );
-            if (BigInt(rootValues.length) !== page.numRows) {
+            if (BigInt(rootValues.length) !== logicalRows) {
               throw new LanceError('CORRUPT_FILE', 'Packed Struct page row count does not match its metadata');
             }
             for (const row of rowsToDecode) {
@@ -9045,14 +9698,14 @@ export class LanceDataset {
                 values.set(row, current);
               }
             }
-          } else if (needsValidity) {
+          } else if (needsValidity && !legacySimpleStructs) {
             const levelPage = await reader.decodePrimitiveColumnLevelsPage(
               physicalColumn,
               pageIndex,
               page,
               field.logicalType,
             );
-            if (BigInt(levelPage.items.length) !== page.numRows) {
+            if (BigInt(levelPage.items.length) !== logicalRows) {
               throw new LanceError('CORRUPT_FILE', 'Struct child levels do not match the page row count');
             }
             for (const row of rowsToDecode) {
@@ -9084,7 +9737,7 @@ export class LanceDataset {
               page,
               field.logicalType,
             );
-            if (BigInt(decoded.length) !== page.numRows) {
+            if (BigInt(decoded.length) !== logicalRows) {
               throw new LanceError('CORRUPT_FILE', 'Decoded Struct child page row count does not match its metadata');
             }
             for (const row of rowsToDecode) {
@@ -9121,8 +9774,9 @@ export class LanceDataset {
     this.assertNoStructOverlays(fragment, field);
     const markerDataFile = fragment.files.find((candidate) => candidate.fieldIds.includes(field.id));
     if (markerDataFile?.fileMajorVersion === 2 && markerDataFile.fileMinorVersion === 0) {
-      if (field.nullable || hasNullableStructAncestor(field, this.manifest.fields)) {
-        throw new LanceError('UNSUPPORTED_FEATURE', 'Lance 2.0 Struct selection requires non-nullable Struct ancestry');
+      if (structFieldNeedsValidity(field, this.manifest.fields) &&
+          packedStructFieldPath(field, this.manifest.fields) !== undefined) {
+        throw new LanceError('UNSUPPORTED_FEATURE', 'Nullable packed Struct selection requires Lance 2.1 or later');
       }
       const mappingIndex = markerDataFile.fieldIds.indexOf(field.id);
       const columnIndex = markerDataFile.columnIndices[mappingIndex];
@@ -9147,7 +9801,9 @@ export class LanceDataset {
         if (!schemaMatches) {
           throw new LanceError('CORRUPT_FILE', 'Data file schema does not match its manifest Struct path');
         }
-        await validateLegacySimpleStructColumn(reader, columnIndex, fragment.physicalRows);
+        if (!isPackedStructRootField(field)) {
+          await validateLegacySimpleStructColumn(reader, columnIndex, fragment.physicalRows);
+        }
       } finally {
         await file.close?.();
       }
@@ -9167,7 +9823,7 @@ export class LanceDataset {
       } else if (child.kind === 'parent' && child.logicalType === 'struct') {
         childRows.set(child.id, await this.takeStructRowsByPage(child, fragment, selectedRows, signal));
       } else if (child.kind === 'repeated' &&
-          (child.logicalType === 'list' || child.logicalType === 'large_list')) {
+          isListLogicalType(child.logicalType)) {
         childRows.set(child.id, await this.takeListRowsByPage(child, fragment, selectedRows, signal));
       } else if (child.kind === 'repeated' && child.logicalType === 'map') {
         childRows.set(child.id, await this.takeMapRowsByPage(child, fragment, selectedRows, signal));
@@ -9344,7 +10000,7 @@ export class LanceDataset {
           const storedField = reader.schema.fields.find((candidate) => candidate.id === field.id);
           if (storedField === undefined || storedField.kind !== field.kind ||
             storedField.parentId !== field.parentId || storedField.logicalType !== field.logicalType ||
-            storedField.nullable !== field.nullable) {
+            storedField.nullable !== field.nullable || !fixedSizeListItemNullabilityMatches(field, storedField)) {
             throw new LanceError('CORRUPT_FILE', 'Data file schema does not match its manifest field');
           }
           const column = await reader.readColumn(columnIndex);
@@ -9352,11 +10008,12 @@ export class LanceDataset {
           for (let pageIndex = 0; pageIndex < column.pages.length; pageIndex += 1) {
             options.signal?.throwIfAborted();
             const page = column.pages[pageIndex]!;
-            const pageEnd = pageStart + page.numRows;
+            const logicalRows = lancePageLogicalRowCount(page);
+            const pageEnd = pageStart + logicalRows;
             const selectedRows = [...needsPageRead.entries()].filter(([rowOffset]) =>
               rowOffset >= pageStart && rowOffset < pageEnd);
             if (selectedRows.length > 0) {
-              if (page.numRows > BigInt(Number.MAX_SAFE_INTEGER)) {
+              if (logicalRows > BigInt(Number.MAX_SAFE_INTEGER)) {
                 throw new LanceError('UNSUPPORTED_FEATURE', 'Selected Lance page is too large for this runtime');
               }
               const values = fixedSizeListType(field.logicalType) === undefined
@@ -9372,7 +10029,7 @@ export class LanceDataset {
                   page,
                   field.logicalType,
                 );
-              if (BigInt(values.length) !== page.numRows) {
+              if (BigInt(values.length) !== logicalRows) {
                 throw new LanceError('CORRUPT_FILE', 'Decoded page row count does not match its metadata');
               }
               for (const [rowOffset, slots] of selectedRows) {
@@ -10049,6 +10706,15 @@ export class LanceDataset {
     query: readonly number[],
     options: LanceVectorSearchOptions = {},
   ): Promise<RecordBatch> {
+    return this.searchVectorInternal(fieldId, query, options, true);
+  }
+
+  private async searchVectorInternal(
+    fieldId: number,
+    query: readonly number[],
+    options: LanceVectorSearchOptions,
+    useIndex: boolean,
+  ): Promise<RecordBatch> {
     const field = this.manifest.fields.find((candidate) => candidate.id === fieldId);
     if (field === undefined || field.kind !== 'leaf') {
       throw new LanceError('INVALID_ARGUMENT', `Lance dataset has no vector field id ${fieldId}`);
@@ -10093,9 +10759,10 @@ export class LanceDataset {
     const deletionVectors = new Map<bigint, LanceDeletionVector>();
     const deletionOffsets = new Map<bigint, readonly bigint[]>();
     let indexedMetric: LanceVectorMetric | undefined;
+    let recheckCosine = false;
     let coveredFragments = new Set<bigint>();
 
-    const indexCandidates = [...this.indices]
+    const indexCandidates = (useIndex ? [...this.indices] : [])
       .filter((metadata) => (metadata.indexVersion === 3 || metadata.indexVersion === 4) &&
         metadata.datasetVersion <= this.version &&
         metadata.indexFeatureFlags === 0n && metadata.fields.includes(fieldId))
@@ -10134,6 +10801,7 @@ export class LanceDataset {
         deletionVectors.set(fragmentId, await this.getFragmentDeletionVector(fragmentId, options));
       }
       let indexedSearch: Awaited<ReturnType<typeof readLanceIvfFlatCandidates>>;
+      const indexTopK = new LanceVectorTopK(k);
       try {
         indexedSearch = await readLanceIvfFlatCandidates(
           this.storage,
@@ -10142,7 +10810,7 @@ export class LanceDataset {
           fieldId,
           query,
           requestedNprobes,
-          topK,
+          indexTopK,
           {
             ...(options.signal === undefined ? {} : { signal: options.signal }),
             ...(this.compressionCodecs === undefined ? {} : { compressionCodecs: this.compressionCodecs }),
@@ -10163,11 +10831,25 @@ export class LanceDataset {
         throw new LanceError('INVALID_ARGUMENT', 'Vector search metric must match the selected IVF index');
       }
       indexedMetric = indexedSearch.metric;
+      recheckCosine = indexedSearch.quantized && indexedMetric === 'cosine';
+      for (const candidate of indexedSearch.candidates) topK.add(candidate);
       coveredFragments = new Set([...indexedSearch.coveredFragments].filter((id) => fragmentsById.has(id)));
       break;
     }
 
     const metric = indexedMetric ?? options.metric ?? 'l2';
+    const vectorAt = (column: ArrowVector<ArrowDataType>, index: number): readonly number[] | undefined => {
+      const row = column.get(index) as ArrowVector<ArrowDataType> | null;
+      if (row === null) return undefined;
+      const vector: number[] = [];
+      for (let dimension = 0; dimension < vectorType.dimension; dimension += 1) {
+        const rawValue = row.get(dimension);
+        const value = vectorType.itemType === 'lance.bfloat16' ? bfloat16BytesToNumber(rawValue) : rawValue;
+        if (typeof value !== 'number') return undefined;
+        vector.push(value);
+      }
+      return vector;
+    };
     const readMissingRows = async (
       rowIndices: bigint[],
       rowAddresses: bigint[],
@@ -10177,22 +10859,8 @@ export class LanceDataset {
       const vectorColumn = batch.getChildAt(0);
       if (vectorColumn === null) throw new LanceError('INTERNAL_ERROR', 'Vector row selection returned no vector column');
       for (let index = 0; index < rowIndices.length; index += 1) {
-        const row = vectorColumn.get(index) as ArrowVector<ArrowDataType> | null;
-        if (row === null) continue;
-        const vector: number[] = [];
-        let valid = true;
-        for (let dimension = 0; dimension < vectorType.dimension; dimension += 1) {
-          const rawValue = row.get(dimension);
-          const value = vectorType.itemType === 'lance.bfloat16'
-            ? bfloat16BytesToNumber(rawValue)
-            : rawValue;
-          if (typeof value !== 'number') {
-            valid = false;
-            break;
-          }
-          vector.push(value);
-        }
-        if (valid) topK.add({
+        const vector = vectorAt(vectorColumn, index);
+        if (vector !== undefined) topK.add({
           rowAddress: rowAddresses[index]!,
           distance: lanceVectorDistance(query, vector, metric),
         });
@@ -10297,6 +10965,20 @@ export class LanceDataset {
       if (rowIndex === undefined) throw new LanceError('CORRUPT_FILE', 'Vector result row address is not visible in the dataset');
       return rowIndex;
     });
+    if (recheckCosine) {
+      for (let start = 0; start < selectedIndices.length; start += 512) {
+        const batch = await this.take(selectedIndices.slice(start, start + 512), [fieldId],
+          options.signal === undefined ? {} : { signal: options.signal });
+        const column = batch.getChildAt(0);
+        if (column === null) throw new LanceError('INTERNAL_ERROR', 'Vector row selection returned no vector column');
+        for (let index = 0; index < batch.numRows; index += 1) {
+          const vector = vectorAt(column, index);
+          if (vector === undefined || !Number.isFinite(lanceVectorDistance(query, vector, 'cosine'))) {
+            return this.searchVectorInternal(fieldId, query, { ...options, metric: 'cosine' }, false);
+          }
+        }
+      }
+    }
     const selectedRows = await this.take(selectedIndices, fieldIds, options.signal === undefined ? {} : { signal: options.signal });
     const distanceField = new ArrowField('_distance', new Float32(), false);
     const arrowFields = [...selectedRows.schema.fields, distanceField];

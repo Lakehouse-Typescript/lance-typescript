@@ -168,7 +168,7 @@ function zoneMapSchema(
 function defaultZoneMapUseSeeds(logicalType: string): boolean {
   if (logicalType === 'string' || logicalType === 'large_string' ||
       logicalType === 'binary' || logicalType === 'large_binary' || logicalType === 'json') return true;
-  if (/^decimal(?:128|256):/u.test(logicalType)) return true;
+  if (/^decimal:(?:128|256):/u.test(logicalType)) return true;
   const fixedBinary = /^fixed_size_binary:(\d+)$/u.exec(logicalType);
   return fixedBinary !== null && Number(fixedBinary[1]) > 8;
 }

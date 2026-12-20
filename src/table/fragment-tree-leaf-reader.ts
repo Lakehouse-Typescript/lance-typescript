@@ -88,8 +88,12 @@ function validateRootSchema(reader: LanceFileReader): {
   const [id, fragmentMeta, files, overlays] = rootFields;
   assertField(id!, 'id', 'leaf', 'uint64', false);
   assertField(fragmentMeta!, 'fragment_meta', 'leaf', 'binary', false);
-  assertField(files!, 'files', 'repeated', 'list', false);
-  assertField(overlays!, 'overlays', 'repeated', 'list', false);
+  for (const [field, name] of [[files!, 'files'], [overlays!, 'overlays']] as const) {
+    if (field.kind !== 'repeated' || field.nullable ||
+        (field.logicalType !== 'list' && field.logicalType !== 'list.struct')) {
+      throw new LanceError('CORRUPT_FILE', `Fragment-tree leaf field ${name} does not match its required schema`);
+    }
+  }
   if (reader.version.major !== 2) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Fragment-tree leaves require Lance 2.0 or later');
   }
@@ -212,7 +216,7 @@ function makeDataFile(values: ReadonlyMap<string, LanceScanValue>): LanceManifes
   const fieldIds = readMappingVector(values.get('field_ids'), 'field_ids');
   const fileMajorVersion = requireNumber(values.get('major_version'), 'major_version');
   const fileMinorVersion = requireNumber(values.get('minor_version'), 'minor_version');
-  const isLegacyV1File = fileMajorVersion === 0 && fileMinorVersion === 0;
+  const isLegacyV1File = fileMajorVersion === 0 && fileMinorVersion <= 2;
   // V1 binary dictionaries represent the spec-defined empty mapping as a zero-length value,
   // which the legacy decoder surfaces as null.
   const columnIndices = readMappingVector(values.get('column_indices'), 'column_indices', {
@@ -226,7 +230,7 @@ function makeDataFile(values: ReadonlyMap<string, LanceScanValue>): LanceManifes
   if (path.length === 0 || new Set(fieldIds).size !== fieldIds.length) {
     throw new LanceError('CORRUPT_FILE', 'Fragment-tree data-file path or field mapping is invalid');
   }
-  if (fileMajorVersion === 0 && fileMinorVersion === 0) {
+  if (isLegacyV1File) {
     if (columnIndices.length !== 0) {
       throw new LanceError('CORRUPT_FILE', 'Lance v1 data-file mappings must omit column indices');
     }
@@ -263,11 +267,27 @@ async function readListLeafColumn(
 ): Promise<readonly (readonly LanceScanValue[])[]> {
   const rows: (readonly LanceScanValue[])[] = [];
   let rowCount = 0n;
+  let structDepth = 0;
+  let parentId = leafField.parentId;
+  while (parentId !== listField.id) {
+    const parent = reader.schema.fields.find((field) => field.id === parentId);
+    if (parent === undefined || parent.kind !== 'parent' || parent.nullable || ++structDepth > 64) {
+      throw new LanceError('CORRUPT_FILE', 'Fragment-tree list has an invalid Struct path');
+    }
+    parentId = parent.parentId;
+  }
   for await (const page of reader.streamPrimitiveColumnLevels(
     columnIndex,
     mappingValueLogicalType(leafField),
   )) {
-    const pageRows = decodeListPage(page, [listField], leafField);
+    if (page.sparseStructure === undefined &&
+        (page.layers.length !== structDepth + 2 || page.layers.slice(1, structDepth + 1).some((layer) => layer !== 1))) {
+      throw new LanceError('CORRUPT_FILE', 'Fragment-tree list has invalid Struct layers');
+    }
+    const scalarPage = page.sparseStructure === undefined
+      ? { ...page, layers: [page.layers[0]!, ...page.layers.slice(structDepth + 1)] }
+      : page;
+    const pageRows = decodeListPage(scalarPage, [listField], leafField);
     rows.push(...pageRows.map((row) => {
       if (!Array.isArray(row)) {
         throw new LanceError('CORRUPT_FILE', 'Fragment-tree list column is not an array');
@@ -381,6 +401,9 @@ function legacyListItemFields(
   const item = children.filter((field) => field.name === 'item' &&
     field.kind === 'parent' && field.logicalType === 'struct');
   if (item.length === 1 && children.length === 1) {
+    if (item[0]!.nullable) {
+      throw new LanceError('CORRUPT_FILE', `Legacy fragment-tree List ${listField.name} has nullable struct items`);
+    }
     return fieldsForParentIn(fields, item[0]!.id);
   }
   if (listField.logicalType === 'list.struct' || listField.logicalType === 'large_list.struct') {

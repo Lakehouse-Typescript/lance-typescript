@@ -335,6 +335,7 @@ export type {
   DeleteLanceRowsOptions,
   DeleteLanceRowsSelection,
   LanceExternalManifestOptions,
+  LanceDatasetWriteOptions,
   LanceStringMapUpdate,
   LanceSchemaProjection,
   ProjectLanceSchemaOptions,

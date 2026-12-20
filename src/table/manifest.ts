@@ -9,6 +9,7 @@ import {
   type LanceFieldDescriptor,
 } from '../file/descriptor.js';
 import { lanceLogicalTypeUsesDecimal32Or64 } from '../file/decimal.js';
+import { concatBytes, encodeProtoBytes, encodeProtoInt32, encodeProtoString, encodeProtoUint } from '../protobuf/writer.js';
 import {
   asBytes,
   asInteger,
@@ -173,7 +174,7 @@ function corrupt(message: string): never {
 }
 
 const KNOWN_READER_FEATURE_FLAGS = [
-  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 16, 20, 23, 24,
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 16, 19, 20, 23, 24,
 ].reduce((flags, bit) => flags | (1n << BigInt(bit)), 0n);
 const UNSUPPORTED_READER_FEATURE_FLAGS = 1n << 9n;
 
@@ -210,6 +211,11 @@ export function getEncodedLanceManifestFields(
   manifest: LanceManifest,
 ): readonly { readonly number: number; readonly encoded: Uint8Array }[] | undefined {
   return encodedManifestFields.get(manifest);
+}
+
+export function copyEncodedLanceManifestFields(target: LanceManifest, source: LanceManifest): void {
+  const fields = encodedManifestFields.get(source);
+  if (fields !== undefined) encodedManifestFields.set(target, fields);
 }
 
 function readStringBytesMapEntry(bytes: Uint8Array): [string, Uint8Array] {
@@ -459,9 +465,6 @@ function readDeletionFile(bytes: Uint8Array): LanceManifestDeletionFile {
   if (path !== undefined && inline !== undefined) {
     throw new LanceError('CORRUPT_FILE', 'Deletion file cannot set both path and inline bitmap');
   }
-  if (inline !== undefined && fileType !== 1) {
-    throw new LanceError('CORRUPT_FILE', 'Inline deletion vectors must use the Roaring bitmap format');
-  }
   if (path !== undefined) {
     const expectedSuffix = fileType === 0 ? '.arrow' : '.bin';
     if (
@@ -523,6 +526,22 @@ function validateFragmentLineageFileReferences(fragment: LanceManifestFragment):
         reference.file.columnIndices[reference.mappingIndex]! < 0) {
       corrupt(`Lance fragment ${name} column must map to a Lance v2 physical column`);
     }
+  }
+}
+
+export function validateLanceInlineDeletionMetadata(
+  readerFeatureFlags: bigint,
+  writerFeatureFlags: bigint,
+  fragments: readonly LanceManifestFragment[],
+): void {
+  const inlineDeletionsFlag = 1n << 19n;
+  const readerHasInlineDeletions = (readerFeatureFlags & inlineDeletionsFlag) !== 0n;
+  const writerHasInlineDeletions = (writerFeatureFlags & inlineDeletionsFlag) !== 0n;
+  if (readerHasInlineDeletions !== writerHasInlineDeletions) {
+    corrupt('Lance inline-deletion reader and writer feature flags must be paired');
+  }
+  if (!readerHasInlineDeletions && fragments.some((fragment) => fragment.deletionFile?.inline !== undefined)) {
+    corrupt('Lance inline deletion vectors require both feature flags');
   }
 }
 
@@ -623,6 +642,21 @@ function readFragment(bytes: Uint8Array): LanceManifestFragment {
   return fragment;
 }
 
+function encodeTreeDataFile(file: LanceManifestDataFile): Uint8Array {
+  const bytes = concatBytes([
+    encodeProtoString(1, file.path),
+    ...file.fieldIds.map((value) => encodeProtoInt32(2, value)),
+    ...file.columnIndices.map((value) => encodeProtoInt32(3, value)),
+    encodeProtoUint(4, BigInt(file.fileMajorVersion)),
+    encodeProtoUint(5, BigInt(file.fileMinorVersion)),
+    encodeProtoUint(6, file.fileSizeBytes),
+    ...(file.baseId === undefined ? [] : [encodeProtoUint(7, BigInt(file.baseId))]),
+    ...(file.fileMetadataSizeBytes === 0n ? [] : [encodeProtoUint(8, file.fileMetadataSizeBytes)]),
+  ]);
+  encodedDataFileFields.set(file, readProtoFields(bytes).map(({ number, encoded }) => ({ number, encoded })));
+  return bytes;
+}
+
 export function parseLanceManifestTreeFragment(
   id: bigint,
   metadataBytes: Uint8Array,
@@ -644,18 +678,29 @@ export function parseLanceManifestTreeFragment(
   if (metadata.deletionFile !== undefined && metadata.deletionFile.numDeletedRows === undefined) {
     throw new LanceError('CORRUPT_FILE', 'Fragment-tree deletion files must include a deleted-row count');
   }
+  const parsedOverlays = overlays.map((overlay) =>
+    parseLanceManifestDataOverlay(overlay.metadataBytes, metadata.physicalRows, overlay.dataFile));
+  const encodedOverlays = overlays.map((overlay) => concatBytes([
+    encodeProtoBytes(1, encodeTreeDataFile(overlay.dataFile)),
+    overlay.metadataBytes,
+  ]));
   const fragment: LanceManifestFragment = {
     ...metadata,
     id,
     files,
-    overlays: overlays.map((overlay) => overlay.metadataBytes),
+    overlays: encodedOverlays,
   };
+  const encodedFields: { readonly number: number; readonly encoded: Uint8Array }[] = [
+    { number: 1, encoded: encodeProtoUint(1, id) },
+  ];
+  for (const file of files) {
+    encodedFields.push({ number: 2, encoded: encodeProtoBytes(2, encodeTreeDataFile(file)) });
+  }
+  encodedFields.push(...encodedMetadataFields.filter((field) => field.number !== 1));
+  for (const overlay of encodedOverlays) encodedFields.push({ number: 11, encoded: encodeProtoBytes(11, overlay) });
+  encodedFragmentFields.set(fragment, encodedFields);
   validateFragmentLineageFileReferences(fragment);
-  parsedFragmentOverlays.set(
-    fragment,
-    overlays.map((overlay) =>
-      parseLanceManifestDataOverlay(overlay.metadataBytes, fragment.physicalRows, overlay.dataFile)),
-  );
+  parsedFragmentOverlays.set(fragment, parsedOverlays);
   return fragment;
 }
 
@@ -952,6 +997,7 @@ export function parseLanceManifest(bytes: Uint8Array): LanceManifest {
     throw new LanceError('CORRUPT_FILE', 'Lance manifest has no version');
   }
   validateReaderFeatureFlags(readerFeatureFlags);
+  validateLanceInlineDeletionMetadata(readerFeatureFlags, writerFeatureFlags, fragments);
   const zoneWriteSeedsFlag = 1n << 16n;
   if (((readerFeatureFlags & zoneWriteSeedsFlag) !== 0n) !==
       ((writerFeatureFlags & zoneWriteSeedsFlag) !== 0n)) {
@@ -1024,9 +1070,9 @@ export function parseLanceManifest(bytes: Uint8Array): LanceManifest {
       fragmentTree.nextActionSequence < fragmentTree.root.value.nextActionSequence) {
       throw new LanceError('CORRUPT_FILE', 'Fragment-tree next action sequence precedes its inline root');
     }
-    if (new Set(basePaths.map((basePath) => basePath.id)).size !== basePaths.length) {
-      throw new LanceError('CORRUPT_FILE', 'Fragment-tree manifest has duplicate base-path ids');
-    }
+  }
+  if (new Set(basePaths.map((basePath) => basePath.id)).size !== basePaths.length) {
+    throw new LanceError('CORRUPT_FILE', 'Lance manifest has duplicate base-path ids');
   }
   if (!readerHasOverlayFlag && fragments.some((fragment) => fragment.overlays.length > 0)) {
     throw new LanceError('CORRUPT_FILE', 'Lance fragment overlays require the data-overlay feature flag');

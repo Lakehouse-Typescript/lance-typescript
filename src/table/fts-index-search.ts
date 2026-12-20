@@ -2,6 +2,7 @@ import { LanceError } from '../errors.js';
 import type { RecordBatch } from 'apache-arrow';
 import { LanceFileReader } from '../file/reader.js';
 import type { LanceCompressionCodecs } from '../file/compression.js';
+import { primitivePhysicalColumnFields } from '../file/primitive-writer.js';
 import type { LanceManifest } from './manifest.js';
 import { translateLanceIndexRowAddress, type LanceIndexMetadata } from './index-section.js';
 import type { LanceStorage } from '../io/storage.js';
@@ -272,14 +273,18 @@ async function withReader<T>(
 }
 
 function primitiveFieldIndex(reader: LanceFileReader, name: string, logicalType: string): number {
-  const matches = reader.schema.fields
-    .map((field, index) => ({ field, index }))
-    .filter(({ field }) => field.name === name);
-  if (matches.length !== 1 || matches[0]!.field.kind !== 'leaf' ||
-      matches[0]!.field.logicalType !== logicalType || matches[0]!.field.nullable) {
+  const matches = reader.schema.fields.filter((field) => field.name === name);
+  if (matches.length !== 1 || matches[0]!.kind !== 'leaf' ||
+      matches[0]!.logicalType !== logicalType || matches[0]!.nullable) {
     throw new LanceError('CORRUPT_FILE', `FTS column ${name} does not match the expected ${logicalType} schema`);
   }
-  return matches[0]!.index;
+  return physicalFieldIndex(reader, matches[0]!.id);
+}
+
+function physicalFieldIndex(reader: LanceFileReader, fieldId: number): number {
+  const index = primitivePhysicalColumnFields(reader.schema).findIndex((field) => field.id === fieldId);
+  if (index < 0) throw new LanceError('CORRUPT_FILE', `FTS field ${fieldId} has no physical column`);
+  return index;
 }
 
 async function readPrimitiveColumn(
@@ -304,14 +309,14 @@ function primitiveListFieldIndex(reader: LanceFileReader, name: string, itemType
     .map((field, index) => ({ field, index }))
     .filter(({ field }) => field.name === name);
   if (matches.length !== 1) throw new LanceError('CORRUPT_FILE', `FTS column ${name} is missing or duplicated`);
-  const { field, index } = matches[0]!;
+  const { field } = matches[0]!;
   const children = reader.schema.fields.filter((candidate) => candidate.parentId === field.id);
   if (field.kind !== 'repeated' ||
       (field.logicalType !== 'list' && field.logicalType !== 'large_list') || field.nullable ||
       children.length !== 1 || children[0]!.kind !== 'leaf' || children[0]!.logicalType !== itemType) {
     throw new LanceError('CORRUPT_FILE', `FTS column ${name} does not match the expected List<${itemType}> schema`);
   }
-  return index;
+  return physicalFieldIndex(reader, children[0]!.id);
 }
 
 async function readInt32Lists(

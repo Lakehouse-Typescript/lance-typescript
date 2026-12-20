@@ -4,11 +4,12 @@ import { decodePcoFloatFile } from './pco.js';
 import type { LanceFileReader } from './reader.js';
 import type { LancePageMetadata } from './column-metadata.js';
 import { asBytes, asInteger, asString, readPackedVarints, readProtoFields } from '../protobuf/wire.js';
+import { concatBytes, encodeProtoBytes, encodeProtoUint } from '../protobuf/writer.js';
 import {
   parseLanceBufferCompression,
   type LanceBufferCompression,
 } from './compression.js';
-import { decodeLanceGenericUnsignedBlock } from './generic-unsigned.js';
+import { decodeLanceGenericUnsignedBlock, genericUnsignedBlockBufferCount } from './generic-unsigned.js';
 
 export type LancePrimitiveValue = number | bigint | boolean | null | string | Uint8Array;
 export type LanceFixedSizeListValue = readonly (LancePrimitiveValue | LanceFixedSizeListValue)[] | null;
@@ -661,36 +662,12 @@ interface FlatCompressionLayout {
   readonly buffer: LanceBufferCompression | undefined;
 }
 
-function flatCompressionLayout(bytes: Uint8Array, expectedBits: number): FlatCompressionLayout {
-  let inner = bytes;
-  const outer: LanceBufferCompression[] = [];
-  for (let depth = 0; depth < 8; depth += 1) {
-    const variants = readProtoFields(inner).filter((field) => field.number >= 1 && field.number <= 13);
-    if (variants.length !== 1 || variants[0]!.number !== 10) break;
-    let compression: Uint8Array | undefined;
-    let values: Uint8Array | undefined;
-    for (const field of readProtoFields(asBytes(variants[0]!, 'general compressive encoding'))) {
-      if (field.number === 1) compression = asBytes(field, 'general compression');
-      else if (field.number === 3) values = asBytes(field, 'general values');
-    }
-    if (compression === undefined || values === undefined) {
-      throw new LanceError('CORRUPT_FILE', 'General compressive encoding is incomplete');
-    }
-    outer.push(parseLanceBufferCompression(compression, 'General encoding'));
-    inner = values;
-  }
-  const variants = readProtoFields(inner).filter((field) => field.number >= 1 && field.number <= 13);
-  if (variants.length !== 1 || variants[0]!.number !== 1) {
-    throw new LanceError('UNSUPPORTED_FEATURE', 'Mini-block structural levels must use Flat encoding');
-  }
-  return { outer, buffer: flatCompression(asBytes(variants[0]!, 'flat structural encoding'), expectedBits) };
-}
-
 interface MiniBlockLevelCompressionLayout {
-  readonly kind: 'flat' | 'inline-bitpacked' | 'out-of-line-bitpacked';
+  readonly kind: 'flat' | 'inline-bitpacked' | 'out-of-line-bitpacked' | 'rle';
   readonly outer: readonly LanceBufferCompression[];
   readonly buffer: LanceBufferCompression | undefined;
   readonly packedBits?: number;
+  readonly rle?: Uint8Array;
 }
 
 function parseMiniBlockOutOfLineBitpackingWidth(
@@ -777,7 +754,15 @@ function miniBlockLevelCompressionLayout(
       ),
     };
   }
-  throw new LanceError('UNSUPPORTED_FEATURE', 'Mini-block structural levels must use Flat, InlineBitpacking, or OutOfLineBitpacking encoding');
+  if (variants[0]!.number === 8) {
+    return {
+      kind: 'rle',
+      outer,
+      buffer: undefined,
+      rle: asBytes(variants[0]!, 'RLE structural encoding'),
+    };
+  }
+  throw new LanceError('UNSUPPORTED_FEATURE', 'Mini-block structural level encoding is not supported');
 }
 
 async function decodeFlatBuffer(
@@ -815,6 +800,19 @@ async function decodeMiniBlockLevelBuffer(
   }
   let bytes = encoded;
   for (const scheme of compression.outer) bytes = await reader.decompressBuffer(scheme, bytes);
+  if (compression.kind === 'rle') {
+    const count = Number(valueCount);
+    if (count === 0 && bytes.byteLength === 0) return new Uint8Array(0);
+    const levels = await decodeFramedRleValues(reader, compression.rle!, bytes, 'uint16', count);
+    const decoded = new Uint8Array(expectedBytes);
+    const view = new DataView(decoded.buffer);
+    for (let index = 0; index < count; index += 1) {
+      const level = levels[index];
+      if (typeof level !== 'number') throw new LanceError('CORRUPT_FILE', 'RLE structural level is not numeric');
+      view.setUint16(index * 2, level, true);
+    }
+    return decoded;
+  }
   if (compression.kind === 'out-of-line-bitpacked') {
     const count = Number(valueCount);
     const packedBits = compression.packedBits!;
@@ -1010,8 +1008,8 @@ function decodeVariableValues(
   return values;
 }
 
-function oneCompressiveVariant(bytes: Uint8Array, label: string) {
-  const variants = readProtoFields(bytes).filter((field) => field.number >= 1 && field.number <= 13);
+function oneCompressiveVariant(bytes: Uint8Array, label: string, maxVariant = 13) {
+  const variants = readProtoFields(bytes).filter((field) => field.number >= 1 && field.number <= maxVariant);
   if (variants.length !== 1) {
     throw new LanceError('CORRUPT_FILE', `${label} must contain exactly one encoding variant`);
   }
@@ -1045,7 +1043,7 @@ async function unwrapGeneralDictionaryBlock(
   let inner = encoding;
   let decoded = bytes;
   for (let depth = 0; depth < 64; depth += 1) {
-    const variant = oneCompressiveVariant(inner, 'Mini-block dictionary encoding');
+    const variant = oneCompressiveVariant(inner, 'Mini-block dictionary encoding', 20);
     if (variant.number !== 10) return { encoding: inner, bytes: decoded };
     const wrapped = generalBlockChild(asBytes(variant, 'General dictionary encoding'));
     if (decoded === undefined) {
@@ -1057,7 +1055,7 @@ async function unwrapGeneralDictionaryBlock(
   throw new LanceError('CORRUPT_FILE', 'Mini-block dictionary encoding is too deeply nested');
 }
 
-interface DictionaryRleChild {
+interface FramedRleChild {
   readonly bitsPerValue: 8 | 16 | 32 | 64 | 128 | 256;
   readonly kind: 'flat' | 'out_of_line_bitpacking';
   readonly packedBits?: number;
@@ -1065,43 +1063,43 @@ interface DictionaryRleChild {
   readonly requiresRunCount: boolean;
 }
 
-function parseDictionaryRleChild(
+function parseFramedRleChild(
   encoding: Uint8Array,
   label: string,
-): DictionaryRleChild {
-  const variant = oneCompressiveVariant(encoding, `Dictionary RLE ${label}`);
+): FramedRleChild {
+  const variant = oneCompressiveVariant(encoding, `Framed RLE ${label}`);
   let innerEncoding: Uint8Array | undefined;
   let compression: LanceBufferCompression | undefined;
   if (variant.number === 10) {
-    const wrapped = generalBlockChild(asBytes(variant, `Dictionary RLE ${label} General`));
+    const wrapped = generalBlockChild(asBytes(variant, `Framed RLE ${label} General`));
     innerEncoding = wrapped.values;
     compression = wrapped.compression;
   } else {
     innerEncoding = encoding;
   }
 
-  const leaf = oneCompressiveVariant(innerEncoding, `Dictionary RLE ${label} child`);
+  const leaf = oneCompressiveVariant(innerEncoding, `Framed RLE ${label} child`);
   if (leaf.number !== 1 && leaf.number !== 4) {
     throw new LanceError(
       'UNSUPPORTED_FEATURE',
-      `Dictionary RLE ${label} child codec ${leaf.number} is not supported`,
+      `Framed RLE ${label} child codec ${leaf.number} is not supported`,
     );
   }
   let bitsPerValue: bigint | undefined;
   let packedBits: bigint | undefined;
   let hasFlatBufferCompression = false;
-  for (const field of readProtoFields(asBytes(leaf, `Dictionary RLE ${label} child`))) {
-    if (field.number === 1) bitsPerValue = asInteger(field, `Dictionary RLE ${label} width`);
+  for (const field of readProtoFields(asBytes(leaf, `Framed RLE ${label} child`))) {
+    if (field.number === 1) bitsPerValue = asInteger(field, `Framed RLE ${label} width`);
     else if (field.number === 2 && leaf.number === 1) hasFlatBufferCompression = true;
-    else if (field.number === 3) packedBits = asInteger(field, `Dictionary RLE ${label} packed width`);
+    else if (field.number === 3) packedBits = asInteger(field, `Framed RLE ${label} packed width`);
   }
   if (bitsPerValue !== 8n && bitsPerValue !== 16n && bitsPerValue !== 32n &&
       bitsPerValue !== 64n && bitsPerValue !== 128n && bitsPerValue !== 256n) {
-    throw new LanceError('CORRUPT_FILE', `Dictionary RLE ${label} width is invalid`);
+    throw new LanceError('CORRUPT_FILE', `Framed RLE ${label} width is invalid`);
   }
   if (leaf.number === 1) {
     if (hasFlatBufferCompression) {
-      throw new LanceError('UNSUPPORTED_FEATURE', `Dictionary RLE ${label} Flat buffer compression is not supported`);
+      throw new LanceError('UNSUPPORTED_FEATURE', `Framed RLE ${label} Flat buffer compression is not supported`);
     }
     return {
       bitsPerValue: Number(bitsPerValue) as 8 | 16 | 32 | 64 | 128 | 256,
@@ -1111,12 +1109,12 @@ function parseDictionaryRleChild(
     };
   }
   if (packedBits === undefined || packedBits > bitsPerValue) {
-    throw new LanceError('CORRUPT_FILE', `Dictionary RLE ${label} OutOfLineBitpacking width is invalid`);
+    throw new LanceError('CORRUPT_FILE', `Framed RLE ${label} OutOfLineBitpacking width is invalid`);
   }
   if (bitsPerValue === 256n) {
     throw new LanceError(
       'UNSUPPORTED_FEATURE',
-      `Dictionary RLE ${label} OutOfLineBitpacking does not support 256-bit values`,
+      `Framed RLE ${label} OutOfLineBitpacking does not support 256-bit values`,
     );
   }
   return {
@@ -1128,9 +1126,9 @@ function parseDictionaryRleChild(
   };
 }
 
-async function decodeDictionaryRleChild(
+async function decodeFramedRleChild(
   reader: LanceFileReader,
-  child: DictionaryRleChild,
+  child: FramedRleChild,
   payload: Uint8Array,
   runCount: number | undefined,
   label: string,
@@ -1143,15 +1141,15 @@ async function decodeDictionaryRleChild(
   if (child.kind === 'flat') {
     if (encoded.byteLength % widthBytes !== 0 ||
       (runCount !== undefined && encoded.byteLength !== runCount * widthBytes)) {
-      throw new LanceError('CORRUPT_FILE', `Dictionary RLE ${label} length does not match its run count`);
+      throw new LanceError('CORRUPT_FILE', `Framed RLE ${label} length does not match its run count`);
     }
     return encoded;
   }
   if (runCount === undefined) {
-    throw new LanceError('CORRUPT_FILE', `Dictionary RLE ${label} bitpacking requires a run count`);
+    throw new LanceError('CORRUPT_FILE', `Framed RLE ${label} bitpacking requires a run count`);
   }
   if (child.bitsPerValue === 256) {
-    throw new LanceError('UNSUPPORTED_FEATURE', `Dictionary RLE ${label} bitpacking does not support 256-bit values`);
+    throw new LanceError('UNSUPPORTED_FEATURE', `Framed RLE ${label} bitpacking does not support 256-bit values`);
   }
   return decodePlanarChunkedOutOfLineBitpacked(
     encoded,
@@ -1161,7 +1159,7 @@ async function decodeDictionaryRleChild(
   );
 }
 
-async function decodeDictionaryRleValues(
+async function decodeFramedRleValues(
   reader: LanceFileReader,
   encoding: Uint8Array,
   frame: Uint8Array | undefined,
@@ -1175,36 +1173,36 @@ async function decodeDictionaryRleValues(
   if (!supportedWidth) {
     throw new LanceError(
       'UNSUPPORTED_FEATURE',
-      'Dictionary block RLE supports scalar values through 64 bits plus Decimal128 and Decimal256',
+      'Framed RLE supports scalar values through 64 bits plus Decimal128 and Decimal256',
     );
   }
   if (frame === undefined || frame.byteLength < 8) {
-    throw new LanceError('CORRUPT_FILE', 'Dictionary RLE payload frame is missing or truncated');
+    throw new LanceError('CORRUPT_FILE', 'Framed RLE payload frame is missing or truncated');
   }
 
   let valuesEncoding: Uint8Array | undefined;
   let lengthsEncoding: Uint8Array | undefined;
   for (const field of readProtoFields(encoding)) {
-    if (field.number === 1) valuesEncoding = asBytes(field, 'Dictionary RLE values encoding');
-    else if (field.number === 2) lengthsEncoding = asBytes(field, 'Dictionary RLE run-length encoding');
+    if (field.number === 1) valuesEncoding = asBytes(field, 'Framed RLE values encoding');
+    else if (field.number === 2) lengthsEncoding = asBytes(field, 'Framed RLE run-length encoding');
   }
   if (valuesEncoding === undefined || lengthsEncoding === undefined) {
-    throw new LanceError('CORRUPT_FILE', 'Dictionary RLE descriptor is incomplete');
+    throw new LanceError('CORRUPT_FILE', 'Framed RLE descriptor is incomplete');
   }
-  const valuesChild = parseDictionaryRleChild(valuesEncoding, 'values');
-  const lengthsChild = parseDictionaryRleChild(lengthsEncoding, 'run lengths');
+  const valuesChild = parseFramedRleChild(valuesEncoding, 'values');
+  const lengthsChild = parseFramedRleChild(lengthsEncoding, 'run lengths');
   if (valuesChild.bitsPerValue !== valueBits ||
       ![8, 16, 32].includes(lengthsChild.bitsPerValue)) {
-    throw new LanceError('CORRUPT_FILE', 'Dictionary RLE child widths do not match the scalar type');
+    throw new LanceError('CORRUPT_FILE', 'Framed RLE child widths do not match the scalar type');
   }
   if (valuesChild.requiresRunCount && lengthsChild.requiresRunCount) {
-    throw new LanceError('CORRUPT_FILE', 'Dictionary RLE children both require a run count');
+    throw new LanceError('CORRUPT_FILE', 'Framed RLE children both require a run count');
   }
 
   const valuesPayloadLength = new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getBigUint64(0, true);
   if (valuesPayloadLength > BigInt(frame.byteLength - 8) ||
       valuesPayloadLength > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new LanceError('CORRUPT_FILE', 'Dictionary RLE values payload extends past its frame');
+    throw new LanceError('CORRUPT_FILE', 'Framed RLE values payload extends past its frame');
   }
   const valuesPayloadEnd = 8 + Number(valuesPayloadLength);
   const valuesPayload = frame.subarray(8, valuesPayloadEnd);
@@ -1214,32 +1212,32 @@ async function decodeDictionaryRleValues(
   let valuesBytes: Uint8Array;
   let lengthsBytes: Uint8Array;
   if (valuesChild.requiresRunCount) {
-    lengthsBytes = await decodeDictionaryRleChild(reader, lengthsChild, lengthsPayload, undefined, 'run lengths');
+    lengthsBytes = await decodeFramedRleChild(reader, lengthsChild, lengthsPayload, undefined, 'run lengths');
     if (lengthsBytes.byteLength % (lengthsChild.bitsPerValue / 8) !== 0) {
-      throw new LanceError('CORRUPT_FILE', 'Dictionary RLE run-length bytes are misaligned');
+      throw new LanceError('CORRUPT_FILE', 'Framed RLE run-length bytes are misaligned');
     }
     runCount = lengthsBytes.byteLength / (lengthsChild.bitsPerValue / 8);
-    valuesBytes = await decodeDictionaryRleChild(reader, valuesChild, valuesPayload, runCount, 'values');
+    valuesBytes = await decodeFramedRleChild(reader, valuesChild, valuesPayload, runCount, 'values');
   } else if (lengthsChild.requiresRunCount) {
-    valuesBytes = await decodeDictionaryRleChild(reader, valuesChild, valuesPayload, undefined, 'values');
+    valuesBytes = await decodeFramedRleChild(reader, valuesChild, valuesPayload, undefined, 'values');
     if (valuesBytes.byteLength % (valueBits / 8) !== 0) {
-      throw new LanceError('CORRUPT_FILE', 'Dictionary RLE value bytes are misaligned');
+      throw new LanceError('CORRUPT_FILE', 'Framed RLE value bytes are misaligned');
     }
     runCount = valuesBytes.byteLength / (valueBits / 8);
-    lengthsBytes = await decodeDictionaryRleChild(reader, lengthsChild, lengthsPayload, runCount, 'run lengths');
+    lengthsBytes = await decodeFramedRleChild(reader, lengthsChild, lengthsPayload, runCount, 'run lengths');
   } else {
-    valuesBytes = await decodeDictionaryRleChild(reader, valuesChild, valuesPayload, undefined, 'values');
-    lengthsBytes = await decodeDictionaryRleChild(reader, lengthsChild, lengthsPayload, undefined, 'run lengths');
+    valuesBytes = await decodeFramedRleChild(reader, valuesChild, valuesPayload, undefined, 'values');
+    lengthsBytes = await decodeFramedRleChild(reader, lengthsChild, lengthsPayload, undefined, 'run lengths');
     if (valuesBytes.byteLength % (valueBits / 8) !== 0 ||
         lengthsBytes.byteLength % (lengthsChild.bitsPerValue / 8) !== 0) {
-      throw new LanceError('CORRUPT_FILE', 'Dictionary RLE child bytes are misaligned');
+      throw new LanceError('CORRUPT_FILE', 'Framed RLE child bytes are misaligned');
     }
     runCount = valuesBytes.byteLength / (valueBits / 8);
   }
   if (!Number.isSafeInteger(runCount) || runCount < 1 || runCount > itemCount ||
       valuesBytes.byteLength !== runCount * (valueBits / 8) ||
       lengthsBytes.byteLength !== runCount * (lengthsChild.bitsPerValue / 8)) {
-    throw new LanceError('CORRUPT_FILE', 'Dictionary RLE child counts do not match the frame');
+    throw new LanceError('CORRUPT_FILE', 'Framed RLE child counts do not match the frame');
   }
 
   const lengthsView = new DataView(lengthsBytes.buffer, lengthsBytes.byteOffset, lengthsBytes.byteLength);
@@ -1253,7 +1251,7 @@ async function decodeDictionaryRleValues(
         ? BigInt(lengthsView.getUint16(lengthOffset, true))
         : BigInt(lengthsView.getUint32(lengthOffset, true));
     if (runLength === 0n || runLength > BigInt(itemCount - outputOffset)) {
-      throw new LanceError('CORRUPT_FILE', 'Dictionary RLE run lengths must be positive and sum to the item count');
+      throw new LanceError('CORRUPT_FILE', 'Framed RLE run lengths must be positive and sum to the item count');
     }
     const valueOffset = run * (valueBits / 8);
     const value = decodeDictionaryScalar(
@@ -1265,7 +1263,7 @@ async function decodeDictionaryRleValues(
     outputOffset = end;
   }
   if (outputOffset !== itemCount) {
-    throw new LanceError('CORRUPT_FILE', 'Dictionary RLE run lengths do not sum to the item count');
+    throw new LanceError('CORRUPT_FILE', 'Framed RLE run lengths do not sum to the item count');
   }
   return output;
 }
@@ -1309,7 +1307,7 @@ async function decodeVariableDictionaryValues(
   if (offsetsEncoding === undefined || bytes === undefined) {
     throw new LanceError('CORRUPT_FILE', 'Variable dictionary encoding is missing offsets or data');
   }
-  const offsetVariant = oneCompressiveVariant(offsetsEncoding, 'Dictionary offset encoding');
+  const offsetVariant = oneCompressiveVariant(offsetsEncoding, 'Dictionary offset encoding', allowGenericOffsets ? 20 : 13);
   if (offsetVariant.number !== 1 && !allowGenericOffsets) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Variable dictionary offsets must use Flat encoding');
   }
@@ -1494,14 +1492,9 @@ async function decodeMiniBlockDictionaryValues(
       throw new LanceError('CORRUPT_FILE', 'Bitpacked dictionary encoding does not match the field type');
     }
     const expectedBits = primitiveBitWidth(logicalType);
-    let bits: bigint | undefined;
-    let packedBits: bigint | undefined;
-    let hasBufferCompression = false;
-    for (const field of readProtoFields(asBytes(variant, 'dictionary bitpacking encoding'))) {
-      if (field.number === 1) bits = asInteger(field, 'dictionary bitpacking value width');
-      else if (field.number === 2) hasBufferCompression = true;
-      else if (field.number === 3) packedBits = asInteger(field, 'dictionary bitpacking packed width');
-    }
+    const { bits, packedBits, hasBufferCompression } = planarBitpackingWidths(
+      asBytes(variant, 'dictionary bitpacking encoding'), 'Dictionary bitpacking',
+    );
     if (bits !== BigInt(expectedBits) || ![8, 16, 32, 64, 128].includes(expectedBits) ||
       hasBufferCompression || unwrapped.bytes === undefined) {
       throw new LanceError('CORRUPT_FILE', 'Dictionary bitpacking descriptor does not match the field type');
@@ -1527,9 +1520,9 @@ async function decodeMiniBlockDictionaryValues(
     return Array.from({ length: count }, (_, index) => decodeScalar(decoded, index * width, logicalType));
   }
   if (variant.number === 8) {
-    return decodeDictionaryRleValues(
+    return decodeFramedRleValues(
       reader,
-      asBytes(variant, 'Dictionary RLE encoding'),
+      asBytes(variant, 'Framed RLE encoding'),
       unwrapped.bytes,
       logicalType,
       count,
@@ -1539,10 +1532,9 @@ async function decodeMiniBlockDictionaryValues(
     if (isVariableWidthType(logicalType) || logicalType === 'null' || logicalType === 'bool') {
       throw new LanceError('CORRUPT_FILE', 'Dictionary ByteStreamSplit does not match the field type');
     }
-    let bitsPerValue: bigint | undefined;
-    for (const field of readProtoFields(asBytes(variant, 'Dictionary ByteStreamSplit encoding'))) {
-      if (field.number === 1) bitsPerValue = asInteger(field, 'dictionary ByteStreamSplit width');
-    }
+    const bitsPerValue = planarByteStreamSplitWidth(
+      asBytes(variant, 'Dictionary ByteStreamSplit encoding'), 'Dictionary ByteStreamSplit',
+    );
     const expectedBits = primitiveBitWidth(logicalType);
     const supportsWidth = expectedBits === 32 || expectedBits === 64 ||
       (allow16BitByteStreamSplit && expectedBits === 16);
@@ -1564,12 +1556,16 @@ async function decodeMiniBlockDictionaryValues(
     }
     const table = parseFsstSymbolTable(symbolTable);
     const values = await unwrapGeneralDictionaryBlock(reader, valuesEncoding, unwrapped.bytes);
+    const variable = oneCompressiveVariant(values.encoding, 'Dictionary FSST values');
+    if (variable.number !== 2) {
+      throw new LanceError('CORRUPT_FILE', 'Mini-block dictionary FSST values must use Variable encoding');
+    }
     const binaryType = logicalType === 'large_string' || logicalType === 'large_binary' || logicalType === 'json'
       ? 'large_binary'
       : 'binary';
     const encoded = await decodeVariableDictionaryValues(
       reader,
-      values.encoding,
+      asBytes(variable, 'Dictionary FSST Variable encoding'),
       values.bytes,
       binaryType,
       count,
@@ -1874,7 +1870,7 @@ async function decodePlanarChunkedDictionaryItems(
         ));
         validityOffset = end;
       }
-      const scalarValues = await decodeDictionaryRleValues(
+      const scalarValues = await decodeFramedRleValues(
         reader,
         leaf.value,
         unwrapped.bytes.subarray(validityOffset),
@@ -1888,14 +1884,9 @@ async function decodePlanarChunkedDictionaryItems(
         validityByLayer,
       ) as readonly (LancePrimitiveValue | LanceFixedSizeListValue)[];
     } else if (leaf.number === 4 || leaf.number === 5) {
-      let bits: bigint | undefined;
-      let packedBits: bigint | undefined;
-      let hasBufferCompression = false;
-      for (const field of readProtoFields(leaf.value)) {
-        if (field.number === 1) bits = asInteger(field, 'Planar Chunked FixedSizeList dictionary bitpacking width');
-        else if (field.number === 2) hasBufferCompression = true;
-        else if (field.number === 3) packedBits = asInteger(field, 'Planar Chunked FixedSizeList dictionary packed width');
-      }
+      const { bits, packedBits, hasBufferCompression } = planarBitpackingWidths(
+        leaf.value, 'Planar Chunked FixedSizeList dictionary bitpacking',
+      );
       if (bits !== BigInt(expectedBits) || hasBufferCompression ||
         ![8, 16, 32, 64, 128].includes(expectedBits) ||
         (leaf.number === 4 && (packedBits === undefined || packedBits > bits!)) ||
@@ -1921,10 +1912,7 @@ async function decodePlanarChunkedDictionaryItems(
         leafBytesPerRow = Number(rowLeafBytes);
       }
     } else if (leaf.number === 9) {
-      let bits: bigint | undefined;
-      for (const field of readProtoFields(leaf.value)) {
-        if (field.number === 1) bits = asInteger(field, 'Planar Chunked FixedSizeList dictionary ByteStreamSplit width');
-      }
+      const bits = planarByteStreamSplitWidth(leaf.value, 'Planar Chunked FixedSizeList dictionary ByteStreamSplit');
       const expectedLeafBytes = BigInt(leafCount) * BigInt(primitiveByteWidth(logicalType));
       if (bits !== BigInt(expectedBits) || ![16, 32, 64].includes(expectedBits) ||
           expectedLeafBytes > BigInt(Number.MAX_SAFE_INTEGER)) {
@@ -2023,7 +2011,7 @@ async function decodePlanarChunkedDictionaryItems(
         : 'binary';
       const encoded = await decodeVariableDictionaryValues(
         reader,
-        values.encoding,
+        planarEncodingVariant(values.encoding, 'Planar Chunked dictionary FSST values').value,
         values.bytes,
         binaryType,
         itemCount,
@@ -2040,7 +2028,7 @@ async function decodePlanarChunkedDictionaryItems(
       validatePlanarDictionaryVariableEncoding(unwrapped.encoding);
       return decodeVariableDictionaryValues(
         reader,
-        unwrapped.encoding,
+        asBytes(variant, 'Planar Chunked dictionary Variable encoding'),
         unwrapped.bytes,
         logicalType,
         itemCount,
@@ -2063,7 +2051,7 @@ async function decodePlanarChunkedDictionaryItems(
     if (valueEncoding.number === 1 ||
       planarDictionaryUsesByteStreamSplit(dictionary.compression) ||
       planarDictionaryUsesGeneralBitpacking(dictionary.compression) ||
-      planarDictionaryUsesGeneralRle(dictionary.compression)) {
+      planarDictionaryUsesFramedRle(dictionary.compression)) {
       return decodeMiniBlockDictionaryValues(
         reader,
         dictionary.compression,
@@ -2109,10 +2097,10 @@ async function decodePlanarChunkedDictionaryItems(
 function planarDictionaryUsesByteStreamSplit(encoding: Uint8Array): boolean {
   let current = encoding;
   for (let depth = 0; depth < 64; depth += 1) {
-    const variant = oneCompressiveVariant(current, 'Planar Chunked dictionary encoding');
+    const variant = planarEncodingVariant(current, 'Planar Chunked dictionary encoding');
     if (variant.number === 9) return true;
     if (variant.number !== 10) return false;
-    current = generalBlockChild(asBytes(variant, 'Planar Chunked dictionary General encoding')).values;
+    current = generalBlockChild(variant.value).values;
   }
   throw new LanceError('CORRUPT_FILE', 'Planar Chunked dictionary encoding is too deeply nested');
 }
@@ -2130,12 +2118,24 @@ function planarDictionaryUsesGeneralBitpacking(encoding: Uint8Array): boolean {
   throw new LanceError('CORRUPT_FILE', 'Planar Chunked dictionary encoding is too deeply nested');
 }
 
-function planarDictionaryUsesGeneralRle(encoding: Uint8Array): boolean {
+function planarDictionaryUsesFramedRle(encoding: Uint8Array): boolean {
   let current = encoding;
   let depth = 0;
   while (depth < 64) {
     const variant = planarEncodingVariant(current, 'Planar Chunked dictionary encoding');
-    if (variant.number === 8) return depth > 0;
+    if (variant.number === 8) {
+      if (depth > 0) return true;
+      const lengths = readProtoFields(variant.value).find((field) => field.number === 2);
+      if (lengths === undefined) return false;
+      let child = planarEncodingVariant(asBytes(lengths, 'Planar dictionary RLE lengths'), 'Planar dictionary RLE lengths');
+      if (child.number === 10) {
+        child = planarEncodingVariant(generalBlockChild(child.value).values, 'Planar dictionary RLE lengths');
+      }
+      if (child.number !== 1 && child.number !== 4) return false;
+      const bits = readProtoFields(child.value).find((field) => field.number === 1);
+      return bits !== undefined && (asInteger(bits, 'Planar dictionary RLE length width') === 8n ||
+        asInteger(bits, 'Planar dictionary RLE length width') === 16n);
+    }
     if (variant.number !== 10) return false;
     current = generalBlockChild(variant.value).values;
     depth += 1;
@@ -2368,28 +2368,24 @@ async function decodeMiniBlockInlineUIntValues(
   return output;
 }
 
-async function decodeMiniBlockInlineInt32Values(
+async function decodeMiniBlockInlineValues(
   reader: LanceFileReader,
   encoded: Uint8Array,
   numValues: bigint,
   logicalType: string,
   valueEncoding: Uint8Array,
 ): Promise<readonly LancePrimitiveValue[]> {
-  if (logicalType !== 'int32' && logicalType !== 'uint32') {
+  if (!isLegacyIntegerType(logicalType)) {
     throw new LanceError('UNSUPPORTED_FEATURE', `InlineBitpacking is not supported for ${logicalType} values`);
   }
   if (numValues > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'InlineBitpacking value count is too large for this runtime');
   }
-  const compression = parseMiniBlockInlineBitpackingLayout(valueEncoding, 'Mini-block value', 32);
-  const values = await decodeMiniBlockInlineUIntValues(
-    reader,
-    encoded,
-    Number(numValues),
-    compression,
-    32,
-  );
-  return logicalType === 'int32' ? values.map((value) => value | 0) : values;
+  const width = primitiveBitWidth(logicalType) as 8 | 16 | 32 | 64;
+  const compression = parseMiniBlockInlineBitpackingLayout(valueEncoding, 'Mini-block value', width);
+  const data = compression === undefined ? encoded : await reader.decompressBuffer(compression, encoded);
+  const bytes = decodePlanarChunkedInlineBitpacked(data, Number(numValues), width);
+  return Array.from({ length: Number(numValues) }, (_, index) => decodeScalar(bytes, index * (width / 8), logicalType));
 }
 
 async function decodeFixedSizeListChunk(
@@ -2510,8 +2506,7 @@ async function decodeMiniBlockPage(
   const packedStruct = valueLayout.valueKind === 'packed-struct';
   const runLengthEncoded = valueLayout.valueKind === 'rle';
   const byteStreamSplit = valueLayout.valueKind === 'byte-stream-split';
-  if (valueLayout.valueKind === 'inline-bitpacked' && !hasDictionary &&
-      logicalType !== 'int32' && logicalType !== 'uint32') {
+  if (valueLayout.valueKind === 'inline-bitpacked' && !hasDictionary && !isLegacyIntegerType(logicalType)) {
     throw new LanceError('UNSUPPORTED_FEATURE', `InlineBitpacking is not supported for ${logicalType} values`);
   }
   if (hasDictionary && (fixedSizeList !== undefined || packedStruct || logicalType === 'struct')) {
@@ -2801,7 +2796,7 @@ async function decodeMiniBlockPage(
           dictionaryIndexLayout!,
         );
       } else if (valueLayout.valueKind === 'inline-bitpacked') {
-        decodedValues = await decodeMiniBlockInlineInt32Values(
+        decodedValues = await decodeMiniBlockInlineValues(
           reader,
           encodedValueBytes,
           chunkItems,
@@ -3001,8 +2996,8 @@ function decodeConstantScalarValueBuffer(bytes: Uint8Array, logicalType: string)
       combinedView.setBigInt64(offsetWidth, BigInt(tableBytes + valueBytes.byteLength), true);
     }
     combined.set(valueBytes, tableBytes);
-    const scalarType = logicalType === 'json' ? 'large_string' : logicalType;
-    const [value] = decodeVariableValues(combined, 1n, scalarType, offsetBits);
+
+    const [value] = decodeVariableValues(combined, 1n, logicalType, offsetBits);
     if (value === undefined) {
       throw new LanceError('CORRUPT_FILE', 'Variable-width constant scalar has no value');
     }
@@ -3046,26 +3041,25 @@ async function decodeConstantPageLevels(
   if (layers.some((layer) => layer < 1 || layer > 6)) {
     throw new LanceError('CORRUPT_FILE', 'Constant page has an unknown structural layer');
   }
-  const hasLists = layers.some(isListRepDefLayer);
-  if (hasLists) {
-    throw new LanceError('UNSUPPORTED_FEATURE', 'Constant page levels cannot contain list layers');
-  }
-  if (repetitionEncoding !== undefined || numRepetitionValues !== 0n) {
-    throw new LanceError('UNSUPPORTED_FEATURE', 'Constant page repetition levels are not supported');
-  }
   let scalarBufferIndex: number | undefined;
+  let repetitionBufferIndex: number | undefined;
   let definitionBufferIndex: number | undefined;
   if (inlineValue !== undefined) {
-    if (page.buffers.length === 2) definitionBufferIndex = 1;
+    if (page.buffers.length === 2) {
+      repetitionBufferIndex = 0;
+      definitionBufferIndex = 1;
+    }
     else if (page.buffers.length !== 0) {
       throw new LanceError('CORRUPT_FILE', 'Constant page buffer count does not match its inline value');
     }
   } else if (page.buffers.length === 1) {
     scalarBufferIndex = 0;
   } else if (page.buffers.length === 2) {
+    repetitionBufferIndex = 0;
     definitionBufferIndex = 1;
   } else if (page.buffers.length === 3) {
     scalarBufferIndex = 0;
+    repetitionBufferIndex = 1;
     definitionBufferIndex = 2;
   } else if (page.buffers.length !== 0) {
     throw new LanceError('CORRUPT_FILE', 'Constant page has an unexpected number of value buffers');
@@ -3078,48 +3072,72 @@ async function decodeConstantPageLevels(
     : scalarBufferIndex === undefined
       ? null
       : decodeConstantScalarValueBuffer(pageBuffers[scalarBufferIndex]!, logicalType);
-  let definitions = new Uint16Array(rowCount);
-  if (definitionBufferIndex !== undefined) {
-    const definitionCount = numDefinitionValues ?? 0n;
-    if (definitionCount !== 0n && definitionCount !== page.numRows) {
-      throw new LanceError('CORRUPT_FILE', 'Constant definition count does not match the page row count');
+  const readLevels = async (
+    bufferIndex: number | undefined,
+    encoding: Uint8Array | undefined,
+    declaredCount: bigint | undefined,
+    label: string,
+  ): Promise<Uint16Array | undefined> => {
+    const encoded = bufferIndex === undefined ? undefined : pageBuffers[bufferIndex];
+    if (encoded === undefined || encoded.byteLength === 0) {
+      if (declaredCount !== undefined && declaredCount !== 0n) {
+        throw new LanceError('CORRUPT_FILE', `Constant page is missing its ${label} buffer`);
+      }
+      return undefined;
     }
-    const count = definitionCount === 0n ? 0 : rowCount;
+    // Uncompressed constant pages omit the counts and store raw u16 levels.
+    const count = declaredCount === undefined || declaredCount === 0n
+      ? encoding === undefined ? encoded.byteLength / 2 : NaN
+      : Number(declaredCount);
+    if (!Number.isSafeInteger(count) || count < 1 || count > Number.MAX_SAFE_INTEGER / 2) {
+      throw new LanceError('CORRUPT_FILE', `Constant page has an invalid ${label} count`);
+    }
     const expectedBytes = count * 2;
-    const encoded = pageBuffers[definitionBufferIndex]!;
-    const decoded = definitionEncoding === undefined
-      ? encoded
-      : await decodeFlatBuffer(
-        reader,
-        encoded,
-        flatCompressionLayout(definitionEncoding, 16),
-        expectedBytes,
-      );
-    if (decoded.byteLength !== expectedBytes) {
-      throw new LanceError('CORRUPT_FILE', 'Constant definition buffer length does not match its value count');
+    if (expectedBytes > reader.maxDecompressedBufferBytes) {
+      throw new LanceError('UNSUPPORTED_FEATURE', 'Constant levels exceed the configured decompression limit');
     }
-    if (count > 0) definitions.set(readLevelBuffer(decoded, 0, decoded.byteLength));
-  } else if (numDefinitionValues !== undefined && numDefinitionValues !== 0n) {
-    throw new LanceError('CORRUPT_FILE', 'Constant page has definition values without an encoding');
+    const decoded = encoding === undefined ? encoded : await decodeMiniBlockLevelBuffer(
+      reader, encoded, miniBlockLevelCompressionLayout(encoding, 16), BigInt(count),
+    );
+    if (decoded.byteLength !== expectedBytes) {
+      throw new LanceError('CORRUPT_FILE', `Constant ${label} buffer length does not match its value count`);
+    }
+    return readLevelBuffer(decoded, 0, decoded.byteLength);
+  };
+  const repetitions = await readLevels(repetitionBufferIndex, repetitionEncoding, numRepetitionValues, 'repetition');
+  const definitions = await readLevels(definitionBufferIndex, definitionEncoding, numDefinitionValues, 'definition');
+  const levelCount = repetitions?.length ?? rowCount;
+  if (definitions !== undefined && definitions.length !== levelCount) {
+    throw new LanceError('CORRUPT_FILE', 'Constant definition and repetition counts do not match');
   }
+  const maxRepetition = layers.filter(isListRepDefLayer).length;
 
   const maxDefinition = maxDefinitionLevel(layers);
-  const items = Array.from(definitions, (definition): LancePrimitiveLevelItem => {
+  let rows = 0;
+  const items = Array.from({ length: levelCount }, (_, index): LancePrimitiveLevelItem => {
+    const repetition = repetitions?.[index] ?? maxRepetition;
+    const definition = definitions?.[index] ?? 0;
+    if (repetition > maxRepetition || (index === 0 && repetition !== maxRepetition)) {
+      throw new LanceError('CORRUPT_FILE', 'Constant page has an invalid repetition level');
+    }
+    if (repetition === maxRepetition) rows += 1;
     if (definition > maxDefinition) {
       throw new LanceError('CORRUPT_FILE', 'Constant definition level exceeds its structural layers');
     }
     const value = definition === 0
       ? scalar
       : layers[0] === 3 && definition === 1 ? null : undefined;
-    return { repetitionLevel: 0, definitionLevel: definition, value };
+    return { repetitionLevel: repetition, definitionLevel: definition, value };
   });
+  if (rows !== rowCount) {
+    throw new LanceError('CORRUPT_FILE', 'Constant page levels do not cover its rows');
+  }
   return { numRows: page.numRows, layers, items };
 }
 
 interface PlanarPrimitiveLayout {
   readonly structureKind: 'dense' | 'sparse';
   readonly layers: readonly LanceRepDefLayer[];
-  readonly sparseValidityLayers: readonly PlanarSparseValidityLayer[];
   readonly sparseStructuralLayers: readonly PlanarSparseStructuralLayer[];
   readonly valueKind: 1 | 2 | 3 | 4 | 5;
   readonly valueEncoding: Uint8Array;
@@ -3190,6 +3208,57 @@ function planarEncodingVariant(
   return { number: variants[0]!.number, value: asBytes(variants[0]!, label) };
 }
 
+function planarBitpackingWidths(bytes: Uint8Array, label: string): {
+  readonly bits: bigint | undefined;
+  readonly packedBits: bigint | undefined;
+  readonly hasBufferCompression: boolean;
+} {
+  let bits: bigint | undefined;
+  let packedBits: bigint | undefined;
+  let hasBufferCompression = false;
+  for (const field of readProtoFields(bytes)) {
+    if (field.number === 1) bits = asInteger(field, `${label} value width`);
+    else if (field.number === 2) hasBufferCompression = true;
+    else if (field.number === 3) {
+      if (field.wireType === 0) {
+        packedBits = asInteger(field, `${label} packed width`);
+      } else {
+        const values = planarEncodingVariant(asBytes(field, `${label} values`), `${label} values`);
+        if (values.number !== 1) {
+          throw new LanceError('UNSUPPORTED_FEATURE', `${label} packed values must use Flat encoding`);
+        }
+        for (const flatField of readProtoFields(values.value)) {
+          if (flatField.number === 1) packedBits = asInteger(flatField, `${label} packed width`);
+          else if (flatField.number === 2) hasBufferCompression = true;
+        }
+      }
+    }
+  }
+  return { bits, packedBits, hasBufferCompression };
+}
+
+function planarByteStreamSplitWidth(bytes: Uint8Array, label: string): bigint | undefined {
+  let bits: bigint | undefined;
+  for (const field of readProtoFields(bytes)) {
+    if (field.number !== 1) continue;
+    if (field.wireType === 0) {
+      bits = asInteger(field, `${label} width`);
+    } else {
+      const values = planarEncodingVariant(asBytes(field, `${label} values`), `${label} values`);
+      if (values.number !== 1) {
+        throw new LanceError('UNSUPPORTED_FEATURE', `${label} values must use Flat encoding`);
+      }
+      for (const flatField of readProtoFields(values.value)) {
+        if (flatField.number === 1) bits = asInteger(flatField, `${label} width`);
+        else if (flatField.number === 2) {
+          throw new LanceError('UNSUPPORTED_FEATURE', `${label} Flat values cannot use buffer compression`);
+        }
+      }
+    }
+  }
+  return bits;
+}
+
 interface PlanarIndexedValuesLayout {
   readonly indicesEncoding: Uint8Array;
   readonly itemsCompression: Uint8Array;
@@ -3222,13 +3291,13 @@ type PlanarSparseStructuralLayer =
 function parsePlanarSparseValidityLayer(bytes: Uint8Array): PlanarSparseValidityLayer {
   let meaning: bigint | undefined;
   let positionsEncoding: Uint8Array | undefined;
-  let numPositions: bigint | undefined;
+  let numPositions = 0n;
   for (const field of readProtoFields(bytes)) {
     if (field.number === 1) meaning = asInteger(field, 'sparse validity meaning');
     else if (field.number === 2) positionsEncoding = asBytes(field, 'sparse validity positions');
     else if (field.number === 3) numPositions = asInteger(field, 'sparse validity position count');
   }
-  if ((meaning !== 1n && meaning !== 2n) || positionsEncoding === undefined || numPositions === undefined) {
+  if ((meaning !== 1n && meaning !== 2n) || positionsEncoding === undefined) {
     throw new LanceError('CORRUPT_FILE', 'Sparse validity descriptor is incomplete or invalid');
   }
   return { meaning: Number(meaning) as 1 | 2, positionsEncoding, numPositions };
@@ -3248,7 +3317,6 @@ function parsePlanarPrimitiveLayout(bytes: Uint8Array): PlanarPrimitiveLayout {
     throw new LanceError('CORRUPT_FILE', 'Planar structural plane must contain exactly one codec');
   }
   const layers: LanceRepDefLayer[] = [];
-  const sparseValidityLayers: PlanarSparseValidityLayer[] = [];
   const sparseStructuralLayers: PlanarSparseStructuralLayer[] = [];
   if (structureCodecs[0]!.number === 1) {
     for (const field of readProtoFields(asBytes(structureCodecs[0]!, 'dense structural plane'))) {
@@ -3277,12 +3345,11 @@ function parsePlanarPrimitiveLayout(bytes: Uint8Array): PlanarPrimitiveLayout {
       const value = asBytes(variant, 'sparse structural layer payload');
       if (variant.number === 1) {
         const validity = parsePlanarSparseValidityLayer(value);
-        sparseValidityLayers.push(validity);
         sparseStructuralLayers.push({ kind: 'validity', validity });
       } else if (variant.number === 2) {
-        let numChildSlots: bigint | undefined;
+        let numChildSlots = 0n;
         let nonEmptyPositions: Uint8Array | undefined;
-        let numNonEmptyPositions: bigint | undefined;
+        let numNonEmptyPositions = 0n;
         let counts: Uint8Array | undefined;
         let validity: PlanarSparseValidityLayer | undefined;
         for (const field of readProtoFields(value)) {
@@ -3294,8 +3361,7 @@ function parsePlanarPrimitiveLayout(bytes: Uint8Array): PlanarPrimitiveLayout {
             validity = parsePlanarSparseValidityLayer(asBytes(field, 'sparse list validity'));
           }
         }
-        if (numChildSlots === undefined || nonEmptyPositions === undefined ||
-          numNonEmptyPositions === undefined || counts === undefined) {
+        if (nonEmptyPositions === undefined || counts === undefined) {
           throw new LanceError('CORRUPT_FILE', 'Sparse List descriptor is incomplete');
         }
         sparseStructuralLayers.push({
@@ -3335,11 +3401,24 @@ function parsePlanarPrimitiveLayout(bytes: Uint8Array): PlanarPrimitiveLayout {
   return {
     structureKind: structureCodecs[0]!.number === 1 ? 'dense' : 'sparse',
     layers,
-    sparseValidityLayers,
     sparseStructuralLayers,
     valueKind: valueCodecs[0]!.number,
     valueEncoding: asBytes(valueCodecs[0]!, 'planar primitive value encoding'),
   };
+}
+
+export function lancePageLogicalRowCount(page: LancePageMetadata): bigint {
+  if (page.encoding.layout !== 'planar' || page.encoding.layoutPayload === undefined) return page.numRows;
+  const layout = parsePlanarPrimitiveLayout(page.encoding.layoutPayload);
+  if (layout.structureKind !== 'sparse') return page.numRows;
+  const scale = layout.sparseStructuralLayers.reduce(
+    (product, layer) => layer.kind === 'fixed_size_list' ? product * layer.dimension : product,
+    1n,
+  );
+  if (scale <= 0n || page.numRows % scale !== 0n) {
+    throw new LanceError('CORRUPT_FILE', 'Sparse FixedSizeList dimensions do not divide the page row count');
+  }
+  return page.numRows / scale;
 }
 
 function parsePlanarValueFixedSizeListCompression(
@@ -3509,26 +3588,38 @@ function parsePlanarChunkedValuesLayout(
   let compression: Uint8Array | undefined;
   let levels: Uint8Array | undefined;
   let dictionaryBytes: Uint8Array | undefined;
-  let numBuffers: bigint | undefined;
-  let numItems: bigint | undefined;
+  let fourth: bigint | undefined;
+  let fifth: bigint | undefined;
+  let sixth: bigint | undefined;
   for (const field of readProtoFields(bytes)) {
     if (field.number === 1) compression = asBytes(field, 'planar Chunked compression');
     else if (field.number === 2) levels = asBytes(field, 'planar Chunked levels');
     else if (field.number === 3) dictionaryBytes = asBytes(field, 'planar Chunked dictionary');
-    else if (field.number === 5) numBuffers = asInteger(field, 'planar Chunked buffer count');
-    else if (field.number === 6) numItems = asInteger(field, 'planar Chunked item count');
+    else if (field.number === 4) fourth = asInteger(field, 'planar Chunked count');
+    else if (field.number === 5) fifth = asInteger(field, 'planar Chunked count');
+    else if (field.number === 6) sixth = asInteger(field, 'planar Chunked item count');
   }
-  if (compression === undefined || numBuffers === undefined || numItems === undefined ||
-    numBuffers > BigInt(Number.MAX_SAFE_INTEGER)) {
+  const nestedDictionary = dictionaryBytes !== undefined && readProtoFields(dictionaryBytes)
+    .some((field) => field.number === 2 && field.wireType === 0);
+  const olderLayout = sixth !== undefined || (dictionaryBytes !== undefined && !nestedDictionary) ||
+    (structureKind === 'sparse' && fourth === undefined);
+  const numBuffers = olderLayout ? fifth ?? 0n : fourth ?? 0n;
+  const numItems = olderLayout ? sixth ?? 0n : fifth ?? 0n;
+  if (compression === undefined || numBuffers > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new LanceError('CORRUPT_FILE', 'Planar Chunked descriptor is incomplete');
   }
   let dictionary: PlanarChunkedValuesLayout['dictionary'];
   if (dictionaryBytes !== undefined) {
     let dictionaryCompression: Uint8Array | undefined;
     let dictionaryItemCount: bigint | undefined;
-    for (const field of readProtoFields(dictionaryBytes)) {
-      if (field.number === 1) dictionaryCompression = asBytes(field, 'planar Chunked dictionary compression');
-      else if (field.number === 2) dictionaryItemCount = asInteger(field, 'planar Chunked dictionary item count');
+    if (nestedDictionary) {
+      for (const field of readProtoFields(dictionaryBytes)) {
+        if (field.number === 1) dictionaryCompression = asBytes(field, 'planar Chunked dictionary compression');
+        else if (field.number === 2) dictionaryItemCount = asInteger(field, 'planar Chunked dictionary item count');
+      }
+    } else {
+      dictionaryCompression = dictionaryBytes;
+      dictionaryItemCount = fourth;
     }
     if (dictionaryCompression === undefined || dictionaryItemCount === undefined || dictionaryItemCount === 0n) {
       throw new LanceError('CORRUPT_FILE', 'Planar Chunked dictionary descriptor is incomplete or empty');
@@ -3580,9 +3671,6 @@ function parsePlanarChunkedValuesLayout(
       (repetitionIndexDepth === 0n && repetitionIndexEncoding !== undefined) ||
       (repetitionIndexDepth > 0n && repetitionEncoding === undefined)) {
     throw new LanceError('CORRUPT_FILE', 'Planar Chunked repetition index metadata is inconsistent');
-  }
-  if (structureKind === 'sparse' && numItems !== 0n) {
-    throw new LanceError('CORRUPT_FILE', 'Sparse Planar Chunked item count must be zero');
   }
 
   const valueLogicalType = dictionary === undefined ? logicalType : 'uint32';
@@ -3657,9 +3745,11 @@ function parsePlanarChunkedValuesLayout(
       if (symbolTable === undefined || variableEncoding.byteLength === 0) {
         throw new LanceError('CORRUPT_FILE', 'Planar Chunked FSST descriptor is incomplete');
       }
-      if (planarEncodingVariant(variableEncoding, 'planar Chunked FSST values').number !== 2) {
+      const variable = planarEncodingVariant(variableEncoding, 'planar Chunked FSST values');
+      if (variable.number !== 2) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Planar Chunked FSST values must use Variable encoding');
       }
+      variableEncoding = variable.value;
       fsstTable = parseFsstSymbolTable(symbolTable);
     } else if (!isVariableWidthType(valueLogicalType)) {
       throw new LanceError('CORRUPT_FILE', 'Planar Chunked Variable values do not match a fixed-width scalar');
@@ -3680,7 +3770,7 @@ function parsePlanarChunkedValuesLayout(
       }
       expectedBuffers = 1;
     } else {
-      expectedBuffers = 2;
+      expectedBuffers = genericUnsignedBlockBufferCount(offsetEncoding) + 1;
     }
     valueKind = 'variable';
   } else if (valueVariant.number === 9) {
@@ -3689,7 +3779,19 @@ function parsePlanarChunkedValuesLayout(
     }
     let bits: bigint | undefined;
     for (const field of readProtoFields(valueVariant.value)) {
-      if (field.number === 1) bits = asInteger(field, 'planar Chunked ByteStreamSplit width');
+      if (field.number !== 1) continue;
+      if (field.wireType === 0) {
+        bits = asInteger(field, 'planar Chunked ByteStreamSplit width');
+      } else {
+        const child = planarEncodingVariant(asBytes(field, 'planar Chunked ByteStreamSplit values'),
+          'planar Chunked ByteStreamSplit values');
+        if (child.number !== 1) {
+          throw new LanceError('UNSUPPORTED_FEATURE', 'Planar ByteStreamSplit values must use Flat encoding');
+        }
+        bits = flatCompression(child.value, primitiveBitWidth(valueLogicalType)) === undefined
+          ? BigInt(primitiveBitWidth(valueLogicalType))
+          : undefined;
+      }
     }
     const expectedBits = primitiveBitWidth(valueLogicalType);
     if (bits !== BigInt(expectedBits) || (bits !== 16n && bits !== 32n && bits !== 64n)) {
@@ -3719,14 +3821,11 @@ function parsePlanarChunkedValuesLayout(
     if (isVariableWidthType(valueLogicalType)) {
       throw new LanceError('CORRUPT_FILE', 'Planar Chunked OutOfLineBitpacking does not match a variable-width scalar');
     }
-    let bits: bigint | undefined;
-    let packed: bigint | undefined;
-    for (const field of readProtoFields(valueVariant.value)) {
-      if (field.number === 1) bits = asInteger(field, 'planar Chunked OutOfLineBitpacking width');
-      else if (field.number === 3) packed = asInteger(field, 'planar Chunked packed width');
-    }
+    const { bits, packedBits: packed, hasBufferCompression } = planarBitpackingWidths(
+      valueVariant.value, 'Planar Chunked OutOfLineBitpacking',
+    );
     const expectedBits = primitiveBitWidth(valueLogicalType);
-    if (bits !== BigInt(expectedBits) || packed === undefined || packed > bits ||
+    if (bits !== BigInt(expectedBits) || hasBufferCompression || packed === undefined || packed > bits ||
       ![8, 16, 32, 64, 128].includes(expectedBits)) {
       throw new LanceError('CORRUPT_FILE', 'Planar Chunked OutOfLineBitpacking descriptor is invalid for its scalar type');
     }
@@ -3843,7 +3942,9 @@ function parsePlanarChunkedValuesLayout(
       } else if (root.number !== 1) {
         throw new LanceError('UNSUPPORTED_FEATURE', `${label} must use Flat or General(Flat) encoding`);
       }
-      const flat = planarEncodingVariant(flatEncoding, `${label} Flat values`);
+      const flat = root.number === 1
+        ? root
+        : planarEncodingVariant(flatEncoding, `${label} Flat values`);
       if (flat.number !== 1) {
         throw new LanceError('UNSUPPORTED_FEATURE', `${label} General values must use Flat encoding`);
       }
@@ -4346,14 +4447,10 @@ async function decodePlanarChunkedVariableBytes(
   if (offsetsBlock.values.length !== Number(chunkItems + 1n)) {
     throw new LanceError('CORRUPT_FILE', 'Planar Chunked offset count does not match its item count');
   }
-  if (offsetsBlock.buffersConsumed === 0) {
-    if (valueBuffers[0]!.byteLength !== 0) {
-      throw new LanceError('CORRUPT_FILE', 'Planar Chunked metadata-only offsets require an empty offset buffer');
-    }
-  } else if (offsetsBlock.buffersConsumed !== 1) {
+  if (offsetsBlock.buffersConsumed > 1 || valueBuffers.length !== offsetsBlock.buffersConsumed + 1) {
     throw new LanceError('CORRUPT_FILE', 'Planar Chunked offset codec consumed an invalid buffer count');
   }
-  const valueBytes = valueBuffers[1]!;
+  const valueBytes = valueBuffers[offsetsBlock.buffersConsumed]!;
   const maxOffset = layout.offsetBits === 32 ? 0x7fff_ffffn : 0x7fff_ffff_ffff_ffffn;
   const offsets: number[] = [];
   let previous = 0n;
@@ -5207,15 +5304,16 @@ function decodePlanarFixedSizeListZippedRow(
       if (field.number === 1) bits = asInteger(field, 'planar Zipped FixedSizeList Flat width');
       else if (field.number === 2) hasDataCompression = true;
     }
-    const expectedBits = logicalType === 'bool' ? 1 : primitiveBitWidth(logicalType);
-    const expectedBytes = logicalType === 'bool'
+    const expandedBoolean = allowInlineBitpacking && logicalType === 'bool' && bits === 8n;
+    const expectedBits = expandedBoolean ? 8 : logicalType === 'bool' ? 1 : primitiveBitWidth(logicalType);
+    const expectedBytes = logicalType === 'bool' && !expandedBoolean
       ? Math.ceil(leafCount / 8)
       : leafCount * primitiveByteWidth(logicalType);
     if (bits !== BigInt(expectedBits) || hasDataCompression || !Number.isSafeInteger(expectedBytes) ||
       leafBytes.byteLength !== expectedBytes) {
       throw new LanceError('CORRUPT_FILE', 'Planar Zipped FixedSizeList Flat values do not match their shape');
     }
-    scalarValues = logicalType === 'bool'
+    scalarValues = logicalType === 'bool' && !expandedBoolean
       ? Array.from({ length: leafCount }, (_, index) =>
         (leafBytes[Math.floor(index / 8)]! & (1 << (index % 8))) !== 0)
       : Array.from({ length: leafCount }, (_, index) =>
@@ -5231,14 +5329,11 @@ function decodePlanarFixedSizeListZippedRow(
     );
     scalarValues = Array.from({ length: leafCount }, () => scalar);
   } else if (variant.number === 4) {
-    let bits: bigint | undefined;
-    let packedBits: bigint | undefined;
-    for (const field of readProtoFields(variant.value)) {
-      if (field.number === 1) bits = asInteger(field, 'planar Zipped FixedSizeList packed width');
-      else if (field.number === 3) packedBits = asInteger(field, 'planar Zipped FixedSizeList compressed width');
-    }
+    const { bits, packedBits, hasBufferCompression } = planarBitpackingWidths(
+      variant.value, 'Planar Zipped FixedSizeList bitpacking',
+    );
     const expectedBits = primitiveBitWidth(logicalType);
-    if (bits !== BigInt(expectedBits) || packedBits === undefined || packedBits > bits ||
+    if (bits !== BigInt(expectedBits) || hasBufferCompression || packedBits === undefined || packedBits > bits ||
       ![8, 16, 32, 64, 128].includes(expectedBits)) {
       throw new LanceError('CORRUPT_FILE', 'Planar Zipped FixedSizeList bitpacking descriptor is invalid');
     }
@@ -5282,10 +5377,7 @@ function decodePlanarFixedSizeListZippedRow(
       leafCount,
     );
   } else if (variant.number === 9) {
-    let bits: bigint | undefined;
-    for (const field of readProtoFields(variant.value)) {
-      if (field.number === 1) bits = asInteger(field, 'Planar Zipped FixedSizeList ByteStreamSplit width');
-    }
+    const bits = planarByteStreamSplitWidth(variant.value, 'Planar Zipped FixedSizeList ByteStreamSplit');
     const expectedBits = primitiveBitWidth(logicalType);
     if (bits !== BigInt(expectedBits) || ![16, 32, 64].includes(expectedBits)) {
       throw new LanceError('CORRUPT_FILE', 'Planar Zipped FixedSizeList ByteStreamSplit descriptor is invalid');
@@ -5528,15 +5620,12 @@ async function decodePlanarChunkedScalarValues(
   }
   const repetitionCompression = layout.repetitionEncoding === undefined
     ? undefined
-    : flatCompressionLayout(layout.repetitionEncoding, 16);
+    : miniBlockLevelCompressionLayout(layout.repetitionEncoding, 16);
   const definitionCompression = layout.definitionEncoding === undefined
     ? undefined
-    : flatCompressionLayout(layout.definitionEncoding, 16);
-  if (repetitionCompression?.buffer !== undefined) {
-    throw new LanceError('UNSUPPORTED_FEATURE', 'Planar Chunked repetition levels cannot use direct buffer compression');
-  }
-  if (definitionCompression?.buffer !== undefined) {
-    throw new LanceError('UNSUPPORTED_FEATURE', 'Planar Chunked definition levels cannot use direct buffer compression');
+    : miniBlockLevelCompressionLayout(layout.definitionEncoding, 16);
+  if (repetitionCompression?.buffer !== undefined || definitionCompression?.buffer !== undefined) {
+    throw new LanceError('UNSUPPORTED_FEATURE', 'Planar Chunked levels cannot use direct buffer compression');
   }
   let maxRepetition = 0;
   let maxDefinition = 0;
@@ -5634,12 +5723,11 @@ async function decodePlanarChunkedScalarValues(
       if (repetitionEnd > chunk.byteLength) {
         throw new LanceError('CORRUPT_FILE', 'Planar Chunked repetition buffer extends past its block');
       }
-      const expectedRepetitionBytes = Number(levelCount * 2n);
-      const decoded = await decodeFlatBuffer(
+      const decoded = await decodeMiniBlockLevelBuffer(
         reader,
         chunk.subarray(dataOffset, repetitionEnd),
         repetitionCompression!,
-        expectedRepetitionBytes,
+        levelCount,
       );
       const levels = readLevelBuffer(decoded, 0, decoded.byteLength);
       for (let index = 0; index < levels.length; index += 1) {
@@ -5653,12 +5741,11 @@ async function decodePlanarChunkedScalarValues(
       if (definitionEnd > chunk.byteLength) {
         throw new LanceError('CORRUPT_FILE', 'Planar Chunked definition buffer extends past its block');
       }
-      const expectedDefinitionBytes = Number(levelCount * 2n);
-      const decoded = await decodeFlatBuffer(
+      const decoded = await decodeMiniBlockLevelBuffer(
         reader,
         chunk.subarray(dataOffset, definitionEnd),
         definitionCompression!,
-        expectedDefinitionBytes,
+        levelCount,
       );
       const levels = readLevelBuffer(decoded, 0, decoded.byteLength);
       for (let index = 0; index < levels.length; index += 1) {
@@ -5808,10 +5895,6 @@ async function validatePlanarChunkedRepetitionIndex(
     const levels = chunkRepetitions[chunkIndex]!;
     const ends = entries[chunkIndex * stride]!;
     const partial = entries[chunkIndex * stride + 1]!;
-    if (layout.repetitionIndexEncoding !== undefined &&
-        (ends > 0xffffn || partial > 0xffffn)) {
-      throw new LanceError('CORRUPT_FILE', 'Planar repetition index count exceeds its chunk level range');
-    }
     const preamble = chunkIndex > 0 && entries[(chunkIndex - 1) * stride + 1]! > 0n;
     const nextLevels = chunkRepetitions[chunkIndex + 1];
     const continues = nextLevels !== undefined && nextLevels.length > 0 && nextLevels[0] !== maxRepetition;
@@ -5830,12 +5913,6 @@ async function validatePlanarChunkedRepetitionIndex(
       throw new LanceError('CORRUPT_FILE', 'Packed Planar repetition index counts exceed 16-bit capacity');
     }
     rowsStarted += BigInt(topLevelStarts);
-    for (let depthIndex = 2; depthIndex < stride; depthIndex += 1) {
-      if (layout.repetitionIndexEncoding !== undefined &&
-          entries[chunkIndex * stride + depthIndex]! > 0xffffn) {
-        throw new LanceError('CORRUPT_FILE', 'Planar repetition index entry exceeds its chunk level range');
-      }
-    }
   }
   if (rowsStarted !== pageRowCount) {
     throw new LanceError('CORRUPT_FILE', 'Planar repetition index does not cover the page row count');
@@ -5905,10 +5982,10 @@ async function decodePlanarSparseStructure(
   buffers: readonly Uint8Array[],
   valueBufferCount: number,
 ): Promise<DecodedPlanarSparseStructure> {
-  let fixedSizeProduct = 1n;
-  for (const descriptor of descriptors) {
-    if (descriptor.kind === 'fixed_size_list') fixedSizeProduct *= descriptor.dimension;
-  }
+  const fixedSizeProduct = descriptors.reduce(
+    (scale, descriptor) => descriptor.kind === 'fixed_size_list' ? scale * descriptor.dimension : scale,
+    1n,
+  );
   if (fixedSizeProduct <= 0n || pageRowCount % fixedSizeProduct !== 0n) {
     throw new LanceError('CORRUPT_FILE', 'Sparse FixedSizeList dimensions do not divide the page row count');
   }
@@ -6094,6 +6171,7 @@ function validatePlanarFixedSizeListDimensions(
   logicalType: string,
   structureLayers: readonly LanceSparseStructurePageLayer[],
   valueLayers: readonly PlanarValueFixedSizeListLayer[],
+  allowAbsentValues = false,
 ): readonly number[] {
   const expected: number[] = [];
   let current = logicalType;
@@ -6106,6 +6184,11 @@ function validatePlanarFixedSizeListDimensions(
     .filter((layer): layer is Extract<LanceSparseStructurePageLayer, { readonly kind: 'fixed_size_list' }> =>
       layer.kind === 'fixed_size_list')
     .map((layer) => layer.dimension);
+  // A None plane has no value codec to carry masked FixedSizeList dimensions.
+  if (allowAbsentValues && valueLayers.length === 0 && structural.length <= expected.length &&
+      structural.every((dimension, index) => dimension === expected[index])) {
+    return expected.slice(structural.length);
+  }
   const actual = [...structural, ...valueLayers.map((layer) => layer.dimension)];
   if (actual.length !== expected.length || actual.some((dimension, index) => dimension !== expected[index])) {
     throw new LanceError('CORRUPT_FILE', 'Planar FixedSizeList descriptors do not match the schema dimensions');
@@ -6218,6 +6301,7 @@ async function decodeSparsePlanarStructuredPage(
     logicalType,
     decodedStructure.structure.layers,
     valueFixedSizeListLayers,
+    layout.valueKind === 4 && decodedStructure.materializedTerminalPositions.length === 0,
   );
   const terminalCount = decodedStructure.structure.terminalDomainSize;
   const materializedPositions = decodedStructure.materializedTerminalPositions;
@@ -6225,17 +6309,25 @@ async function decodeSparsePlanarStructuredPage(
   const terminalValues = new Array<LancePrimitiveValue | LanceFixedSizeListValue>(terminalCount).fill(null);
 
   if (chunkedLayout !== undefined) {
+    const storedCount = chunkedLayout.numItems === 0n ? BigInt(terminalCount) : chunkedLayout.numItems;
+    if (chunkedLayout.numItems !== 0n &&
+        (storedCount !== materializedCount || storedCount >= BigInt(terminalCount))) {
+      throw new LanceError('CORRUPT_FILE', 'Sparse Planar Chunked item count does not match its materialized slots');
+    }
     const decoded = await decodePlanarChunkedScalarValues(
       reader,
       chunkedLayout,
       scalarType,
-      BigInt(terminalCount),
+      storedCount,
       buffers.slice(0, valueBufferCount),
     );
-    if (decoded.values.length !== terminalCount || decoded.definitions !== undefined) {
+    if (BigInt(decoded.values.length) !== storedCount || decoded.definitions !== undefined) {
       throw new LanceError('CORRUPT_FILE', 'Sparse Planar Chunked values do not match the terminal slot domain');
     }
-    for (const position of materializedPositions) terminalValues[position] = decoded.values[position]!;
+    for (let index = 0; index < materializedPositions.length; index += 1) {
+      const position = materializedPositions[index]!;
+      terminalValues[position] = decoded.values[chunkedLayout.numItems === 0n ? position : index]!;
+    }
   } else if (layout.valueKind === 2) {
     if (zippedItems !== materializedCount || zippedVisibleItems !== materializedCount) {
       throw new LanceError('CORRUPT_FILE', 'Sparse planar zipped counts do not match materialized leaf slots');
@@ -6303,6 +6395,14 @@ async function decodeSparsePlanarStructuredPage(
             scalarType,
             zippedCompression!,
           ));
+      } else if (isVariableWidthType(scalarType) && zippedBits !== 0) {
+        decodedValues = decodePlanarFixedLengthVariableItems(
+          zippedEncoding!,
+          scalarType,
+          BigInt(zippedBits),
+          materializedCount,
+          buffers[0]!,
+        );
       } else if (zippedBits === 0) {
         if (materializedCount === 0n) {
           throw new LanceError('CORRUPT_FILE', 'Sparse planar per-value Constant requires materialized values');
@@ -6384,6 +6484,10 @@ async function decodeSparsePlanarStructuredPage(
       indexedLayout.itemCount,
       buffers.slice(indexBufferCount, indexBufferCount + 2),
     );
+    const maxOffset = variableOffsetBits(scalarType) === 32
+      ? 0x7fff_ffffn
+      : 0x7fff_ffff_ffff_ffffn;
+    let totalValueBytes = 0n;
     for (let index = 0; index < decodedIndices.values.length; index += 1) {
       const itemIndex = decodedIndices.values[index]!;
       if (itemIndex >= indexedLayout.itemCount) {
@@ -6391,6 +6495,12 @@ async function decodeSparsePlanarStructuredPage(
       }
       if (!materializedTerminalPositionSet.has(index)) continue;
       const value = itemValues[Number(itemIndex)]!;
+      totalValueBytes += BigInt(typeof value === 'string'
+        ? new TextEncoder().encode(value).byteLength
+        : (value as Uint8Array).byteLength);
+      if (totalValueBytes > maxOffset) {
+        throw new LanceError('CORRUPT_FILE', 'Planar Indexed values exceed the Arrow offset limit');
+      }
       terminalValues[index] = value instanceof Uint8Array ? value.slice() : value;
     }
   } else if (layout.valueKind === 3) {
@@ -6430,356 +6540,18 @@ async function decodeSparsePlanarPrimitivePage(
   logicalType: string,
   layout: PlanarPrimitiveLayout,
 ): Promise<LancePrimitiveLevelPage> {
-  if (page.numRows > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new LanceError('UNSUPPORTED_FEATURE', 'Sparse planar page has too many rows for this runtime');
+  const decoded = await decodeSparsePlanarStructuredPage(
+    reader,
+    columnIndex,
+    pageIndex,
+    page,
+    logicalType,
+    layout,
+  );
+  if (layout.sparseStructuralLayers.length === 0 && !logicalType.startsWith('fixed_size_list:')) {
+    return { numRows: decoded.numRows, layers: decoded.layers, items: decoded.items };
   }
-  if (layout.sparseStructuralLayers.length > 0 || logicalType.startsWith('fixed_size_list:')) {
-    return decodeSparsePlanarStructuredPage(
-      reader,
-      columnIndex,
-      pageIndex,
-      page,
-      logicalType,
-      layout,
-    );
-  }
-  const rowCount = safePlanarSparseDomainSize(page.numRows, 'row');
-  let valueBufferCount = 0;
-  let scalar: LancePrimitiveValue | undefined;
-  let valueBits: number | undefined;
-  let valueOffsetBits: number | undefined;
-  let valueEncoding: Uint8Array | undefined;
-  let valueZipCompression: PlanarZippedCompressionLayout | undefined;
-  let numItems: bigint | undefined;
-  let numVisibleItems: bigint | undefined;
-  let chunkedLayout: PlanarChunkedValuesLayout | undefined;
-  let indexedLayout: PlanarIndexedValuesLayout | undefined;
-
-  if (layout.valueKind === 1) {
-    chunkedLayout = parsePlanarChunkedValuesLayout(layout.valueEncoding, logicalType, 'sparse');
-    if (chunkedLayout.dictionary?.fixedSizeListLayers.length) {
-      throw new LanceError('CORRUPT_FILE', 'Sparse scalar Chunked dictionary items cannot be FixedSizeList values');
-    }
-    valueBufferCount = 2 + (chunkedLayout.dictionary === undefined ? 0 : 1);
-  } else if (layout.valueKind === 2) {
-    let levelsPresent = false;
-    for (const field of readProtoFields(layout.valueEncoding)) {
-      if (field.number === 1) valueEncoding = asBytes(field, 'sparse planar zipped compression');
-      else if (field.number === 2) levelsPresent = true;
-      else if (field.number === 3) valueBits = Number(asInteger(field, 'sparse planar value width'));
-      else if (field.number === 4) valueOffsetBits = Number(asInteger(field, 'sparse planar offset width'));
-      else if (field.number === 5) numItems = asInteger(field, 'sparse planar item count');
-      else if (field.number === 6) numVisibleItems = asInteger(field, 'sparse planar visible item count');
-    }
-    if (levelsPresent || valueEncoding === undefined ||
-      (valueBits === undefined) === (valueOffsetBits === undefined) ||
-      numItems === undefined || numVisibleItems === undefined) {
-      throw new LanceError('CORRUPT_FILE', 'Sparse planar zipped descriptor is incomplete or dense');
-    }
-    valueZipCompression = parsePlanarZippedCompression(
-      valueEncoding,
-      'sparse planar zipped compression',
-      logicalType,
-    );
-    if (valueZipCompression.fixedSizeListLayers.length > 0) {
-      throw new LanceError('CORRUPT_FILE', 'Sparse scalar Zipped values cannot contain FixedSizeList value layers');
-    }
-    valueBufferCount = valueOffsetBits === undefined ? 1 : 2;
-  } else if (layout.valueKind === 3) {
-    if (isVariableWidthType(logicalType)) {
-      throw new LanceError('CORRUPT_FILE', 'Sparse planar Constant values must use a fixed-width scalar type');
-    }
-    let scalarBytes: Uint8Array | undefined;
-    for (const field of readProtoFields(layout.valueEncoding)) {
-      if (field.number === 1) scalarBytes = asBytes(field, 'sparse planar constant scalar');
-    }
-    if (scalarBytes === undefined) {
-      throw new LanceError('CORRUPT_FILE', 'Sparse planar Constant has no scalar value');
-    }
-    scalar = decodePlanarScalar(scalarBytes, logicalType);
-  } else if (layout.valueKind === 5) {
-    indexedLayout = parsePlanarIndexedValuesLayout(layout.valueEncoding, logicalType);
-  }
-
-  const buffers = await reader.readPageBuffers(columnIndex, pageIndex);
-  if (buffers.length < valueBufferCount) {
-    throw new LanceError('CORRUPT_FILE', 'Sparse planar value buffer is missing');
-  }
-  let bufferOffset = valueBufferCount;
-  let sparseIndices: readonly bigint[] | undefined;
-  let indexedItemValues: readonly LancePrimitiveValue[] | undefined;
-  let chunkedRowValues: readonly (LancePrimitiveValue | LanceFixedSizeListValue)[] | undefined;
-  if (chunkedLayout !== undefined) {
-    chunkedRowValues = (await decodePlanarChunkedScalarValues(
-      reader,
-      chunkedLayout,
-      logicalType,
-      page.numRows,
-      buffers.slice(0, valueBufferCount),
-    )).values;
-    bufferOffset = valueBufferCount;
-  }
-  if (indexedLayout !== undefined) {
-    const decodedIndices = await decodeLanceGenericUnsignedBlock(
-      reader,
-      indexedLayout.indicesEncoding,
-      page.numRows,
-      32,
-      buffers.slice(bufferOffset),
-    );
-    if (decodedIndices.values.length !== rowCount) {
-      throw new LanceError('CORRUPT_FILE', 'Planar Indexed index count does not match the terminal slot count');
-    }
-    sparseIndices = decodedIndices.values;
-    let indexBufferCount = decodedIndices.buffersConsumed;
-    if (indexBufferCount === 0) {
-      const emptyIndicesBuffer = buffers[bufferOffset];
-      if (emptyIndicesBuffer === undefined || emptyIndicesBuffer.byteLength !== 0) {
-        throw new LanceError('CORRUPT_FILE', 'Planar Indexed metadata-only indices require an empty buffer slot');
-      }
-      indexBufferCount = 1;
-    }
-    bufferOffset += indexBufferCount;
-    if (bufferOffset + 2 > buffers.length) {
-      throw new LanceError('CORRUPT_FILE', 'Planar Indexed item data or byte index is missing');
-    }
-    indexedItemValues = await decodePlanarVariableItems(
-      reader,
-      logicalType,
-      indexedLayout.itemsCompression,
-      indexedLayout.bitsPerOffset,
-      indexedLayout.itemCount,
-      buffers.slice(bufferOffset, bufferOffset + 2),
-    );
-    bufferOffset += 2;
-  }
-  const validityMasks: boolean[][] = [];
-  for (const layer of layout.sparseValidityLayers) {
-    if (layer.numPositions > page.numRows) {
-      throw new LanceError('CORRUPT_FILE', 'Sparse validity position count exceeds its row domain');
-    }
-    const decoded = await decodeLanceGenericUnsignedBlock(
-      reader,
-      layer.positionsEncoding,
-      layer.numPositions,
-      64,
-      buffers.slice(bufferOffset),
-    );
-    bufferOffset += decoded.buffersConsumed;
-    const valid = new Array<boolean>(rowCount).fill(layer.meaning === 1);
-    let previous = -1n;
-    for (const position of decoded.values) {
-      if (position <= previous || position >= page.numRows) {
-        throw new LanceError('CORRUPT_FILE', 'Sparse validity positions must be strictly increasing and within the row domain');
-      }
-      valid[Number(position)] = layer.meaning === 2;
-      previous = position;
-    }
-    validityMasks.push(valid);
-  }
-  if (bufferOffset !== buffers.length) {
-    throw new LanceError('CORRUPT_FILE', 'Sparse planar page has extra value or structural buffers');
-  }
-
-  const materialized = new Array<boolean>(rowCount).fill(true);
-  for (const valid of validityMasks) {
-    for (let row = 0; row < rowCount; row += 1) materialized[row] = materialized[row]! && valid[row]!;
-  }
-  const materializedRows = materialized.reduce<number[]>((rows, valid, row) => {
-    if (valid) rows.push(row);
-    return rows;
-  }, []);
-  const materializedCount = BigInt(materializedRows.length);
-
-  let zippedValues: readonly LancePrimitiveValue[] | undefined;
-  let indexedRowValues: readonly (LancePrimitiveValue | undefined)[] | undefined;
-  if (layout.valueKind === 1) {
-    if (chunkedRowValues === undefined || chunkedRowValues.length !== rowCount) {
-      throw new LanceError('CORRUPT_FILE', 'Sparse Planar Chunked values do not match their terminal slots');
-    }
-  } else if (layout.valueKind === 2) {
-    if (numItems !== materializedCount || numVisibleItems !== materializedCount) {
-      throw new LanceError('CORRUPT_FILE', 'Sparse planar zipped counts do not match the materialized slots');
-    }
-    const values: LancePrimitiveValue[] = [];
-    if (isVariableWidthType(logicalType)) {
-      if (valueZipCompression!.generalCompressions.length > 0 &&
-          planarHasRangeVariableOffset(valueZipCompression!.leafCompression)) {
-        if (valueBits !== undefined || valueOffsetBits !== variableOffsetBits(logicalType)) {
-          throw new LanceError('CORRUPT_FILE', 'Sparse Planar General Range values require matching variable-width frame addressing');
-        }
-        values.push(...await decodePlanarGeneralZippedItems(
-          reader,
-          logicalType,
-          valueZipCompression!,
-          valueOffsetBits,
-          materializedCount,
-          buffers.slice(0, 2),
-        ) as readonly LancePrimitiveValue[]);
-      } else if (valueBits !== undefined && valueBits > 0 && valueOffsetBits === undefined) {
-        if (valueBits > 0xffff_ffff || valueBits % 8 !== 0) {
-          throw new LanceError('CORRUPT_FILE', 'Sparse planar fixed-length Variable width is invalid');
-        }
-        values.push(...decodePlanarFixedLengthVariableItems(
-          valueEncoding!,
-          logicalType,
-          BigInt(valueBits),
-          materializedCount,
-          buffers[0]!,
-        ));
-      } else if (valueBits === 0 && valueOffsetBits === undefined) {
-        if (materializedCount === 0n) {
-          throw new LanceError('CORRUPT_FILE', 'Sparse planar per-value Constant requires materialized values');
-        }
-        const scalar = decodePlanarPerValueConstantScalar(valueEncoding!, logicalType, materializedCount);
-        if (buffers[0]!.byteLength !== 0) {
-          throw new LanceError('CORRUPT_FILE', 'Sparse planar zero-width values must have an empty value buffer');
-        }
-        for (let index = 0; index < materializedRows.length; index += 1) {
-          values.push(scalar instanceof Uint8Array ? scalar.slice() : scalar);
-        }
-      } else {
-        const expectedOffsetBits = variableOffsetBits(logicalType);
-        if (valueBits !== undefined || valueOffsetBits !== expectedOffsetBits) {
-          throw new LanceError('CORRUPT_FILE', 'Sparse planar offset width does not match the variable-width field');
-        }
-        validatePlanarVariableScalarEncoding(valueEncoding!, logicalType);
-        values.push(...await decodePlanarVariableItems(
-          reader,
-          logicalType,
-          valueEncoding!,
-          expectedOffsetBits,
-          materializedCount,
-          buffers.slice(0, 2),
-        ));
-      }
-    } else {
-      if (valueZipCompression!.generalCompressions.length > 0 && valueOffsetBits !== undefined) {
-        if (valueBits !== undefined || (valueOffsetBits !== 32 && valueOffsetBits !== 64)) {
-          throw new LanceError('CORRUPT_FILE', 'Sparse planar General values require 32-bit or 64-bit frame addressing');
-        }
-        values.push(...await decodePlanarGeneralZippedItems(
-          reader,
-          logicalType,
-          valueZipCompression!,
-          valueOffsetBits,
-          materializedCount,
-          buffers.slice(0, 2),
-        ) as readonly LancePrimitiveValue[]);
-      } else if (valueOffsetBits !== undefined) {
-        throw new LanceError('CORRUPT_FILE', 'Sparse planar fixed-width values use variable-width addressing');
-      } else if (valueBits === 0) {
-        if (materializedCount === 0n) {
-          throw new LanceError('CORRUPT_FILE', 'Sparse planar per-value Constant requires materialized values');
-        }
-        const scalar = decodePlanarPerValueConstantScalar(valueEncoding!, logicalType, materializedCount);
-        if (buffers[0]!.byteLength !== 0) {
-          throw new LanceError('CORRUPT_FILE', 'Sparse planar zero-width values must have an empty value buffer');
-        }
-        for (let index = 0; index < materializedRows.length; index += 1) {
-          values.push(scalar instanceof Uint8Array ? scalar.slice() : scalar);
-        }
-      } else {
-        const expectedBits = logicalType === 'bool' ? 8 : primitiveBitWidth(logicalType);
-        if (valueBits !== expectedBits || expectedBits % 8 !== 0) {
-          throw new LanceError('CORRUPT_FILE', 'Sparse planar zipped width does not match the primitive type');
-        }
-        const variants = readProtoFields(valueZipCompression!.leafCompression)
-          .filter((field) => field.number >= 1 && field.number <= 20);
-        if (variants.length !== 1 || variants[0]!.number !== 1) {
-          throw new LanceError('UNSUPPORTED_FEATURE', 'Sparse planar zipped values must use plain Flat encoding');
-        }
-        let flatBits: bigint | undefined;
-        let hasDataCompression = false;
-        for (const field of readProtoFields(asBytes(variants[0]!, 'sparse planar Flat encoding'))) {
-          if (field.number === 1) flatBits = asInteger(field, 'sparse planar Flat width');
-          else if (field.number === 2) hasDataCompression = true;
-        }
-        if (hasDataCompression) {
-          throw new LanceError('UNSUPPORTED_FEATURE', 'Sparse planar Flat buffer compression is not supported');
-        }
-        if (flatBits !== BigInt(expectedBits)) {
-          throw new LanceError('CORRUPT_FILE', 'Sparse planar Flat width does not match the primitive type');
-        }
-        const payload = buffers[0]!;
-        const valueWidth = expectedBits / 8;
-        const expectedLength = materializedCount * BigInt(valueWidth);
-        if (expectedLength > BigInt(Number.MAX_SAFE_INTEGER) ||
-          BigInt(payload.byteLength) !== expectedLength) {
-          throw new LanceError('CORRUPT_FILE', 'Sparse planar value buffer length does not match its materialized slots');
-        }
-        for (let index = 0; index < materializedRows.length; index += 1) {
-          const valueBytes = payload.subarray(index * valueWidth, (index + 1) * valueWidth);
-          values.push(logicalType === 'bool' ? valueBytes[0] !== 0 : decodeScalar(valueBytes, 0, logicalType));
-        }
-      }
-    }
-    zippedValues = values;
-  } else if (layout.valueKind === 5) {
-    if (indexedLayout === undefined || sparseIndices === undefined || indexedItemValues === undefined) {
-      throw new LanceError('CORRUPT_FILE', 'Planar Indexed value buffers are incomplete');
-    }
-    const rowValues = new Array<LancePrimitiveValue | undefined>(rowCount);
-    let totalValueBytes = 0n;
-    const maxOffset = variableOffsetBits(logicalType) === 32
-      ? 0x7fff_ffffn
-      : 0x7fff_ffff_ffff_ffffn;
-    for (let row = 0; row < rowCount; row += 1) {
-      const itemIndex = sparseIndices[row]!;
-      if (itemIndex >= indexedLayout.itemCount) {
-        throw new LanceError('CORRUPT_FILE', 'Planar Indexed index is outside the dictionary item table');
-      }
-      if (!materialized[row]) continue;
-      const value = indexedItemValues[Number(itemIndex)]!;
-      totalValueBytes += BigInt(typeof value === 'string'
-        ? new TextEncoder().encode(value).byteLength
-        : (value as Uint8Array).byteLength);
-      if (totalValueBytes > maxOffset) {
-        throw new LanceError('CORRUPT_FILE', 'Planar Indexed values exceed the Arrow offset limit');
-      }
-      rowValues[row] = value instanceof Uint8Array ? value.slice() : value;
-    }
-    indexedRowValues = rowValues;
-  } else if (layout.valueKind === 3) {
-    if (materializedCount === 0n) {
-      throw new LanceError('CORRUPT_FILE', 'Sparse planar Constant requires at least one materialized value');
-    }
-  } else if (materializedCount !== 0n) {
-    throw new LanceError('CORRUPT_FILE', 'Sparse planar None requires no materialized leaf values');
-  }
-
-  const definitionLayers = Array.from(
-    { length: layout.sparseValidityLayers.length },
-    () => 3 as const,
-  ).reverse();
-  const items: LancePrimitiveLevelItem[] = [];
-  let valueIndex = 0;
-  for (let row = 0; row < rowCount; row += 1) {
-    let definition = 0;
-    for (let layerIndex = 0; layerIndex < validityMasks.length; layerIndex += 1) {
-      if (!validityMasks[layerIndex]![row]!) {
-        definition = validityMasks.length - layerIndex;
-        break;
-      }
-    }
-    let value: LancePrimitiveLevelItem['value'];
-    if (materialized[row]) {
-      if (layout.valueKind === 1) {
-        value = chunkedRowValues![row]!;
-      } else if (layout.valueKind === 2) {
-        value = zippedValues![valueIndex]!;
-        valueIndex += 1;
-      } else if (layout.valueKind === 5) {
-        value = indexedRowValues![row]!;
-      } else {
-        value = scalar!;
-      }
-    } else {
-      value = definition === 1 && definitionLayers[0] === 3 ? null : undefined;
-    }
-    items.push({ repetitionLevel: 0, definitionLevel: definition, value });
-  }
-  return { numRows: page.numRows, layers: definitionLayers, items };
+  return decoded;
 }
 
 interface PlanarDenseZipEvent {
@@ -7160,7 +6932,11 @@ async function decodePlanarPrimitivePage(
         if (bitsPerOffset !== BigInt(expectedOffsetBits)) {
           throw new LanceError('CORRUPT_FILE', 'Planar zipped offset width does not match the variable-width field');
         }
-        validatePlanarVariableScalarEncoding(zippedValueEncoding, scalarType);
+        if (generalVariableRange) {
+          planarRangeVariableByteLength(compression, scalarType);
+        } else {
+          validatePlanarVariableScalarEncoding(zippedValueEncoding, scalarType);
+        }
         variableField = {
           name: 'value',
           logicalType: scalarType,
@@ -7192,6 +6968,14 @@ async function decodePlanarPrimitivePage(
       fixedValueBytes = Number(bitsPerValue / 8n);
       if (!Number.isSafeInteger(fixedValueBytes)) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Dense Planar Zipped value frame is too large for this runtime');
+      }
+      if (valueFixedSizeListLayers.length === 0) {
+        const leaf = planarEncodingVariant(zippedCompression.leafCompression, 'Dense Planar scalar encoding');
+        const expectedBits = primitiveByteWidth(scalarType) * 8;
+        if (leaf.number !== 1 || fixedValueBytes * 8 !== expectedBits ||
+          flatCompression(leaf.value, expectedBits) !== undefined) {
+          throw new LanceError('CORRUPT_FILE', 'Dense Planar scalar frame does not match its field type');
+        }
       }
     }
 
@@ -7274,7 +7058,9 @@ async function decodePlanarPrimitivePage(
         }
         const frame = data.subarray(valueOffset, frameEnd);
         const value = definition === 0
-          ? decodePlanarZippedFixedRow(frame, scalarType, zippedCompression)
+          ? valueFixedSizeListLayers.length === 0
+            ? decodePlanarScalar(frame, scalarType)
+            : decodePlanarZippedFixedRow(frame, scalarType, zippedCompression)
           : nullValue;
         return { nextOffset: frameEnd, value };
       },
@@ -7777,6 +7563,7 @@ interface FullZipPackedFixedSizeListLayout {
 interface FullZipValueLayout {
   readonly bitsPerValue: number;
   readonly numItems: bigint;
+  readonly layers: readonly LanceRepDefLayer[];
   readonly fixedSizeList: FullZipFixedSizeListEncoding | undefined;
 }
 
@@ -8000,7 +7787,7 @@ function fullZipValueLayout(bytes: Uint8Array): FullZipValueLayout {
   let numItems: bigint | undefined;
   let numVisibleItems: bigint | undefined;
   let valueCompression: Uint8Array | undefined;
-  let layers = 0;
+  const layers: bigint[] = [];
   for (const field of readProtoFields(bytes)) {
     if (field.number === 1) bitsRep = asInteger(field, 'full-zip repetition width');
     else if (field.number === 2) bitsDef = asInteger(field, 'full-zip definition width');
@@ -8010,9 +7797,14 @@ function fullZipValueLayout(bytes: Uint8Array): FullZipValueLayout {
     } else if (field.number === 5) numItems = asInteger(field, 'full-zip item count');
     else if (field.number === 6) numVisibleItems = asInteger(field, 'full-zip visible item count');
     else if (field.number === 7) valueCompression = asBytes(field, 'full-zip value encoding');
-    else if (field.number === 8) layers += 1;
+    else if (field.number === 8) layers.push(...(field.wireType === 2
+      ? readPackedVarints(asBytes(field, 'full-zip structural layers'))
+      : [asInteger(field, 'full-zip structural layer')]));
   }
-  if (bitsRep !== 0n || bitsDef !== 0n || layers !== 0) {
+  if (layers.some((layer) => layer < 1n || layer > 6n)) {
+    throw new LanceError('CORRUPT_FILE', 'Full-zip page has invalid structural layers');
+  }
+  if (bitsRep !== 0n || bitsDef !== 0n || layers.some((layer) => layer !== 1n)) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Nullable or nested full-zip pages need structural decoding');
   }
   if (numItems !== numVisibleItems) {
@@ -8044,7 +7836,12 @@ function fullZipValueLayout(bytes: Uint8Array): FullZipValueLayout {
   } else {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Full-zip value encoding is not flat or FixedSizeList');
   }
-  return { bitsPerValue: Number(bitsPerValue), numItems, fixedSizeList };
+  return {
+    bitsPerValue: Number(bitsPerValue),
+    numItems,
+    layers: layers.map((layer) => Number(layer) as LanceRepDefLayer),
+    fixedSizeList,
+  };
 }
 
 interface FullZipPerValueScalarLayout {
@@ -8127,7 +7924,9 @@ function fullZipGeneralScalarLayout(
     else if (field.number === 5) numItems = asInteger(field, 'full-zip item count');
     else if (field.number === 6) numVisibleItems = asInteger(field, 'full-zip visible item count');
     else if (field.number === 7) valueCompression = asBytes(field, 'full-zip value encoding');
-    else if (field.number === 8) layers.push(asInteger(field, 'full-zip structural layer'));
+    else if (field.number === 8) layers.push(...(field.wireType === 2
+      ? readPackedVarints(asBytes(field, 'full-zip structural layers'))
+      : [asInteger(field, 'full-zip structural layer')]));
   }
   if (valueCompression === undefined) {
     throw new LanceError('CORRUPT_FILE', 'FullZip page has no value encoding');
@@ -8333,7 +8132,7 @@ function planarRangeVariableByteLength(encoding: Uint8Array, logicalType: string
     throw new LanceError('CORRUPT_FILE', 'Fixed-length Variable values require Range offsets');
   }
   let offsetBits: bigint | undefined;
-  let start: bigint | undefined;
+  let start = 0n;
   let step: bigint | undefined;
   for (const field of readProtoFields(range.value)) {
     if (field.number === 1) offsetBits = asInteger(field, 'Planar fixed-length offset width');
@@ -8416,7 +8215,9 @@ function fullZipVariableScalarLayout(
     else if (field.number === 5) numItems = asInteger(field, 'full-zip item count');
     else if (field.number === 6) numVisibleItems = asInteger(field, 'full-zip visible item count');
     else if (field.number === 7) valueCompression = asBytes(field, 'full-zip value encoding');
-    else if (field.number === 8) layers.push(asInteger(field, 'full-zip structural layer'));
+    else if (field.number === 8) layers.push(...(field.wireType === 2
+      ? readPackedVarints(asBytes(field, 'full-zip structural layers'))
+      : [asInteger(field, 'full-zip structural layer')]));
   }
   if (valueCompression === undefined) {
     throw new LanceError('CORRUPT_FILE', 'FullZip page has no value encoding');
@@ -8459,7 +8260,7 @@ function fullZipVariableScalarLayout(
   };
 }
 
-function fullZipFlatRepeatedScalarLayout(
+function fullZipFlatScalarLayout(
   bytes: Uint8Array,
   logicalType: string,
 ): FullZipPerValueScalarLayout | undefined {
@@ -8480,21 +8281,28 @@ function fullZipFlatRepeatedScalarLayout(
     else if (field.number === 5) numItems = asInteger(field, 'full-zip item count');
     else if (field.number === 6) numVisibleItems = asInteger(field, 'full-zip visible item count');
     else if (field.number === 7) valueCompression = asBytes(field, 'full-zip value encoding');
-    else if (field.number === 8) layers.push(asInteger(field, 'full-zip structural layer'));
+    else if (field.number === 8) layers.push(...(field.wireType === 2
+      ? readPackedVarints(asBytes(field, 'full-zip structural layers'))
+      : [asInteger(field, 'full-zip structural layer')]));
   }
-  if (valueCompression === undefined || encodingVariant(valueCompression, 'FullZip fixed value encoding').number !== 1) {
-    return undefined;
-  }
-  if (layers.length === 0 || layers.some((layer) => layer < 1n || layer > 6n)) {
+  if (valueCompression === undefined) return undefined;
+  const variant = encodingVariant(valueCompression, 'FullZip fixed value encoding');
+  const fixedSizeList = logicalType.startsWith('fixed_size_list:');
+  if (variant.number !== 1 && !(fixedSizeList && variant.number === 11)) return undefined;
+  if (layers.some((layer) => layer < 1n || layer > 6n)) {
     throw new LanceError('CORRUPT_FILE', 'FullZip fixed scalar page has invalid structural layers');
   }
   const typedLayers = layers.map((layer) => Number(layer) as LanceRepDefLayer);
   const maxRepetition = typedLayers.filter(isListRepDefLayer).length;
-  if (maxRepetition === 0) return undefined;
-  const expectedRepetitionBits = Math.ceil(Math.log2(maxRepetition + 1));
   const maxDefinition = maxDefinitionLevel(typedLayers);
+  if (maxRepetition === 0 && maxDefinition === 0) return undefined;
+  const expectedRepetitionBits = maxRepetition === 0 ? 0 : Math.ceil(Math.log2(maxRepetition + 1));
   const expectedDefinitionBits = maxDefinition === 0 ? 0 : Math.ceil(Math.log2(maxDefinition + 1));
-  const expectedValueBits = logicalType === 'bool' ? 8 : primitiveBitWidth(logicalType);
+  const expectedValueBits = fixedSizeList
+    ? fullZipPackedFixedSizeListLayout(
+      { name: 'value', logicalType, nullable: typedLayers[0] === 3 }, valueCompression,
+    ).rowBytes * 8
+    : logicalType === 'bool' ? 8 : primitiveBitWidth(logicalType);
   if (bitsRep !== BigInt(expectedRepetitionBits) || bitsDef !== BigInt(expectedDefinitionBits)) {
     throw new LanceError('CORRUPT_FILE', 'FullZip fixed repetition or definition width does not match its structural layers');
   }
@@ -8504,7 +8312,7 @@ function fullZipFlatRepeatedScalarLayout(
   if (numItems === undefined || numVisibleItems === undefined || numVisibleItems > numItems) {
     throw new LanceError('CORRUPT_FILE', 'FullZip fixed scalar item counts are inconsistent');
   }
-  flatCompression(encodingVariant(valueCompression, 'FullZip fixed value encoding').value, expectedValueBits);
+  if (!fixedSizeList) flatCompression(variant.value, expectedValueBits);
   return {
     bitsPerOffset: 32,
     bitsPerValue: expectedValueBits,
@@ -8526,6 +8334,99 @@ function fullZipControlWordBytes(bits: number): number {
   if (bits <= 16) return 2;
   if (bits <= 32) return 4;
   throw new LanceError('UNSUPPORTED_FEATURE', 'FullZip control word is wider than 32 bits');
+}
+
+function fixedPackedStructFieldEncoding(
+  field: LancePackedStructField,
+  depth: number,
+): VariablePackedStructFieldEncoding {
+  if (depth > 32 || field.nullable || isVariableWidthType(field.logicalType)) {
+    throw new LanceError('UNSUPPORTED_FEATURE', `Fixed PackedStruct field ${field.name} is not fixed-width`);
+  }
+  if (field.logicalType === 'struct') {
+    if (field.children === undefined || field.children.length === 0) {
+      throw new LanceError('CORRUPT_FILE', `Fixed PackedStruct field ${field.name} has no children`);
+    }
+    const children = field.children.map((child) => fixedPackedStructFieldEncoding(child, depth + 1));
+    const bits = children.reduce((sum, child) => sum + child.bits, 0);
+    if (!Number.isSafeInteger(bits) || bits > 0xffff_ffff) {
+      throw new LanceError('CORRUPT_FILE', 'Fixed PackedStruct row width exceeds uint32');
+    }
+    const valueEncoding = encodeProtoBytes(12, concatBytes([
+      ...children.map((child) => encodeProtoUint(1, BigInt(child.bits))),
+      encodeProtoBytes(2, encodeProtoBytes(1, encodeProtoUint(1, BigInt(bits)))),
+    ]));
+    return { kind: 'fixed', bits, valueEncoding, children };
+  }
+  if (field.logicalType.startsWith('fixed_size_list:')) {
+    const { dimensions, itemType } = fixedSizeListShape(field.logicalType);
+    if (isVariableWidthType(itemType)) {
+      throw new LanceError('UNSUPPORTED_FEATURE', `Fixed PackedStruct field ${field.name} has variable-width items`);
+    }
+    const validity = field.fixedSizeListItemNullability ?? dimensions.map(() => true);
+    if (validity.length !== dimensions.length) {
+      throw new LanceError('CORRUPT_FILE', `Fixed PackedStruct field ${field.name} has invalid item nullability`);
+    }
+    let items = 1;
+    let bytes = 0;
+    for (const [index, dimension] of dimensions.entries()) {
+      items *= dimension;
+      if (validity[index]) bytes += Math.ceil(items / 8);
+    }
+    const leafBits = itemType === 'null' ? 0 : primitiveBitWidth(itemType);
+    bytes += Math.ceil(items * leafBits / 8);
+    const bits = bytes * 8;
+    if (!Number.isSafeInteger(bits) || bits <= 0 || bits > 0xffff_ffff) {
+      throw new LanceError('CORRUPT_FILE', `Fixed PackedStruct field ${field.name} has an invalid width`);
+    }
+    let valueEncoding = itemType === 'null'
+      ? encodeProtoBytes(3, new Uint8Array(0))
+      : encodeProtoBytes(1, encodeProtoUint(1, BigInt(leafBits)));
+    for (let index = dimensions.length - 1; index >= 0; index -= 1) {
+      valueEncoding = encodeProtoBytes(11, concatBytes([
+        encodeProtoUint(1, BigInt(dimensions[index]!)),
+        encodeProtoBytes(2, valueEncoding),
+        ...(validity[index] ? [encodeProtoUint(3, 1n)] : []),
+      ]));
+    }
+    return { kind: 'fixed', bits, valueEncoding };
+  }
+  const bits = field.logicalType === 'bool' ? 8 : primitiveBitWidth(field.logicalType);
+  return { kind: 'fixed', bits, valueEncoding: encodeProtoBytes(1, encodeProtoUint(1, BigInt(bits))) };
+}
+
+function parseFullZipFixedPackedStructFields(
+  bytes: Uint8Array,
+  fields: readonly LancePackedStructField[],
+  depth: number,
+): readonly VariablePackedStructFieldEncoding[] {
+  const variant = encodingVariant(bytes, 'fixed PackedStruct encoding');
+  if (variant.number !== 12) throw new LanceError('CORRUPT_FILE', 'Expected fixed PackedStruct encoding');
+  const widths: bigint[] = [];
+  let values: Uint8Array | undefined;
+  for (const detail of readProtoFields(variant.value)) {
+    if (detail.number === 1) {
+      if (detail.wireType === 0) widths.push(asInteger(detail, 'PackedStruct field width'));
+      else if (detail.wireType === 2) widths.push(...readPackedVarints(asBytes(detail, 'PackedStruct field widths')));
+      else throw new LanceError('CORRUPT_FILE', 'PackedStruct field width has an invalid wire type');
+    } else if (detail.number === 2) values = asBytes(detail, 'PackedStruct values');
+  }
+  if (values === undefined || widths.length !== fields.length || widths.length === 0 ||
+      widths.some((width) => width <= 0n || width > 0xffff_ffffn || width % 8n !== 0n)) {
+    throw new LanceError('CORRUPT_FILE', 'PackedStruct fixed field widths are invalid');
+  }
+  const total = widths.reduce((sum, width) => sum + width, 0n);
+  const flat = encodingVariant(values, 'PackedStruct values');
+  if (total > 0xffff_ffffn || flat.number !== 1 || flatCompression(flat.value, Number(total)) !== undefined) {
+    throw new LanceError('CORRUPT_FILE', 'PackedStruct values must use matching uncompressed Flat encoding');
+  }
+  return fields.map((field, index) => {
+    const descriptor = fixedPackedStructFieldEncoding(field, depth + 1);
+    if (BigInt(descriptor.bits) !== widths[index]) {
+      throw new LanceError('CORRUPT_FILE', `PackedStruct width does not match field ${field.name}`);
+    }
+    return descriptor;
+  });
 }
 
 function parseFullZipVariablePackedStructFields(
@@ -8572,13 +8473,21 @@ function parseFullZipVariablePackedStructFields(
     const field = schemaFields[index]!;
     const encoding = fields[index]!;
     if (field.logicalType !== 'struct') continue;
+    const nestedVariant = encodingVariant(encoding.valueEncoding, 'nested PackedStruct encoding');
     if (field.children === undefined || field.children.length === 0 ||
-        encodingVariant(encoding.valueEncoding, 'nested VariablePackedStruct encoding').number !== 13) {
+        (nestedVariant.number !== 13 && (nestedVariant.number !== 12 || encoding.kind !== 'fixed'))) {
       throw new LanceError('UNSUPPORTED_FEATURE', `Nested PackedStruct field ${field.name} requires VariablePackedStruct encoding`);
+    }
+    const children = nestedVariant.number === 12
+      ? parseFullZipFixedPackedStructFields(encoding.valueEncoding, field.children, depth + 1)
+      : parseFullZipVariablePackedStructFields(encoding.valueEncoding, field.children, depth + 1);
+    if (encoding.kind === 'fixed' && (children.some((child) => child.kind !== 'fixed') ||
+        children.reduce((sum, child) => sum + child.bits, 0) !== encoding.bits)) {
+      throw new LanceError('CORRUPT_FILE', `Nested PackedStruct width does not match field ${field.name}`);
     }
     fields[index] = {
       ...encoding,
-      children: parseFullZipVariablePackedStructFields(encoding.valueEncoding, field.children, depth + 1),
+      children,
     };
   }
   return fields;
@@ -8603,7 +8512,9 @@ function fullZipVariablePackedStructLayout(
     else if (field.number === 5) numItems = asInteger(field, 'full-zip item count');
     else if (field.number === 6) numVisibleItems = asInteger(field, 'full-zip visible item count');
     else if (field.number === 7) valueCompression = asBytes(field, 'full-zip value encoding');
-    else if (field.number === 8) layers.push(asInteger(field, 'full-zip structural layer'));
+    else if (field.number === 8) layers.push(...(field.wireType === 2
+      ? readPackedVarints(asBytes(field, 'full-zip structural layers'))
+      : [asInteger(field, 'full-zip structural layer')]));
   }
   if (layers.length === 0 || layers.some((layer) => layer < 1n || layer > 6n)) {
     throw new LanceError('CORRUPT_FILE', 'PackedStruct FullZip page has invalid structural layers');
@@ -8614,7 +8525,9 @@ function fullZipVariablePackedStructLayout(
       if (isListRepDefLayer(expected)) {
         const actualNullableList = layer === 4n || layer === 6n;
         const schemaNullableList = expected === 4 || expected === 6;
-        return !isListRepDefLayer(layer) || (!schemaNullableList && actualNullableList);
+        // A null Struct can mask a required List in a FullZip page.
+        const hasNullableStructAncestor = expectedStructuralLayers.slice(index + 1).includes(3);
+        return !isListRepDefLayer(layer) || (!schemaNullableList && actualNullableList && !hasNullableStructAncestor);
       }
       const actualNullableValue = layer === 3n;
       return (layer !== 1n && layer !== 3n) || (expected === 1 && actualNullableValue);
@@ -8628,16 +8541,11 @@ function fullZipVariablePackedStructLayout(
     throw new LanceError('CORRUPT_FILE', 'PackedStruct FullZip repetition width does not match its structural layers');
   }
   let maxDefinition = 0;
-  let maxVisibleDefinition = 0;
-  let foundListLayer = false;
   for (const layer of layers) {
     const levelWidth = definitionLevelsForLayer(Number(layer) as LanceRepDefLayer);
     maxDefinition += levelWidth;
-    if (!foundListLayer) {
-      maxVisibleDefinition += levelWidth;
-      if (isListRepDefLayer(layer)) foundListLayer = true;
-    }
   }
+  const maxVisibleDefinition = maxVisibleDefinitionLevel(layers.map((layer) => Number(layer) as LanceRepDefLayer));
   const expectedDefinitionBits = maxDefinition === 0 ? 0 : Math.ceil(Math.log2(maxDefinition + 1));
   if (bitsDef !== BigInt(expectedDefinitionBits)) {
     throw new LanceError('CORRUPT_FILE', 'PackedStruct FullZip definition width does not match its row layer');
@@ -8729,7 +8637,7 @@ async function decodeVariablePackedField(
       : undefined;
     const scheme = parseLanceBufferCompression(compression, 'Packed field General encoding');
     let expectedLength: number | undefined;
-    if (descriptor.kind === 'fixed' && innerVariant.number !== 10) {
+    if ((descriptor.kind === 'fixed' || fixedSizeListRowBytes !== undefined) && innerVariant.number !== 10) {
       expectedLength = fixedSizeListRowBytes ?? primitiveByteWidth(field.logicalType);
     }
     const decoded = await reader.decompressBuffer(scheme, encoded, expectedLength);
@@ -8915,12 +8823,20 @@ async function decodeFullZipPerValueScalarPage(
   if (layout.numItems > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'FullZip page has too many items for this runtime');
   }
-  if (page.buffers.length !== 2) {
+  const fixedRowBytes = kind === 'flat' && layout.maxRepetition === 0
+    ? fullZipControlWordBytes(layout.definitionBits) + layout.bitsPerValue! / 8
+    : undefined;
+  if (page.buffers.length !== 2 && !(page.buffers.length === 1 && fixedRowBytes !== undefined)) {
     throw new LanceError('CORRUPT_FILE', 'FullZip scalar page requires data and row-offset buffers');
   }
   const buffers = await reader.readPageBuffers(columnIndex, pageIndex);
   const data = buffers[0]!;
-  const rowOffsets = decodeFullZipOffsets(buffers[1]!, page.numRows, data.byteLength);
+  const rowOffsets = page.buffers.length === 2
+    ? decodeFullZipOffsets(buffers[1]!, page.numRows, data.byteLength)
+    : undefined;
+  if (rowOffsets === undefined && BigInt(data.byteLength) !== page.numRows * BigInt(fixedRowBytes!)) {
+    throw new LanceError('CORRUPT_FILE', 'FullZip scalar data length does not match its row count');
+  }
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const prefixBytes = kind === 'flat' ? 0 : layout.bitsPerOffset / 8;
   const controlWordBytes = fullZipControlWordBytes(layout.repetitionBits + layout.definitionBits);
@@ -8957,10 +8873,10 @@ async function decodeFullZipPerValueScalarPage(
   let itemCount = 0n;
   let visibleCount = 0n;
   for (let row = 0; row < Number(page.numRows); row += 1) {
-    if (BigInt(offset) !== rowOffsets[row]) {
+    if (rowOffsets !== undefined && BigInt(offset) !== rowOffsets[row]) {
       throw new LanceError('CORRUPT_FILE', 'FullZip row offset does not match a value boundary');
     }
-    const rowEnd = Number(rowOffsets[row + 1]);
+    const rowEnd = rowOffsets === undefined ? (row + 1) * fixedRowBytes! : Number(rowOffsets[row + 1]);
     let rowHasItem = false;
     while (offset < rowEnd) {
       if (offset + controlWordBytes > rowEnd) {
@@ -8987,12 +8903,23 @@ async function decodeFullZipPerValueScalarPage(
       let value: LancePrimitiveValue | LanceFixedSizeListValue | undefined;
       if (definition > 0) {
         value = visible && layout.layers[0] === 3 && definition === 1 ? null : undefined;
+        if (visible && kind === 'flat') {
+          const valueBytes = layout.bitsPerValue! / 8;
+          if (offset + valueBytes > rowEnd) {
+            throw new LanceError('CORRUPT_FILE', 'FullZip fixed placeholder is truncated');
+          }
+          offset += valueBytes;
+        }
       } else if (kind === 'flat') {
         const valueBytes = layout.bitsPerValue! / 8;
         if (offset + valueBytes > rowEnd) {
           throw new LanceError('CORRUPT_FILE', 'FullZip fixed value is truncated');
         }
-        value = decodeScalar(data, offset, logicalType);
+        value = logicalType.startsWith('fixed_size_list:')
+          ? decodeFullZipPackedFixedSizeListValue(field, {
+            kind: 'fixed', bits: layout.bitsPerValue!, valueEncoding: layout.valueEncoding,
+          }, data.subarray(offset, offset + valueBytes))
+          : decodeScalar(data, offset, logicalType);
         offset += valueBytes;
       } else {
         if (offset + prefixBytes > rowEnd) {
@@ -9088,17 +9015,18 @@ async function decodeFullZipVariablePackedStructPage(
       const children = encoding.children ?? [];
       const childHasVariable = children.some((child) => child.kind === 'variable');
       const childFixedBits = children.reduce((total, child) => total + (child.kind === 'fixed' ? child.bits : 0), 0);
-      if (field.children === undefined || children.length !== field.children.length || valueVariant.number !== 13 ||
+      if (field.children === undefined || children.length !== field.children.length ||
+          (valueVariant.number !== 13 && valueVariant.number !== 12) ||
           (encoding.kind === 'fixed' && (childHasVariable || childFixedBits !== encoding.bits)) ||
           (encoding.kind === 'variable' && (!childHasVariable || (encoding.bits !== 32 && encoding.bits !== 64)))) {
         throw new LanceError('CORRUPT_FILE', `Nested PackedStruct layout does not match field ${field.name}`);
       }
     } else if (isFixedSizeList) {
-      if (encoding.kind !== 'fixed') {
-        throw new LanceError('UNSUPPORTED_FEATURE', `PackedStruct FixedSizeList field ${field.name} requires a fixed-width value layout`);
-      }
       const valueLayout = fullZipPackedFixedSizeListLayout(field, encoding.valueEncoding);
-      if (encoding.bits !== valueLayout.rowBytes * 8) {
+      if (encoding.kind === 'variable' && (!hasGeneralWrapper || (encoding.bits !== 32 && encoding.bits !== 64))) {
+        throw new LanceError('CORRUPT_FILE', `PackedStruct FixedSizeList field ${field.name} has an invalid variable layout`);
+      }
+      if (encoding.kind === 'fixed' && encoding.bits !== valueLayout.rowBytes * 8) {
         throw new LanceError('CORRUPT_FILE', `PackedStruct FixedSizeList width does not match field ${field.name}`);
       }
     } else if (!hasGeneralWrapper && isVariable !== (encoding.kind === 'variable')) {
@@ -9236,24 +9164,20 @@ function planarPackedStructFixedSizeListRowBytes(
       if (field.number === 1) bits = asInteger(field, `${label} Flat width`);
       else if (field.number === 2) hasDataCompression = true;
     }
-    if (bits !== BigInt(valueBits) || hasDataCompression) {
+    const expandedBoolean = logicalType === 'bool' && bits === 8n;
+    if ((!expandedBoolean && bits !== BigInt(valueBits)) || hasDataCompression) {
       throw new LanceError('CORRUPT_FILE', `${label} Flat descriptor does not match its leaf type`);
     }
-    leafBytes = logicalType === 'bool'
+    leafBytes = logicalType === 'bool' && !expandedBoolean
       ? (itemCount + 7n) / 8n
       : itemCount * BigInt(widthBytes);
   } else if (leaf.number === 3) {
     decodePlanarConstantScalar(leaf.value, logicalType, label);
     leafBytes = 0n;
   } else if (leaf.number === 4) {
-    let bits: bigint | undefined;
-    let packedBits: bigint | undefined;
-    let hasBufferCompression = false;
-    for (const field of readProtoFields(leaf.value)) {
-      if (field.number === 1) bits = asInteger(field, `${label} OutOfLineBitpacking width`);
-      else if (field.number === 2) hasBufferCompression = true;
-      else if (field.number === 3) packedBits = asInteger(field, `${label} OutOfLineBitpacking packed width`);
-    }
+    const { bits, packedBits, hasBufferCompression } = planarBitpackingWidths(
+      leaf.value, `${label} OutOfLineBitpacking`,
+    );
     if (bits !== BigInt(valueBits) || packedBits === undefined || packedBits > bits! ||
         hasBufferCompression || ![8, 16, 32, 64, 128].includes(valueBits)) {
       throw new LanceError('CORRUPT_FILE', `${label} OutOfLineBitpacking descriptor is invalid`);
@@ -9323,10 +9247,7 @@ function planarPackedStructFixedSizeListRowBytes(
     }
     leafBytes = leafFrameBytes;
   } else if (leaf.number === 9) {
-    let bits: bigint | undefined;
-    for (const field of readProtoFields(leaf.value)) {
-      if (field.number === 1) bits = asInteger(field, `${label} ByteStreamSplit width`);
-    }
+    const bits = planarByteStreamSplitWidth(leaf.value, `${label} ByteStreamSplit`);
     if (bits !== BigInt(valueBits) || ![16, 32, 64].includes(valueBits)) {
       throw new LanceError('CORRUPT_FILE', `${label} ByteStreamSplit descriptor is invalid`);
     }
@@ -9360,6 +9281,61 @@ function parsePlanarPackedStructEncoding(
     throw new LanceError('CORRUPT_FILE', 'Planar VariablePackedStruct is too deeply nested');
   }
   const variant = planarEncodingVariant(bytes, 'Planar PackedStruct value encoding');
+  if (variant.number === 12) {
+    const widths: bigint[] = [];
+    let values: Uint8Array | undefined;
+    for (const detail of readProtoFields(variant.value)) {
+      if (detail.number === 1) {
+        if (detail.wireType === 0) widths.push(asInteger(detail, 'PackedStruct field width'));
+        else if (detail.wireType === 2) widths.push(...readPackedVarints(asBytes(detail, 'PackedStruct field widths')));
+        else throw new LanceError('CORRUPT_FILE', 'PackedStruct field width has an invalid wire type');
+      } else if (detail.number === 2) {
+        values = asBytes(detail, 'PackedStruct values');
+      }
+    }
+    if (widths.length === 0 || widths.length !== fields.length || values === undefined ||
+        widths.some((width) => width === 0n || width > 0xffff_ffffn || width % 8n !== 0n)) {
+      throw new LanceError('CORRUPT_FILE', 'PackedStruct fixed field widths are invalid');
+    }
+    const total = widths.reduce((sum, width) => sum + width, 0n);
+    const flat = planarEncodingVariant(values, 'PackedStruct values');
+    if (total > 0xffff_ffffn || flat.number !== 1 || flatCompression(flat.value, Number(total)) !== undefined) {
+      throw new LanceError('CORRUPT_FILE', 'PackedStruct values must use matching uncompressed Flat encoding');
+    }
+    const descriptors = fields.map((field, index) => {
+      if (field.logicalType === 'struct' || isVariableWidthType(field.logicalType) || field.logicalType === 'null') {
+        throw new LanceError('UNSUPPORTED_FEATURE', `Fixed PackedStruct field ${field.name} requires a fixed-width leaf`);
+      }
+      const shape = field.logicalType.startsWith('fixed_size_list:')
+        ? fixedSizeListShape(field.logicalType)
+        : undefined;
+      const scalarType = shape?.itemType ?? field.logicalType;
+      if (scalarType === 'null' || isVariableWidthType(scalarType)) {
+        throw new LanceError('UNSUPPORTED_FEATURE', `Fixed PackedStruct field ${field.name} requires fixed-width items`);
+      }
+      const scalarBits = scalarType === 'bool' && shape === undefined ? 8 : primitiveBitWidth(scalarType);
+      const expectedBits = shape === undefined
+        ? scalarBits
+        : Math.ceil(shape.dimensions.reduce((count, dimension) => count * dimension, 1) * scalarBits / 8) * 8;
+      if (!Number.isSafeInteger(expectedBits) || widths[index] !== BigInt(expectedBits)) {
+        throw new LanceError('CORRUPT_FILE', `PackedStruct width does not match field ${field.name}`);
+      }
+      let encoding = encodeProtoBytes(1, encodeProtoUint(1, BigInt(scalarBits)));
+      if (shape !== undefined) {
+        for (let layer = shape.dimensions.length - 1; layer >= 0; layer -= 1) {
+          encoding = encodeProtoBytes(11, concatBytes([
+            encodeProtoUint(1, BigInt(shape.dimensions[layer]!)),
+            encodeProtoBytes(2, encoding),
+          ]));
+        }
+      }
+      return encodeProtoBytes(1, concatBytes([
+        encodeProtoBytes(1, encoding),
+        encodeProtoUint(2, widths[index]!),
+      ]));
+    });
+    return parsePlanarPackedStructEncoding(encodeProtoBytes(13, concatBytes(descriptors)), fields, depth + 1);
+  }
   if (variant.number !== 13) {
     throw new LanceError('CORRUPT_FILE', 'Planar PackedStruct values must use VariablePackedStruct encoding');
   }
@@ -9415,8 +9391,7 @@ function parsePlanarPackedStructEncoding(
             encoding.bits !== nested.fixedBitsPerValue) {
           throw new LanceError('CORRUPT_FILE', `Nested PackedStruct fixed width does not match field ${field.name}`);
         }
-      } else if ((encoding.bits !== 32 && encoding.bits !== 64) ||
-          !nested.fields.some((child) => child.kind === 'variable')) {
+      } else if (encoding.bits !== 32 && encoding.bits !== 64) {
         throw new LanceError('CORRUPT_FILE', `Nested PackedStruct variable width does not match field ${field.name}`);
       }
       encodings[index] = { ...encoding, children: nested.fields };
@@ -9676,24 +9651,52 @@ function validatePlanarPackedStructSparseStructure(
 ): void {
   const validityLayers = structure.layers.filter((layer) => layer.kind === 'validity');
   const expectedValidityLayers = nullableLayers.filter(Boolean).length;
-  if (validityLayers.length > expectedValidityLayers) {
-    throw new LanceError('CORRUPT_FILE', 'Sparse PackedStruct validity layers do not match the schema path');
+  if (expectedStructuralLayers === undefined) {
+    if (validityLayers.filter((layer) => layer.valid.some((valid) => !valid)).length > expectedValidityLayers) {
+      throw new LanceError('CORRUPT_FILE', 'Sparse PackedStruct validity layers do not match the schema path');
+    }
+    return;
   }
-  if (expectedStructuralLayers === undefined) return;
 
   let actualIndex = 0;
-  for (const expected of [...expectedStructuralLayers].reverse()) {
-    if (expected === 1) continue;
+  const skipAllValidLayers = (): void => {
+    while (structure.layers[actualIndex]?.kind === 'validity') {
+      const layer = structure.layers[actualIndex]!;
+      if (layer.kind !== 'validity' || layer.valid.some((valid) => !valid)) break;
+      actualIndex += 1;
+    }
+  };
+  const expectedLayers = [...expectedStructuralLayers].reverse();
+  for (const [expectedIndex, expected] of expectedLayers.entries()) {
     const actual = structure.layers[actualIndex];
-    if (expected === 3) {
-      if (actual?.kind === 'validity') actualIndex += 1;
+    if (expected === 1) {
+      if (actual?.kind === 'validity' && actual.valid.every(Boolean)) actualIndex += 1;
+    } else if (expected === 3) {
+      let required = 1;
+      for (const following of expectedLayers.slice(expectedIndex + 1)) {
+        if (following === 2 || following === 4 || following === 5 || following === 6) break;
+        if (following === 3) required += 1;
+      }
+      let available = 0;
+      while (structure.layers[actualIndex + available]?.kind === 'validity') available += 1;
+      while (available > required) {
+        const extra = structure.layers[actualIndex]!;
+        if (extra.kind !== 'validity' || extra.valid.some((valid) => !valid)) break;
+        actualIndex += 1;
+        available -= 1;
+      }
+      if (structure.layers[actualIndex]?.kind === 'validity') actualIndex += 1;
     } else if (expected === 2 || expected === 4) {
-      if (actual?.kind !== 'list' || (expected === 2 && actual.valid.some((valid) => !valid))) {
+      skipAllValidLayers();
+      const list = structure.layers[actualIndex];
+      if (list?.kind !== 'list' || (expected === 2 && list.valid.some((valid) => !valid))) {
         throw new LanceError('CORRUPT_FILE', 'Sparse PackedStruct List layers do not match the schema path');
       }
       actualIndex += 1;
     } else if (expected === 5 || expected === 6) {
-      if (actual?.kind !== 'fixed_size_list' || (expected === 5 && actual.valid.some((valid) => !valid))) {
+      skipAllValidLayers();
+      const fixed = structure.layers[actualIndex];
+      if (fixed?.kind !== 'fixed_size_list' || (expected === 5 && fixed.valid.some((valid) => !valid))) {
         throw new LanceError('CORRUPT_FILE', 'Sparse PackedStruct FixedSizeList layers do not match the schema path');
       }
       actualIndex += 1;
@@ -9701,6 +9704,7 @@ function validatePlanarPackedStructSparseStructure(
       throw new LanceError('CORRUPT_FILE', 'Sparse PackedStruct schema path has an unknown structural layer');
     }
   }
+  skipAllValidLayers();
   if (actualIndex !== structure.layers.length) {
     throw new LanceError('CORRUPT_FILE', 'Sparse PackedStruct structure has extra schema layers');
   }
@@ -9778,7 +9782,7 @@ async function decodePlanarPackedStructPage(
       throw new LanceError('CORRUPT_FILE', 'Planar PackedStruct fixed width does not match its child fields');
     }
   } else if ((bitsPerOffset !== 32n && bitsPerOffset !== 64n) ||
-      !packed.fields.some((field) => field.kind === 'variable')) {
+      planarEncodingVariant(compression, 'Planar PackedStruct compression').number !== 13) {
     throw new LanceError('CORRUPT_FILE', 'Planar PackedStruct variable row width is invalid');
   }
 
@@ -10319,14 +10323,14 @@ async function decodeLegacyBinaryEncoding(
   }
   let indicesEncoding: Uint8Array | undefined;
   let bytesEncoding: Uint8Array | undefined;
-  let nullAdjustment: bigint | undefined;
+  let nullAdjustment = 0n;
   for (const field of readProtoFields(encoding)) {
     if (field.number === 1) indicesEncoding = asBytes(field, 'legacy binary indices');
     else if (field.number === 2) bytesEncoding = asBytes(field, 'legacy binary bytes');
     else if (field.number === 3) nullAdjustment = asInteger(field, 'legacy binary null adjustment');
   }
-  if (indicesEncoding === undefined || bytesEncoding === undefined || nullAdjustment === undefined) {
-    throw new LanceError('CORRUPT_FILE', 'Legacy binary encoding is missing indices, bytes, or null adjustment');
+  if (indicesEncoding === undefined || bytesEncoding === undefined) {
+    throw new LanceError('CORRUPT_FILE', 'Legacy binary encoding is missing indices or bytes');
   }
   const rowCount = legacyRowCount(numRows);
   if (rowCount > 0 && nullAdjustment === 0n) {
@@ -10698,12 +10702,6 @@ async function decodeLegacyBitpackedEncoding(
     if (valueBytes.byteLength !== expectedLength) {
       throw new LanceError('CORRUPT_FILE', 'Legacy bitpacked buffer length does not match its row count');
     }
-    if (bitsPerValue === 0) {
-      for (let row = 0; row < rowCount; row += 1) {
-        output[row] = legacyPackedScalar(0n, logicalType, 1, false);
-      }
-      return output;
-    }
     for (let row = 0; row < rowCount; row += 1) {
       const value = readLegacyPackedValue(valueBytes, row * bitsPerValue, bitsPerValue);
       output[row] = legacyPackedScalar(value, logicalType, bitsPerValue, signed);
@@ -11035,6 +11033,25 @@ interface LegacyPackedStructFixedSizeListLayout {
   readonly scalarWidth: number;
 }
 
+function legacyPackedStructChildEncoding(encoding: Uint8Array): Uint8Array {
+  let current = encoding;
+  for (let depth = 0; depth < 64; depth += 1) {
+    const variant = legacyArrayVariant(current);
+    if (variant.number !== 2) return current;
+    const nullable = readProtoFields(variant.value).filter((field) => field.number >= 1 && field.number <= 3);
+    if (nullable.length !== 1 || nullable[0]!.number !== 1) {
+      throw new LanceError('UNSUPPORTED_FEATURE', 'Legacy PackedStruct children must contain non-null values');
+    }
+    const values = readProtoFields(asBytes(nullable[0]!, 'legacy PackedStruct non-null encoding'))
+      .filter((field) => field.number === 1);
+    if (values.length !== 1) {
+      throw new LanceError('CORRUPT_FILE', 'Legacy PackedStruct non-null encoding has no values');
+    }
+    current = asBytes(values[0]!, 'legacy PackedStruct child values');
+  }
+  throw new LanceError('CORRUPT_FILE', 'Legacy PackedStruct child encoding is too deeply nested');
+}
+
 function legacyPackedStructFixedSizeListLayout(
   encoding: Uint8Array,
   logicalType: string,
@@ -11045,7 +11062,7 @@ function legacyPackedStructFixedSizeListLayout(
   let scalarOffset = 0;
   const layers: LegacyPackedStructFixedSizeListLayer[] = [];
   for (const expectedDimension of shape.dimensions) {
-    const variant = legacyArrayVariant(descriptor);
+    const variant = legacyArrayVariant(legacyPackedStructChildEncoding(descriptor));
     if (variant.number !== 3) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Legacy PackedStruct FixedSizeList children must use FixedSizeList encoding');
     }
@@ -11083,7 +11100,7 @@ function legacyPackedStructFixedSizeListLayout(
     throw new LanceError('UNSUPPORTED_FEATURE', 'Legacy PackedStruct requires fixed-width primitive children');
   }
   const scalarWidth = primitiveByteWidth(itemType);
-  const variant = legacyArrayVariant(descriptor);
+  const variant = legacyArrayVariant(legacyPackedStructChildEncoding(descriptor));
   if (variant.number !== 1) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Legacy PackedStruct primitive children must use Flat encoding');
   }
@@ -11135,7 +11152,7 @@ function legacyPackedStructChildByteWidth(
       { cause: error },
     );
   }
-  const variant = legacyArrayVariant(encoding);
+  const variant = legacyArrayVariant(legacyPackedStructChildEncoding(encoding));
   if (variant.number !== 1) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Legacy PackedStruct primitive children must use Flat encoding');
   }
@@ -11466,9 +11483,13 @@ async function decodeLegacyFixedSizeListEncoding(
     throw new LanceError('CORRUPT_FILE', 'Legacy FixedSizeList dimension does not match the schema');
   }
   const itemCount = numRows * dimension;
-  const items = await decodeLegacyArrayEncoding(
-    reader, columnIndex, pageIndex, itemsEncoding, expected.itemType, itemCount, depth + 1,
-  );
+  const items = expected.itemType.startsWith('fixed_size_list:')
+    ? await decodeLegacyFixedSizeListEncoding(
+      reader, columnIndex, pageIndex, itemsEncoding, expected.itemType, itemCount, depth + 1,
+    )
+    : await decodeLegacyArrayEncoding(
+      reader, columnIndex, pageIndex, itemsEncoding, expected.itemType, itemCount, depth + 1,
+    );
   if (BigInt(items.length) !== itemCount) {
     throw new LanceError('CORRUPT_FILE', 'Legacy FixedSizeList item count does not match its dimension');
   }
@@ -11607,6 +11628,24 @@ export async function decodeFixedSizeListPage(
       reader, columnIndex, pageIndex, page.encoding.layoutPayload, logicalType, page.numRows,
     );
   }
+  if (page.encoding.layout === 'constant') {
+    const layout = pageLayout(page);
+    if (layout.kind !== 2) {
+      throw new LanceError('CORRUPT_FILE', 'Constant FixedSizeList page has an inconsistent layout descriptor');
+    }
+    const hasInlineValue = readProtoFields(layout.value).some((field) => field.number === 6);
+    if (hasInlineValue || page.buffers.length === 1 || page.buffers.length === 3) {
+      throw new LanceError('UNSUPPORTED_FEATURE', 'Non-null Constant FixedSizeList values are not supported');
+    }
+    const decoded = await decodeConstantPageLevels(
+      reader, columnIndex, pageIndex, page, logicalType, layout.value,
+    );
+    if (decoded.layers.some(isListRepDefLayer) || !decoded.layers.includes(3) ||
+        BigInt(decoded.items.length) !== page.numRows) {
+      throw new LanceError('CORRUPT_FILE', 'Constant FixedSizeList page has invalid structural levels');
+    }
+    return decoded.items.map(() => null);
+  }
   if (page.encoding.layout !== 'mini-block') {
     if (page.encoding.layout !== 'full-zip') {
       throw new LanceError('UNSUPPORTED_FEATURE', `Stable FixedSizeList page layout ${page.encoding.layout} is not supported`);
@@ -11632,6 +11671,23 @@ export async function decodeFixedSizeListPage(
       return decoded.items.map((item) => {
         if (item.value === undefined || (item.value !== null && !Array.isArray(item.value))) {
           throw new LanceError('CORRUPT_FILE', 'FullZip General FixedSizeList page contains an invalid row');
+        }
+        return item.value as LanceFixedSizeListValue;
+      });
+    }
+    const structuralLayout = fullZipFlatScalarLayout(stableLayout.value, logicalType);
+    if (structuralLayout !== undefined) {
+      const decoded = await decodeFullZipPerValueScalarPage(
+        reader, columnIndex, pageIndex, page, logicalType, structuralLayout, 'flat',
+      );
+      if (structuralLayout.maxRepetition !== 0 || decoded.items.length !== Number(page.numRows)) {
+        throw new LanceError('CORRUPT_FILE', 'FullZip FixedSizeList values do not match the page rows');
+      }
+      return decoded.items.map((item) => {
+        // A null ancestor has no leaf value. Parent validity is decoded separately.
+        if (item.value === undefined && item.definitionLevel > 0) return null;
+        if (item.value === undefined || (item.value !== null && !Array.isArray(item.value))) {
+          throw new LanceError('CORRUPT_FILE', 'FullZip FixedSizeList page contains an invalid row');
         }
         return item.value as LanceFixedSizeListValue;
       });
@@ -11847,7 +11903,7 @@ async function* decodePage(
     for (const item of decoded.items) yield item.value === undefined ? null : item.value as LancePrimitiveValue;
     return;
   }
-  const repeatedFixedScalarLayout = fullZipFlatRepeatedScalarLayout(layout.value, valueType);
+  const repeatedFixedScalarLayout = fullZipFlatScalarLayout(layout.value, valueType);
   if (repeatedFixedScalarLayout !== undefined) {
     const decoded = await decodeFullZipPerValueScalarPage(
       reader,
@@ -11879,7 +11935,10 @@ async function* decodePage(
   const expectedLength = valueType === 'bool'
     ? (page.numRows + 7n) / 8n
     : page.numRows * BigInt(width!);
-  if (expectedLength !== BigInt(bytes.byteLength)) {
+  // Older writers could include a zero control byte before each fixed-width value.
+  const padded = page.numRows > 0n && valueLayout.bitsPerValue % 8 === 0 &&
+    valueType !== 'bool' && BigInt(bytes.byteLength) === page.numRows * BigInt(width! + 1);
+  if (expectedLength !== BigInt(bytes.byteLength) && !padded) {
     throw new LanceError('CORRUPT_FILE', 'Full-zip buffer length does not match its row count');
   }
   for (let row = 0n; row < page.numRows; row += 1n) {
@@ -11887,7 +11946,11 @@ async function* decodePage(
       const bit = Number(row);
       yield (bytes[Math.floor(bit / 8)]! & (1 << (bit % 8))) !== 0;
     } else {
-      yield decodeScalar(bytes, Number(row * BigInt(width!)), valueType);
+      const offset = Number(row * BigInt(width! + Number(padded)));
+      if (padded && bytes[offset] !== 0) {
+        throw new LanceError('CORRUPT_FILE', 'Full-zip padding byte must be zero');
+      }
+      yield decodeScalar(bytes, offset + Number(padded), valueType);
     }
   }
 }
@@ -11971,13 +12034,21 @@ export async function decodePrimitiveColumnLevelsPage(
       reader, columnIndex, pageIndex, page, valueType, variable, 'variable',
     );
   }
-  const repeatedFixed = fullZipFlatRepeatedScalarLayout(layout.value, valueType);
+  const repeatedFixed = fullZipFlatScalarLayout(layout.value, valueType);
   if (repeatedFixed !== undefined) {
     return decodeFullZipPerValueScalarPage(
       reader, columnIndex, pageIndex, page, valueType, repeatedFixed, 'flat',
     );
   }
-  throw new LanceError('UNSUPPORTED_FEATURE', 'FullZip page does not expose primitive structural levels');
+  const dense = fullZipValueLayout(layout.value);
+  const values = dense.fixedSizeList === undefined
+    ? await decodePrimitivePage(reader, columnIndex, pageIndex, page, valueType)
+    : await decodeFullZipFixedSizeListPage(reader, columnIndex, pageIndex, page, valueType, dense);
+  return {
+    numRows: page.numRows,
+    layers: dense.layers,
+    items: values.map((value) => ({ repetitionLevel: 0, definitionLevel: 0, value })),
+  };
 }
 
 export async function* streamPrimitiveColumnLevels(
@@ -12043,8 +12114,12 @@ export async function decodePackedStructPage(
       );
     }
     if (page.encoding.layout === 'full-zip' && nullableLayers !== undefined) {
+      const layout = pageLayout(page);
+      if (layout.kind !== 3) {
+        throw new LanceError('CORRUPT_FILE', 'PackedStruct FullZip page has an inconsistent layout descriptor');
+      }
       const decoded = await decodeFullZipVariablePackedStructPage(
-        reader, columnIndex, pageIndex, page, fields, page.encoding.layoutPayload!, nullableRoot, nullableLayers,
+        reader, columnIndex, pageIndex, page, fields, layout.value, nullableRoot, nullableLayers,
       );
       if (decoded.layers.some(isListRepDefLayer)) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'PackedStruct value scans cannot decode repeated parent layers');
@@ -12156,13 +12231,17 @@ export async function decodePackedStructColumnLevelsPage(
   if (page.encoding.layout !== 'full-zip' || page.encoding.layoutPayload === undefined) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'PackedStruct definition-level scans require FullZip pages');
   }
+  const layout = pageLayout(page);
+  if (layout.kind !== 3) {
+    throw new LanceError('CORRUPT_FILE', 'PackedStruct FullZip page has an inconsistent layout descriptor');
+  }
   const decoded = await decodeFullZipVariablePackedStructPage(
     reader,
     columnIndex,
     pageIndex,
     page,
     fields,
-    page.encoding.layoutPayload,
+    layout.value,
     nullableRoot,
     nullableLayers,
     expectedStructuralLayers,

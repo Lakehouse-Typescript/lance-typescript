@@ -129,14 +129,14 @@ interface RangeDescriptor {
 
 function parseRangeDescriptor(bytes: Uint8Array, widthBits: 32 | 64): RangeDescriptor {
   let declaredWidth: bigint | undefined;
-  let start: bigint | undefined;
+  let start = 0n;
   let step: bigint | undefined;
   for (const field of readProtoFields(bytes)) {
     if (field.number === 1) declaredWidth = asInteger(field, 'Range value width');
     else if (field.number === 2) start = asInteger(field, 'Range start');
     else if (field.number === 3) step = asInteger(field, 'Range step');
   }
-  if (declaredWidth !== BigInt(widthBits) || start === undefined || step === undefined || step === 0n) {
+  if (declaredWidth !== BigInt(widthBits) || step === undefined || step === 0n) {
     throw new LanceError('CORRUPT_FILE', 'Generic Range descriptor is invalid');
   }
   return { start, step };
@@ -242,7 +242,22 @@ function decodeOutOfLineBitpacking(
   let packedBitsValue: bigint | undefined;
   for (const field of readProtoFields(bytes)) {
     if (field.number === 1) declaredWidth = asInteger(field, 'OutOfLineBitpacking value width');
-    else if (field.number === 3) packedBitsValue = asInteger(field, 'OutOfLineBitpacking packed width');
+    else if (field.number === 3) {
+      if (field.wireType === 0) {
+        packedBitsValue = asInteger(field, 'OutOfLineBitpacking packed width');
+      } else {
+        const child = encodingVariant(asBytes(field, 'OutOfLineBitpacking values'), 'OutOfLineBitpacking values');
+        if (child.number !== 1) {
+          throw new LanceError('UNSUPPORTED_FEATURE', 'OutOfLineBitpacking values must use Flat encoding');
+        }
+        for (const childField of readProtoFields(child.value)) {
+          if (childField.number === 1) packedBitsValue = asInteger(childField, 'OutOfLineBitpacking packed width');
+          else if (childField.number === 2) {
+            throw new LanceError('UNSUPPORTED_FEATURE', 'OutOfLineBitpacking Flat buffer compression is not supported');
+          }
+        }
+      }
+    }
   }
   if (declaredWidth !== BigInt(widthBits) || packedBitsValue === undefined ||
       packedBitsValue < 1n || packedBitsValue >= BigInt(widthBits)) {
@@ -319,6 +334,35 @@ function isGenericLeaf(variant: EncodingVariant): boolean {
 function genericLeafHasPayload(variant: EncodingVariant): boolean {
   return variant.number === 1 || variant.number === 4 || variant.number === 5 ||
     variant.number === 10;
+}
+
+export function genericUnsignedBlockBufferCount(encoding: Uint8Array, allowComposite = true): number {
+  const variant = encodingVariant(encoding, 'Generic unsigned block');
+  if (variant.number === 1 || variant.number === 4 || variant.number === 5) return 1;
+  if (variant.number === 3 || variant.number === 14) return 0;
+  if (!allowComposite) {
+    throw new LanceError('UNSUPPORTED_FEATURE', 'Generic composite block children must use a leaf encoding');
+  }
+  if (variant.number === 15) {
+    const deltas = readProtoFields(variant.value).find((field) => field.number === 3);
+    if (deltas === undefined) throw new LanceError('CORRUPT_FILE', 'Generic MonotonicDelta descriptor is invalid');
+    return genericUnsignedBlockBufferCount(asBytes(deltas, 'MonotonicDelta values'), false);
+  }
+  if (variant.number === 10) return 1;
+  if (variant.number === 7 || variant.number === 8) {
+    const fields = readProtoFields(variant.value);
+    const first = fields.find((field) => field.number === 1);
+    const second = fields.find((field) => field.number === 2);
+    if (first === undefined || second === undefined) {
+      throw new LanceError('CORRUPT_FILE', 'Generic composite descriptor is incomplete');
+    }
+    const children = [first, second].map((field) => encodingVariant(asBytes(field, 'Generic child'), 'Generic child'));
+    if (children.some((child) => !isGenericLeaf(child) && child.number !== 10)) {
+      throw new LanceError('UNSUPPORTED_FEATURE', 'Generic composite block children must use a leaf encoding');
+    }
+    return Number(children.some(genericLeafHasPayload));
+  }
+  throw new LanceError('UNSUPPORTED_FEATURE', `Generic unsigned block codec ${variant.number} is not supported`);
 }
 
 function parseGenericGeneralFlat(
@@ -633,14 +677,14 @@ export async function decodeLanceGenericUnsignedBlock(
   }
   if (variant.number === 15) {
     let declaredWidth: bigint | undefined;
-    let base: bigint | undefined;
+    let base = 0n;
     let deltas: Uint8Array | undefined;
     for (const field of readProtoFields(variant.value)) {
       if (field.number === 1) declaredWidth = asInteger(field, 'MonotonicDelta value width');
       else if (field.number === 2) base = asInteger(field, 'MonotonicDelta base');
       else if (field.number === 3) deltas = asBytes(field, 'MonotonicDelta values');
     }
-    if (declaredWidth !== BigInt(widthBits) || base === undefined || deltas === undefined || count < 2n) {
+    if (declaredWidth !== BigInt(widthBits) || deltas === undefined || count < 2n) {
       throw new LanceError('CORRUPT_FILE', 'Generic MonotonicDelta descriptor is invalid');
     }
     const decodedDeltas = await decodeLanceGenericUnsignedBlock(

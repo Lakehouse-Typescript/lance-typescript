@@ -59,7 +59,8 @@ async function clearStaleMutationLock(path: string): Promise<boolean> {
   }
   let owner: { pid?: unknown; host?: unknown } | undefined;
   try {
-    owner = JSON.parse(contents) as { pid?: unknown; host?: unknown };
+    const parsed: unknown = JSON.parse(contents);
+    owner = typeof parsed === 'object' && parsed !== null ? parsed : undefined;
   } catch {
     owner = undefined;
   }
@@ -386,7 +387,7 @@ export class NodeLanceStorage implements LanceWritableStorage {
           'External Blob URI is outside the storage root; configure allowedExternalBasePaths to open it',
         );
       }
-      return this.openFile(path);
+      return await this.openFile(path);
     } catch (error) {
       if (error instanceof LanceError) throw error;
       throw new LanceError('IO_FAILURE', 'Cannot open external Blob URI', { cause: error });
@@ -458,6 +459,7 @@ export class NodeLanceStorage implements LanceWritableStorage {
         throw error;
       }
     } catch (error) {
+      if (error instanceof LanceError) throw error;
       throw new LanceError('IO_FAILURE', `Cannot atomically stream Lance storage path ${path}`, { cause: error });
     } finally {
       await unlink(temporary).catch(() => undefined);

@@ -8,7 +8,9 @@ import {
 } from '../io/random-access-file.js';
 import {
   parseLanceFileDescriptor,
+  parseLanceSchema,
   type LanceFieldDescriptor,
+  type LanceSchemaDescriptor,
 } from './descriptor.js';
 import {
   decodeScalar,
@@ -104,6 +106,31 @@ function parseMetadata(bytes: Uint8Array): V1FileMetadata {
     throw new LanceError('CORRUPT_FILE', 'Legacy batch offsets are invalid');
   }
   return { manifestPosition, batchOffsets, pageTablePosition };
+}
+
+async function readEmbeddedSchema(
+  file: RandomAccessFile,
+  manifestPosition: bigint,
+  metadataPosition: bigint,
+  signal?: AbortSignal,
+): Promise<{ readonly schema: LanceSchemaDescriptor; readonly rowCount?: bigint } | undefined> {
+  if (manifestPosition === 0n) return undefined;
+  if (manifestPosition + 4n > metadataPosition) {
+    throw new LanceError('CORRUPT_FILE', 'Legacy schema manifest extends into file metadata');
+  }
+  const lengthBytes = await readExact(file, manifestPosition, 4, signal);
+  const length = BigInt(new DataView(lengthBytes.buffer, lengthBytes.byteOffset, 4).getUint32(0, true));
+  if (manifestPosition + 4n + length > metadataPosition) {
+    throw new LanceError('CORRUPT_FILE', 'Legacy schema manifest extends into file metadata');
+  }
+  const bytes = await readExact(file, manifestPosition + 4n, safeLength(length, 'Legacy schema manifest'), signal);
+  const firstField = readProtoFields(bytes).find((field) => field.number === 1);
+  const nestedFields = firstField === undefined ? [] : readProtoFields(asBytes(firstField, 'Legacy schema field'));
+  if (nestedFields.some((field) => field.number === 1 && field.wireType === 2)) {
+    const descriptor = parseLanceFileDescriptor(bytes);
+    return { schema: descriptor.schema, rowCount: descriptor.length };
+  }
+  return { schema: parseLanceSchema(bytes) };
 }
 
 function parseV1Footer(bytes: Uint8Array): V1FileVersion {
@@ -260,6 +287,7 @@ export class LanceV1FileReader {
     schemaFields: readonly LanceFieldDescriptor[],
     fileFieldIds: readonly number[],
     private readonly pageTablePosition: bigint,
+    private readonly dictionaryEndPosition: bigint,
     signal?: AbortSignal,
   ) {
     this.version = version;
@@ -393,14 +421,30 @@ export class LanceV1FileReader {
       }
       pages.set(fieldId, fieldPages);
     }
+    let effectiveSchemaFields = schemaFields;
+    if (schemaFields.some((field) => fieldIds.includes(field.id) && field.logicalType.startsWith('dict:'))) {
+      const embedded = await readEmbeddedSchema(file, metadata.manifestPosition, metadataPosition, options.signal);
+      if (embedded !== undefined) {
+        const embeddedFields = new Map(embedded.schema.fields.map((field) => [field.id, field]));
+        effectiveSchemaFields = schemaFields.map((field) => {
+          if (!field.logicalType.startsWith('dict:') || !fieldIds.includes(field.id)) return field;
+          const stored = embeddedFields.get(field.id);
+          if (stored === undefined || stored.logicalType !== field.logicalType || stored.legacyDictionary === undefined) {
+            throw new LanceError('CORRUPT_FILE', 'Legacy file dictionary does not match its schema');
+          }
+          return { ...field, legacyDictionary: stored.legacyDictionary };
+        });
+      }
+    }
     return new LanceV1FileReader(
       file,
       version,
       metadata,
       pages,
-      schemaFields,
+      effectiveSchemaFields,
       fieldIds,
       metadata.pageTablePosition,
+      metadata.manifestPosition === 0n ? metadataPosition : metadata.manifestPosition,
       options.signal,
     );
   }
@@ -435,6 +479,8 @@ export class LanceV1FileReader {
     if (String.fromCharCode(...footerBytes.subarray(12, 16)) !== V1_MAGIC) return undefined;
     const footerView = new DataView(footerBytes.buffer, footerBytes.byteOffset, footerBytes.byteLength);
     if (footerView.getUint16(8, true) !== 0) return undefined;
+    // The 0.3 footer identifies the Lance 2.0 column format.
+    if (footerView.getUint16(10, true) === 3) return undefined;
     parseV1Footer(footerBytes);
 
     const metadataPosition = footerView.getBigUint64(0, true);
@@ -458,36 +504,16 @@ export class LanceV1FileReader {
       safeLength(metadataLength, 'Legacy metadata'),
       options.signal,
     ));
-    let descriptorLength: bigint | undefined;
-    let descriptor: ReturnType<typeof parseLanceFileDescriptor> | undefined;
-    if (metadata.manifestPosition !== 0n) {
-      if (metadata.manifestPosition + 4n > metadataPosition) {
-        throw new LanceError('CORRUPT_FILE', 'Legacy schema manifest extends into file metadata');
-      }
-      const descriptorLengthBytes = await readExact(file, metadata.manifestPosition, 4, options.signal);
-      descriptorLength = BigInt(new DataView(
-        descriptorLengthBytes.buffer,
-        descriptorLengthBytes.byteOffset,
-        descriptorLengthBytes.byteLength,
-      ).getUint32(0, true));
-      const descriptorEnd = metadata.manifestPosition + 4n + descriptorLength;
-      if (descriptorEnd > metadataPosition) {
-        throw new LanceError('CORRUPT_FILE', 'Legacy schema manifest extends into file metadata');
-      }
-      descriptor = parseLanceFileDescriptor(await readExact(
-        file,
-        metadata.manifestPosition + 4n,
-        safeLength(descriptorLength, 'Legacy file descriptor'),
-        options.signal,
-      ));
-    }
-    const externalSchema = descriptor === undefined
+    const embedded = await readEmbeddedSchema(file, metadata.manifestPosition, metadataPosition, options.signal);
+    const embeddedSchema = embedded?.schema;
+    const descriptorRowCount = embedded?.rowCount;
+    const externalSchema = embeddedSchema === undefined
       ? options.schemaFields !== undefined && options.fileFieldIds !== undefined
         ? { schemaFields: options.schemaFields, fileFieldIds: options.fileFieldIds }
         : await options.resolveExternalSchema?.(file)
       : undefined;
-    const sourceSchemaFields = descriptor?.schema.fields ?? externalSchema?.schemaFields;
-    const fileFieldIds = descriptor?.schema.fields.map((field) => field.id) ?? externalSchema?.fileFieldIds;
+    const sourceSchemaFields = embeddedSchema?.fields ?? externalSchema?.schemaFields;
+    const fileFieldIds = embeddedSchema?.fields.map((field) => field.id) ?? externalSchema?.fileFieldIds;
     if (sourceSchemaFields === undefined || fileFieldIds === undefined) {
       throw new LanceError(
         'UNSUPPORTED_FEATURE',
@@ -507,7 +533,7 @@ export class LanceV1FileReader {
       fileFieldIds,
       options,
     );
-    if (descriptor !== undefined && reader.numRows !== descriptor.length) {
+    if (descriptorRowCount !== undefined && reader.numRows !== descriptorRowCount) {
       throw new LanceError('CORRUPT_FILE', 'Legacy file row count does not match its schema manifest');
     }
     return reader;
@@ -683,10 +709,11 @@ export class LanceV1FileReader {
     position: bigint,
     rowCount: bigint,
     logicalType: string,
+    endPosition = this.pageTablePosition,
   ): Promise<readonly LancePrimitiveValue[]> {
     const count = safeArrayLength(rowCount, 'Legacy fixed-width page');
     const byteLength = pageDataLength(rowCount, logicalType);
-    if (position + byteLength > this.pageTablePosition) {
+    if (position + byteLength > endPosition) {
       throw new LanceError('CORRUPT_FILE', 'Legacy fixed-width values extend into the page table');
     }
     const bytes = await readExact(
@@ -708,11 +735,12 @@ export class LanceV1FileReader {
     rowCount: bigint,
     logicalType: string,
     nullable: boolean,
+    endPosition = this.pageTablePosition,
   ): Promise<readonly LancePrimitiveValue[]> {
     const count = safeArrayLength(rowCount, 'Legacy variable-width page');
     const offsetCount = rowCount + 1n;
     const offsetBytesLength = offsetCount * 8n;
-    if (position + offsetBytesLength > this.pageTablePosition) {
+    if (position + offsetBytesLength > endPosition) {
       throw new LanceError('CORRUPT_FILE', 'Legacy variable-width offsets extend into the page table');
     }
     const offsetBytes = await readExact(
@@ -735,7 +763,7 @@ export class LanceV1FileReader {
     if (valuesEnd > position) {
       throw new LanceError('CORRUPT_FILE', 'Legacy variable-width values overlap their offset table');
     }
-    if (valuesEnd > this.pageTablePosition) {
+    if (valuesEnd > endPosition) {
       throw new LanceError('CORRUPT_FILE', 'Legacy variable-width values extend into the page table');
     }
     const data = await readExact(
@@ -783,9 +811,9 @@ export class LanceV1FileReader {
       }
       const { valueType } = dictionaryTypes(field.logicalType);
       if (isVariableWidthType(valueType)) {
-        values = await this.readVariableValues(dictionary.offset, dictionary.length, valueType, true);
+        values = await this.readVariableValues(dictionary.offset, dictionary.length, valueType, true, this.dictionaryEndPosition);
       } else {
-        values = await this.readFixedValues(dictionary.offset, dictionary.length, valueType);
+        values = await this.readFixedValues(dictionary.offset, dictionary.length, valueType, this.dictionaryEndPosition);
       }
       this.dictionaryValues.set(field.id, values);
     }

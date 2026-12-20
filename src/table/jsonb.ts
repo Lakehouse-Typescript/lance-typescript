@@ -252,7 +252,7 @@ function assertUnicodeScalarString(value: string, label: string): void {
     const code = value.charCodeAt(index);
     if (code >= 0xd800 && code <= 0xdbff) {
       const next = value.charCodeAt(index + 1);
-      if (next < 0xdc00 || next > 0xdfff) {
+      if (!(next >= 0xdc00 && next <= 0xdfff)) {
         throw new LanceError('INVALID_ARGUMENT', `${label} contains an unpaired UTF-16 surrogate`);
       }
       index += 1;
@@ -437,7 +437,7 @@ function decodeRoot(bytes: Uint8Array, depth: number): JsonbValue {
   if (bytes.byteLength < 4) throw new LanceError('CORRUPT_FILE', 'JSONB value is missing its container header');
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const header = view.getUint32(0, false);
-  const kind = header & 0xe000_0000;
+  const kind = (header & 0xe000_0000) >>> 0;
   const count = header & 0x1fff_ffff;
   if (kind === 0x2000_0000) {
     if (count !== 0 || bytes.byteLength < 8) throw new LanceError('CORRUPT_FILE', 'JSONB scalar header or descriptor is invalid');

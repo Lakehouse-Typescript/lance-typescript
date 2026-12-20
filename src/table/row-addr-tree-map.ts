@@ -54,20 +54,6 @@ export function writeLanceRowAddrTreeMapFromBitmaps(
   return bytes;
 }
 
-function mergeIntervals(intervals: readonly LanceCandidateInterval[]): LanceCandidateInterval[] {
-  const sorted = [...intervals].sort((left, right) => left.start < right.start ? -1 : left.start > right.start ? 1 : 0);
-  const merged: LanceCandidateInterval[] = [];
-  for (const interval of sorted) {
-    const previous = merged.at(-1);
-    if (previous === undefined || interval.start > previous.end) {
-      merged.push(interval);
-    } else if (interval.end > previous.end) {
-      merged[merged.length - 1] = { start: previous.start, end: interval.end };
-    }
-  }
-  return merged;
-}
-
 /** Read a RowAddrTreeMap bitmap as per-fragment physical row intervals. */
 export function parseLanceRowAddrTreeMap(
   bytes: Uint8Array,
@@ -132,7 +118,7 @@ export function parseLanceRowAddrTreeMap(
         intervals[intervals.length - 1] = { start: previous.start, end: rowOffset + 1n };
       }
     }
-    result.set(fragmentId, mergeIntervals(intervals));
+    result.set(fragmentId, intervals);
   }
   return result;
 }

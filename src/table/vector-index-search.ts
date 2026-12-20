@@ -15,6 +15,7 @@ import { parseLanceRoaringDeletionVector } from './deletion-vector.js';
 import type { LanceManifest, LanceManifestBasePath } from './manifest.js';
 import type { LanceIndexMetadata } from './index-section.js';
 import { projectLancePcaVector, type LancePcaModel } from './vector-pca.js';
+import { lanceCosineDistance, normalizeLanceVector } from './vector-math.js';
 
 export type LanceVectorMetric = 'l2' | 'cosine' | 'dot';
 
@@ -36,6 +37,7 @@ export interface LanceIvfFlatSearch {
   readonly metric: LanceVectorMetric;
   readonly coveredFragments: ReadonlySet<bigint>;
   readonly candidates: readonly LanceVectorCandidate[];
+  readonly quantized: boolean;
 }
 
 interface IvfModel {
@@ -360,21 +362,17 @@ export function lanceVectorDistance(
   metric: LanceVectorMetric,
 ): number {
   if (query.length !== vector.length) throw new LanceError('CORRUPT_FILE', 'Vector dimension does not match its IVF index');
+  if (metric === 'cosine') return Math.fround(lanceCosineDistance(query, vector));
   let dot = 0;
-  let querySquared = 0;
-  let vectorSquared = 0;
   let l2 = 0;
   for (let index = 0; index < query.length; index += 1) {
     const left = query[index]!;
     const right = vector[index]!;
     dot += left * right;
-    querySquared += left * left;
-    vectorSquared += right * right;
     const delta = left - right;
     l2 += delta * delta;
   }
   if (metric === 'dot') return Math.fround(1 - dot);
-  if (metric === 'cosine') return Math.fround(1 - dot / (Math.sqrt(querySquared) * Math.sqrt(vectorSquared)));
   return Math.fround(l2);
 }
 
@@ -888,7 +886,7 @@ function unpackBlockedRqExCodes(bytes: readonly number[], dimension: number, exB
         }
       }
     } else if (exBits === 6 || exBits === 7) {
-      for (let group = 0; group < 4; group += 1) {
+      for (let group = 0; group < 3; group += 1) {
         for (let index = 0; index < 16; index += 1) {
           blockValues[group * 16 + index] = bytes[start + group * 16 + index]! & 63;
         }
@@ -1034,14 +1032,6 @@ function parseHnswPartitionMetadata(
   });
 }
 
-function normalizedQuery(query: readonly number[]): number[] {
-  let squaredLength = 0;
-  for (const value of query) squaredLength += value * value;
-  if (squaredLength === 0) return [...query];
-  const scale = 1 / Math.sqrt(squaredLength);
-  return query.map((value) => value * scale);
-}
-
 function pqDistance(
   query: readonly number[],
   centroid: readonly number[],
@@ -1054,7 +1044,7 @@ function pqDistance(
 ): number {
   const numCentroids = 2 ** numBits;
   const subDimension = Math.floor(query.length / numSubVectors);
-  const queryVector = metric === 'cosine' ? normalizedQuery(query) : query;
+  const queryVector = metric === 'cosine' ? normalizeLanceVector(query) : query;
   let distance = 0;
   for (let subVector = 0; subVector < numSubVectors; subVector += 1) {
     const codeByteIndex = numBits === 8 ? subVector : Math.floor(subVector / 2);
@@ -1269,7 +1259,7 @@ async function readLanceIvfPqCandidates(input: {
       });
     }
   }
-  return { metric, coveredFragments, candidates: input.topK.values() };
+  return { metric, coveredFragments, candidates: input.topK.values(), quantized: true };
 }
 
 function scalarQuantize(value: number, minimum: number, maximum: number): number {
@@ -1293,7 +1283,7 @@ function sqDistance(
     return Math.fround(1 - dot);
   }
 
-  const queryValues = metric === 'cosine' ? normalizedQuery(query) : query;
+  const queryValues = metric === 'cosine' ? normalizeLanceVector(query) : query;
   let squaredDistance = 0;
   for (let index = 0; index < queryValues.length; index += 1) {
     const queryCode = scalarQuantize(queryValues[index]!, metadata.minimum, metadata.maximum);
@@ -1455,7 +1445,7 @@ async function readLanceIvfSqCandidates(input: {
       });
     }
   }
-  return { metric, coveredFragments, candidates: input.topK.values() };
+  return { metric, coveredFragments, candidates: input.topK.values(), quantized: true };
 }
 
 type RqColumnMetadata = Awaited<ReturnType<LanceFileReader['readColumn']>>;
@@ -1646,7 +1636,7 @@ async function readLanceIvfRqCandidates(input: {
   );
   const nprobes = Math.min(requestedNprobes, ivfModel.centroids.length);
   const partitions = selectedPartitionIds(ivfModel, indexedQuery, metric, nprobes);
-  const queryVector = metric === 'cosine' ? normalizedQuery(indexedQuery) : [...indexedQuery];
+  const queryVector = metric === 'cosine' ? normalizeLanceVector(indexedQuery) : [...indexedQuery];
   const rotatedQuery = rotateLanceRqVector(queryVector, resolvedRotation);
   let querySum = 0;
   for (const value of rotatedQuery) querySum = Math.fround(querySum + value);
@@ -1730,7 +1720,7 @@ async function readLanceIvfRqCandidates(input: {
       topK.add({ rowAddress: resolvedRowAddress, distance });
     }
   }
-  return { metric, coveredFragments, candidates: topK.values() };
+  return { metric, coveredFragments, candidates: topK.values(), quantized: true };
 }
 
 async function readLanceIvfHnswCandidates(input: {
@@ -2079,7 +2069,7 @@ async function readLanceIvfHnswCandidates(input: {
       input.topK.add({ rowAddress, distance: candidate.distance });
     }
   }
-  return { metric, coveredFragments, candidates: input.topK.values() };
+  return { metric, coveredFragments, candidates: input.topK.values(), quantized: indexType !== 'IVF_HNSW_FLAT' };
 }
 
 function rqScalarFactor(value: unknown, label: string): number | undefined {
@@ -2187,6 +2177,9 @@ export async function readLanceIvfFlatCandidates(
     const bufferIndex = Number(ivfBufferText);
     if (!Number.isSafeInteger(bufferIndex) || bufferIndex < 1 || bufferIndex >= indexReader.footer.numGlobalBuffers) {
       throw new LanceError('CORRUPT_FILE', 'IVF global buffer reference is out of range');
+    }
+    if (metric === 'cosine' && query.every((value) => value === 0)) {
+      return { metric, coveredFragments: new Set(), candidates: [], quantized: false };
     }
     const auxiliaryReader = await LanceFileReader.open(auxiliaryFile, {
       ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -2347,7 +2340,7 @@ export async function readLanceIvfFlatCandidates(
         cursor = end;
       }
     }
-    return { metric, coveredFragments, candidates: topK.values() };
+    return { metric, coveredFragments, candidates: topK.values(), quantized: false };
   } finally {
     await Promise.all([indexFile.close?.(), auxiliaryFile.close?.()]);
   }

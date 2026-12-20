@@ -19,13 +19,13 @@ import { LanceError } from '../errors.js';
 import { parseLanceDecimalType } from '../file/decimal.js';
 import type { LancePrimitiveValue } from '../file/primitive-reader.js';
 import { compareLanceBTreeValues } from './btree-index.js';
+import { makeArrowPrimitiveVector, type LanceDataset } from './dataset.js';
 import {
   assertScalarPredicate,
   matchesLanceScalarPredicateExpression,
   type LanceScalarPredicate,
   type LanceScalarPredicateExpression,
 } from './scalar-predicate.js';
-import type { LanceDataset } from './dataset.js';
 
 export interface LanceQueryOptions {
   readonly batchSize?: number;
@@ -812,6 +812,7 @@ function resolveRelationField(
 function tryResolveRelationField(
   reference: SqlFieldReference,
   relations: readonly SqlRelation[],
+  outerScope: readonly SqlRelation[] = [],
 ): ResolvedSqlRelationField | undefined {
   const name = reference.parts.at(-1)!;
   let sourceIndices: number[];
@@ -821,6 +822,11 @@ function tryResolveRelationField(
     const qualifier = reference.parts[0]!;
     sourceIndices = relations.flatMap((relation, index) => {
       const shortName = relation.tableName.split('.').at(-1)!;
+      // A visible outer name takes precedence over an inner table's hidden name.
+      if (relation.tableAlias !== undefined && qualifier !== relation.tableAlias && qualifier === shortName &&
+          outerScope.some((outer) => qualifier === (outer.tableAlias ?? outer.tableName.split('.').at(-1)))) {
+        return [];
+      }
       return qualifier === relation.tableAlias || qualifier === shortName ? [index] : [];
     });
     if (sourceIndices.length === 0) return undefined;
@@ -904,12 +910,19 @@ interface SqlAggregateDefinition {
   readonly resultField?: ResolvedSqlRelationField;
 }
 
+interface SqlHavingComparison {
+  readonly logicalType: string;
+  readonly leftValue?: Exclude<LancePrimitiveValue, null>;
+  readonly rightValue?: Exclude<LancePrimitiveValue, null>;
+}
+
 type ResolvedSqlHaving =
   | {
     readonly kind: 'predicate';
     readonly left: ResolvedSqlExpression;
     readonly operator: 'isNull' | 'isNotNull' | 'eq' | 'neq' | 'lt' | 'lte' | 'gt' | 'gte';
     readonly right?: ResolvedSqlExpression;
+    readonly comparison?: SqlHavingComparison;
   }
   | { readonly kind: 'and'; readonly children: readonly ResolvedSqlHaving[] }
   | { readonly kind: 'or'; readonly children: readonly ResolvedSqlHaving[] }
@@ -1241,7 +1254,12 @@ function resolveSqlHaving(
       aggregateDefinitions,
       aggregateIdsBySource,
     );
-  return { kind: 'predicate', left, operator: having.operator, ...(right === undefined ? {} : { right }) };
+  const comparison = right === undefined ? undefined : resolveSqlHavingComparison(left, right, aggregateDefinitions);
+  return {
+    kind: 'predicate', left, operator: having.operator,
+    ...(right === undefined ? {} : { right }),
+    ...(comparison === undefined ? {} : { comparison }),
+  };
 }
 
 function sqlExpressionContainsAggregate(expression: SqlExpression): boolean {
@@ -1761,9 +1779,10 @@ function sqlPredicateValueComparison(
   right: LancePrimitiveValue,
   logicalType: string,
 ): number | undefined {
-  if (isFloatLogicalType(logicalType) &&
-      ((typeof left === 'number' && Number.isNaN(left)) ||
-        (typeof right === 'number' && Number.isNaN(right)))) return undefined;
+  if (isFloatLogicalType(logicalType) && typeof left === 'number' && typeof right === 'number') {
+    if (Number.isNaN(left) || Number.isNaN(right)) return undefined;
+    return left === right ? 0 : left < right ? -1 : 1;
+  }
   return compareLanceBTreeValues(left, right, logicalType);
 }
 
@@ -1780,24 +1799,6 @@ function sqlPredicateExpressionTruth(
   if (expression.kind === 'not') {
     const value = sqlPredicateExpressionTruth(expression.child, valueForField, logicalTypeForField);
     return value === undefined ? undefined : !value;
-  }
-  if (expression.kind === 'and') {
-    let unknown = false;
-    for (const child of expression.children) {
-      const value = sqlPredicateExpressionTruth(child, valueForField, logicalTypeForField);
-      if (value === false) return false;
-      if (value === undefined) unknown = true;
-    }
-    return unknown ? undefined : true;
-  }
-  if (expression.kind === 'or') {
-    let unknown = false;
-    for (const child of expression.children) {
-      const value = sqlPredicateExpressionTruth(child, valueForField, logicalTypeForField);
-      if (value === true) return true;
-      if (value === undefined) unknown = true;
-    }
-    return unknown ? undefined : false;
   }
   if (expression.kind !== 'predicate') {
     throw new LanceError('INTERNAL_ERROR', 'SQL row filter has an unknown expression');
@@ -1917,6 +1918,20 @@ function sqlPredicateLogicalValue(value: SqlRuntimeValue, logicalType: string): 
     return Math.trunc(value / 86_400_000);
   }
   return value;
+}
+
+function sqlOutputVector(
+  values: readonly unknown[],
+  type: ArrowDataType,
+  logicalType: string | undefined,
+): ArrowVector<ArrowDataType> {
+  if (logicalType !== undefined && (logicalType.startsWith('decimal:') ||
+      logicalType.startsWith('timestamp:') || logicalType === 'date32:day' || logicalType === 'date64:ms')) {
+    const logicalValues = values.map((value) =>
+      sqlPredicateLogicalValue(value as SqlRuntimeValue, logicalType) as LancePrimitiveValue);
+    return makeArrowPrimitiveVector(logicalValues, logicalType);
+  }
+  return vectorFromArray(values, type) as ArrowVector<ArrowDataType>;
 }
 
 interface SqlMaterializedRelation {
@@ -2122,7 +2137,8 @@ function makeSqlJoinedTable(
         return (sourceRow?.values.get(field.id) ?? null) as SqlRuntimeValue;
       });
     });
-    return vectorFromArray(values, schema.fields[index]!.type) as ArrowVector<ArrowDataType>;
+    const logicalType = expression.kind === 'field' ? expression.field.logicalType : undefined;
+    return sqlOutputVector(values, schema.fields[index]!.type, logicalType);
   });
   const children = vectors.map((vector) => {
     const data = vector.data[0];
@@ -2298,7 +2314,7 @@ function sqlGroupedExpressionValue(expression: ResolvedSqlExpression, row: SqlGr
   );
 }
 
-function sqlHavingLogicalType(
+function sqlExpressionLogicalType(
   expression: ResolvedSqlExpression,
   aggregates: ReadonlyMap<number, SqlAggregateDefinition>,
 ): string | undefined {
@@ -2307,6 +2323,59 @@ function sqlHavingLogicalType(
     return aggregates.get(expression.aggregateId)?.resultField?.field.logicalType;
   }
   return undefined;
+}
+
+function sqlHavingLiteral(expression: ResolvedSqlExpression): SqlLiteral | undefined {
+  if (expression.kind === 'literal') return expression.value;
+  if (expression.kind !== 'unary') return undefined;
+  const value = sqlHavingLiteral(expression.expression);
+  if (value?.kind !== 'number' || expression.operator === '+') return value?.kind === 'number' ? value : undefined;
+  return {
+    kind: 'number',
+    value: value.value.startsWith('-') ? value.value.slice(1) : `-${value.value.replace(/^\+/u, '')}`,
+  };
+}
+
+function resolveSqlHavingComparison(
+  left: ResolvedSqlExpression,
+  right: ResolvedSqlExpression,
+  aggregates: ReadonlyMap<number, SqlAggregateDefinition>,
+): SqlHavingComparison | undefined {
+  const leftType = sqlExpressionLogicalType(left, aggregates);
+  const rightType = sqlExpressionLogicalType(right, aggregates);
+  const leftLiteral = sqlHavingLiteral(left);
+  const rightLiteral = sqlHavingLiteral(right);
+  if (leftLiteral?.kind === 'null' || rightLiteral?.kind === 'null') return undefined;
+  if (leftType !== undefined && rightLiteral !== undefined) {
+    return { logicalType: leftType, rightValue: convertLiteral(rightLiteral, leftType) };
+  }
+  if (rightType !== undefined && leftLiteral !== undefined) {
+    return { logicalType: rightType, leftValue: convertLiteral(leftLiteral, rightType) };
+  }
+  if (leftType !== undefined && rightType !== undefined) {
+    if (leftType !== rightType) throw sqlError('field comparisons require matching types');
+    return { logicalType: leftType };
+  }
+  for (const literal of [leftLiteral, rightLiteral]) {
+    if (literal !== undefined) sqlLiteralValue(literal, sqlLiteralKind(literal));
+  }
+  const leftKind = left.kind === 'field' ? undefined : left.valueKind;
+  const rightKind = right.kind === 'field' ? undefined : right.valueKind;
+  if (leftKind === rightKind && leftKind !== undefined) return undefined;
+  if (sqlExpressionNumericKind(left) !== undefined && sqlExpressionNumericKind(right) !== undefined) return undefined;
+  throw sqlError('HAVING comparisons require compatible scalar values');
+}
+
+function sqlHavingOperandValue(
+  expression: ResolvedSqlExpression,
+  value: Exclude<LancePrimitiveValue, null> | undefined,
+  row: SqlGroupedRow,
+  plan: SqlGroupedPlan,
+): SqlRuntimeValue {
+  if (value !== undefined) return value;
+  const result = sqlGroupedExpressionValue(expression, row, plan);
+  const logicalType = sqlExpressionLogicalType(expression, plan.aggregates);
+  return logicalType === undefined ? result : sqlPredicateLogicalValue(result, logicalType);
 }
 
 function sqlEvaluateHaving(
@@ -2327,20 +2396,17 @@ function sqlEvaluateHaving(
     if (values.includes(true)) return true;
     return values.includes(null) ? null : false;
   }
-  const left = sqlGroupedExpressionValue(having.left, row, plan);
+  const left = sqlHavingOperandValue(having.left, having.comparison?.leftValue, row, plan);
   if (having.operator === 'isNull') return left === null;
   if (having.operator === 'isNotNull') return left !== null;
-  const right = having.right === undefined ? null : sqlGroupedExpressionValue(having.right, row, plan);
+  const right = having.right === undefined ? null :
+    sqlHavingOperandValue(having.right, having.comparison?.rightValue, row, plan);
   if (left === null || right === null) return null;
-  const leftType = sqlHavingLogicalType(having.left, plan.aggregates);
-  const rightType = having.right === undefined ? undefined : sqlHavingLogicalType(having.right, plan.aggregates);
-  const logicalType = leftType ?? rightType;
-  const bothNumeric = (typeof left === 'number' || typeof left === 'bigint') &&
-    (typeof right === 'number' || typeof right === 'bigint');
-  const comparison = logicalType !== undefined && !bothNumeric && !(left instanceof Date) &&
-      !(right instanceof Date) && !(left instanceof Uint8Array) && !(right instanceof Uint8Array)
-    ? compareSqlOrderValues(left, right, logicalType)
-    : compareSqlRuntimeValues(left, right);
+  if ((typeof left === 'number' && Number.isNaN(left)) || (typeof right === 'number' && Number.isNaN(right))) return null;
+  const comparison = having.comparison === undefined
+    ? compareSqlRuntimeValues(left, right)
+    : sqlPredicateValueComparison(left as LancePrimitiveValue, right as LancePrimitiveValue, having.comparison.logicalType);
+  if (comparison === undefined) return null;
   if (having.operator === 'eq') return comparison === 0;
   if (having.operator === 'neq') return comparison !== 0;
   if (having.operator === 'lt') return comparison < 0;
@@ -2418,7 +2484,7 @@ function makeSqlGroupedTable(
   if (rows.length === 0) return new ArrowTable(schema, []);
   const vectors = plan.projections.map((projection, index) => {
     const values = rows.map((row) => sqlGroupedExpressionValue(projection.expression, row, plan));
-    return vectorFromArray(values, schema.fields[index]!.type) as ArrowVector<ArrowDataType>;
+    return sqlOutputVector(values, schema.fields[index]!.type, sqlExpressionLogicalType(projection.expression, plan.aggregates));
   });
   const children = vectors.map((vector) => {
     const data = vector.data[0];
@@ -2663,8 +2729,8 @@ export class LanceQueryEngine {
       return { where, correlated: false };
     }
     if (where.kind === 'fieldComparison') {
-      const leftInner = tryResolveRelationField(where.left, innerRelations);
-      const rightInner = tryResolveRelationField(where.right, innerRelations);
+      const leftInner = tryResolveRelationField(where.left, innerRelations, outerRelations);
+      const rightInner = tryResolveRelationField(where.right, innerRelations, outerRelations);
       if (leftInner !== undefined && rightInner !== undefined) return { where, correlated: false };
       if (leftInner !== undefined) {
         const outerRight = tryResolveRelationField(where.right, outerRelations);
@@ -2737,7 +2803,7 @@ export class LanceQueryEngine {
       };
     }
     if (where.kind === 'rawPredicate' || where.kind === 'predicate') {
-      const innerField = tryResolveRelationField(where.field, innerRelations);
+      const innerField = tryResolveRelationField(where.field, innerRelations, outerRelations);
       if (innerField !== undefined) return { where, correlated: false };
       const outerField = tryResolveRelationField(where.field, outerRelations);
       if (outerField === undefined) throw sqlError('correlated predicate references an unknown field');
@@ -2804,9 +2870,8 @@ export class LanceQueryEngine {
       };
       const resolvedQuery = await this.resolveSqlSubqueries(queryToResolve, options);
       const limit = resolvedQuery.limit === undefined ? 1 : Math.min(1, resolvedQuery.limit);
-      const { where: _resolvedWhere, ...resolvedQueryWithoutWhere } = resolvedQuery;
       const existsQuery: ParsedSelect = {
-        ...resolvedQueryWithoutWhere,
+        ...resolvedQuery,
         limit,
         ...(sqlQueryContainsAggregate(resolvedQuery) ? {} : {
           columns: [{

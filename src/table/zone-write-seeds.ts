@@ -12,7 +12,7 @@ import {
 } from 'apache-arrow';
 import { LanceError } from '../errors.js';
 import type { LancePrimitiveValue } from '../file/primitive-reader.js';
-import { arrowFieldType } from './dataset.js';
+import { arrowFieldType, makeArrowPrimitiveVector } from './dataset.js';
 import { writeLanceRoaringDeletionVector, parseLanceRoaringDeletionVector } from './deletion-vector.js';
 import type { LanceFieldDescriptor, LanceSchemaDescriptor } from '../file/descriptor.js';
 import type { LanceFileReader } from '../file/reader.js';
@@ -52,10 +52,10 @@ function isSeedType(logicalType: string): boolean {
     logicalType === 'string' || logicalType === 'large_string' ||
     logicalType === 'binary' || logicalType === 'large_binary' || logicalType === 'json' ||
     logicalType === 'date32:day' || logicalType === 'date64:ms' ||
-    /^time(?:32:[sm]|64:[un]s)$/u.test(logicalType) ||
+    /^time(?:32:(?:s|ms)|64:(?:us|ns))$/u.test(logicalType) ||
     /^timestamp:(?:s|ms|us|ns)(?::.*)?$/u.test(logicalType) ||
     /^duration:(?:s|ms|us|ns)$/u.test(logicalType) ||
-    /^decimal(?:32|64|128|256):/u.test(logicalType) ||
+    /^decimal:(?:32|64|128|256):/u.test(logicalType) ||
     /^fixed_size_binary:\d+$/u.test(logicalType);
 }
 
@@ -140,10 +140,8 @@ function buildSeedFile(
     if (!isPrimitiveValue(value)) return undefined;
     typedValues.push(value);
   }
-  if (isFloatType(field.logicalType) && typedValues.some((value) =>
-    typeof value === 'number' && Number.isNaN(value))) {
-    return undefined;
-  }
+  if (formatVersion === 0 && isFloatType(field.logicalType) && typedValues.some((value) =>
+    typeof value === 'number' && Number.isNaN(value))) return undefined;
   const mins: LancePrimitiveValue[] = [];
   const maxs: LancePrimitiveValue[] = [];
   const nullCounts: number[] = [];
@@ -156,6 +154,8 @@ function buildSeedFile(
     let min: LancePrimitiveValue = null;
     let max: LancePrimitiveValue = null;
     let nullCount = 0;
+    let nanCount = 0;
+    let negativeNanCount = 0;
     for (let offset = start; offset < end; offset += 1) {
       const value = typedValues[offset]!;
       if (value === null) {
@@ -163,15 +163,22 @@ function buildSeedFile(
         nullOffsets.push(BigInt(offset));
         continue;
       }
-      if (typeof value === 'number' && Number.isNaN(value)) return undefined;
+      if (typeof value === 'number' && Number.isNaN(value)) {
+        if (!isFloatType(field.logicalType)) return undefined;
+        nanCount += 1;
+        const bits = new DataView(new ArrayBuffer(8));
+        bits.setFloat64(0, value);
+        if ((bits.getUint8(0) & 0x80) !== 0) negativeNanCount += 1;
+        continue;
+      }
       if (min === null || compareSeedValues(value, min, field.logicalType) < 0) min = value;
       if (max === null || compareSeedValues(value, max, field.logicalType) > 0) max = value;
     }
     mins.push(min);
     maxs.push(max);
     nullCounts.push(nullCount);
-    nanCounts.push(0);
-    negativeNanCounts.push(0);
+    nanCounts.push(nanCount);
+    negativeNanCounts.push(negativeNanCount);
     zoneLengths.push(BigInt(end - start));
   }
 
@@ -191,15 +198,15 @@ function buildSeedFile(
   ];
   const arrowSchema = new ArrowSchema(arrowFields, metadata);
   const columns: Record<string, ArrowVector> = {
-    min: vectorFromArray(mins, valueType),
-    max: vectorFromArray(maxs, valueType),
+    min: makeArrowPrimitiveVector(mins, field.logicalType),
+    max: makeArrowPrimitiveVector(maxs, field.logicalType),
     null_count: vectorFromArray(nullCounts, new Uint32()),
     nan_count: vectorFromArray(nanCounts, new Uint32()),
-    zone_length: vectorFromArray(zoneLengths, new Uint64()),
   };
   if (formatVersion === 1) {
     columns.negative_nan_count = vectorFromArray(negativeNanCounts, new Uint32());
   }
+  columns.zone_length = vectorFromArray(zoneLengths, new Uint64());
   const table = new ArrowTable(arrowSchema, columns);
   return tableToIPC(table, 'file');
 }
@@ -268,7 +275,29 @@ function seedSchemaVersion(metadata: ReadonlyMap<string, string>): 0 | 1 {
   throw new LanceError('UNSUPPORTED_FEATURE', `Unsupported zone write seed version ${version}`);
 }
 
-function readSeedValue(value: unknown, label: string): LancePrimitiveValue {
+function readSeedValue(vector: ArrowVector, index: number, logicalType: string, label: string): LancePrimitiveValue {
+  if (!vector.isValid(index)) return null;
+  if (logicalType === 'date32:day' || logicalType === 'date64:ms' ||
+      logicalType.startsWith('timestamp:') || logicalType.startsWith('decimal:')) {
+    let offset = index;
+    for (const chunk of vector.data) {
+      if (offset >= chunk.length) {
+        offset -= chunk.length;
+        continue;
+      }
+      if (logicalType.startsWith('decimal:')) {
+        const words = chunk.values as Uint32Array;
+        let value = 0n;
+        for (let word = chunk.stride - 1; word >= 0; word -= 1) {
+          value = (value << 32n) | BigInt(words[offset * chunk.stride + word]!);
+        }
+        return BigInt.asIntN(chunk.stride * 32, value);
+      }
+      return (chunk.values as Int32Array | BigInt64Array)[offset]!;
+    }
+    throw new LanceError('CORRUPT_FILE', `Zone write seed ${label} is outside its array`);
+  }
+  const value: unknown = vector.get(index);
   if (value === null || typeof value === 'boolean' || typeof value === 'number' ||
       typeof value === 'bigint' || typeof value === 'string' || value instanceof Uint8Array) {
     return value;
@@ -333,8 +362,8 @@ export async function readLanceZoneWriteSeeds(
   let totalNullCount = 0n;
   const zoneNullCounts: number[] = [];
   for (let index = 0; index < table.numRows; index += 1) {
-    const min = readSeedValue(mins.get(index), 'minimum');
-    const max = readSeedValue(maxs.get(index), 'maximum');
+    const min = readSeedValue(mins, index, field.logicalType, 'minimum');
+    const max = readSeedValue(maxs, index, field.logicalType, 'maximum');
     const nullCount = nullCounts.get(index);
     const nanCount = nanCounts.get(index);
     const negativeNanCount = negativeNanCounts?.get(index) ?? 0;

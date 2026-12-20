@@ -516,7 +516,7 @@ function validateTreeDataFile(
   if (new Set(dataFile.fieldIds).size !== dataFile.fieldIds.length) {
     throw new LanceError('CORRUPT_FILE', 'Fragment-tree data file contains duplicate field mappings');
   }
-  if (dataFile.fileMajorVersion === 0 && dataFile.fileMinorVersion === 0) {
+  if (dataFile.fileMajorVersion === 0 && dataFile.fileMinorVersion <= 2) {
     if (
       dataFile.columnIndices.length !== 0 ||
       dataFile.fieldIds.some((fieldId, index) => index > 0 && fieldId <= dataFile.fieldIds[index - 1]!)

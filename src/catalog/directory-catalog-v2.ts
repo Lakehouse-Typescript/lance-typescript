@@ -601,7 +601,7 @@ export class LanceDirectoryCatalogV2 {
     await appendLanceDataset(
       this.manifestStorage,
       makeManifestTable(snapshot.dataset, [row]),
-      { maxCommitRetries: 0 },
+      { expectedVersion: snapshot.dataset.version, maxCommitRetries: 0 },
     );
   }
 
@@ -647,10 +647,43 @@ export class LanceDirectoryCatalogV2 {
     return [...paths];
   }
 
-  private async ensureTableDataCanBeDeleted(tables: readonly CatalogObject[]): Promise<void> {
+  private async ensureTableDataCanBeDeleted(
+    tables: readonly CatalogObject[],
+    snapshot: ManifestSnapshot,
+  ): Promise<void> {
     if (tables.length === 0) return;
     if (this.storage.deleteIfExists === undefined) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Directory Catalog namespace deletion requires file deletion support');
+    }
+    const deleting = new Set(tables.map((table) => table.objectId));
+    for (const table of tables) {
+      const location = table.location;
+      if (location === undefined) {
+        throw new LanceError('CORRUPT_FILE', `Directory Catalog table ${table.objectId} has no location`);
+      }
+      const shared = snapshot.objects.find((other) =>
+        other.objectType === 'table' && !deleting.has(other.objectId) && other.location !== undefined &&
+        (other.location === location || other.location.startsWith(location + '/') ||
+          location.startsWith(other.location + '/')),
+      );
+      if (shared !== undefined) {
+        throw new LanceError(
+          'CONFLICT',
+          `Directory Catalog location ${location} overlaps table ${shared.objectId}`,
+        );
+      }
+      const rootDirectory = location.split('/')[0]!;
+      if (this.directoryListingEnabled && rootDirectory.endsWith(TABLE_DIRECTORY_SUFFIX)) {
+        const rootName = rootDirectory.slice(0, -TABLE_DIRECTORY_SUFFIX.length);
+        const isRootTable = table.objectId === rootName && location === rootDirectory;
+        if (rootName.length > 0 && !isRootTable &&
+            (await this.v1Catalog.tableExists({ id: [rootName] })).exists) {
+          throw new LanceError(
+            'CONFLICT',
+            `Directory Catalog location ${location} is also exposed as root table ${rootName}`,
+          );
+        }
+      }
     }
     await this.tableDataPaths(tables);
   }
@@ -688,7 +721,7 @@ export class LanceDirectoryCatalogV2 {
     await deleteLanceRows(
       this.manifestStorage,
       [...offsetsByFragment].map(([fragmentId, rowOffsets]) => ({ fragmentId, rowOffsets })),
-      { maxCommitRetries: 0 },
+      { expectedVersion: snapshot.dataset.version, maxCommitRetries: 0 },
     );
   }
 
@@ -738,7 +771,7 @@ export class LanceDirectoryCatalogV2 {
         rowOffsets: [object.rowOffset],
         rows: makeManifestRowTable(snapshot.dataset, preserved),
       }],
-      { maxCommitRetries: 0 },
+      { expectedVersion: snapshot.dataset.version, maxCommitRetries: 0 },
     );
   }
 
@@ -783,7 +816,7 @@ export class LanceDirectoryCatalogV2 {
         if (mode === 'create') throw new LanceError('CONFLICT', `Lance namespace ${objectId} already exists`);
         const descendants = this.namespaceDescendants(snapshot, id);
         const tables = descendants.filter((candidate) => candidate.objectType === 'table');
-        await this.ensureTableDataCanBeDeleted(tables);
+        await this.ensureTableDataCanBeDeleted(tables, snapshot);
         try {
           let deletionSnapshot = snapshot;
           if (existing.metadata !== metadata) {
@@ -800,7 +833,7 @@ export class LanceDirectoryCatalogV2 {
           }
           const currentDescendants = this.namespaceDescendants(deletionSnapshot, id);
           const currentTables = currentDescendants.filter((candidate) => candidate.objectType === 'table');
-          await this.ensureTableDataCanBeDeleted(currentTables);
+          await this.ensureTableDataCanBeDeleted(currentTables, deletionSnapshot);
           await this.deleteObjects(deletionSnapshot, currentDescendants);
           await this.deleteTableData(currentTables);
           return { properties: request.properties ?? {} };
@@ -877,7 +910,7 @@ export class LanceDirectoryCatalogV2 {
         throw new LanceError('CONFLICT', `Lance namespace ${objectId} is not empty`);
       }
       const tables = descendants.filter((candidate) => candidate.objectType === 'table');
-      await this.ensureTableDataCanBeDeleted(tables);
+      await this.ensureTableDataCanBeDeleted(tables, snapshot);
       try {
         await this.deleteObjects(snapshot, [object, ...descendants]);
         await this.deleteTableData(tables);
@@ -1087,32 +1120,7 @@ export class LanceDirectoryCatalogV2 {
       if (object.location === undefined) {
         throw new LanceError('CORRUPT_FILE', `Directory Catalog table ${identifier.objectId} has no location`);
       }
-      const rootDirectoryName =
-        this.directoryListingEnabled && !object.location.includes('/') &&
-          object.location.endsWith(TABLE_DIRECTORY_SUFFIX)
-          ? object.location.slice(0, -TABLE_DIRECTORY_SUFFIX.length)
-          : undefined;
-      if (
-        rootDirectoryName !== undefined &&
-        (identifier.namespace.length > 0 || rootDirectoryName !== identifier.name)
-      ) {
-        throw new LanceError(
-          'CONFLICT',
-          `Directory Catalog location ${object.location} is also exposed as root table ${rootDirectoryName}`,
-        );
-      }
-      const otherTable = snapshot.objects.find((candidate) =>
-        candidate.objectType === 'table' && candidate.objectId !== object.objectId &&
-        candidate.location === object.location,
-      );
-      if (otherTable !== undefined) {
-        throw new LanceError(
-          'CONFLICT',
-          `Directory Catalog location ${object.location} is also used by table ${otherTable.objectId}`,
-        );
-      }
-
-      await this.ensureTableDataCanBeDeleted([object]);
+      await this.ensureTableDataCanBeDeleted([object], snapshot);
       const tableUri = this.storage.getRootUri === undefined
         ? undefined
         : directoryCatalogTableUri(this.storage, object.location);

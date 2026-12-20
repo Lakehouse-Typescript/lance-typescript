@@ -408,7 +408,7 @@ function encodeManifestProto(
         rewrites.set(fragment.id, { firstFragmentId, newFragments: group.newFragments });
       }
     }
-    if (rewrittenFragmentGroups.length > 0 && appendedFragments.length > 0) {
+    if (rewrittenFragmentGroups.some((group) => group.newFragments.length > 0) && appendedFragments.length > 0) {
       throw new LanceError('INVALID_ARGUMENT', 'A fragment rewrite cannot be combined with appended fragments');
     }
     const chunks: Uint8Array[] = [];

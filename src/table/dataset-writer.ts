@@ -2,24 +2,16 @@ import {
   Binary,
   BinaryView,
   Bool,
-  DateDay,
-  DateMillisecond,
+  Date_,
+  DateUnit,
   Decimal,
   Dictionary,
-  DurationMillisecond,
-  DurationNanosecond,
-  DurationSecond,
-  DurationMicrosecond,
+  Duration,
   Field as ArrowField,
   FixedSizeBinary,
   FixedSizeList,
-  Float16,
-  Float32,
-  Float64,
-  Int8,
-  Int16,
-  Int32,
-  Int64,
+  Float,
+  Int,
   LargeBinary,
   LargeList,
   LargeUtf8,
@@ -29,18 +21,10 @@ import {
   RecordBatch,
   Struct,
   Table,
-  TimeMicrosecond,
-  TimeMillisecond,
-  TimeNanosecond,
-  TimeSecond,
-  TimestampMicrosecond,
-  TimestampMillisecond,
-  TimestampNanosecond,
-  TimestampSecond,
-  Uint8,
-  Uint16,
-  Uint32,
-  Uint64,
+  Precision,
+  Time,
+  TimeUnit,
+  Timestamp,
   Utf8,
   Utf8View,
   Vector,
@@ -161,12 +145,28 @@ function bfloat16BytesToNumber(value: Uint8Array): number {
   return view.getFloat32(0, true);
 }
 
+function fileVersionReadOptions(options: {
+  readonly fileVersion?: LanceFileVersion;
+  readonly enableUnstableFileVersion23?: boolean;
+}): { readonly enableUnstableFileVersion23?: boolean } {
+  const enabled = options.enableUnstableFileVersion23;
+  if (enabled !== undefined && typeof enabled !== 'boolean') {
+    throw new LanceError('INVALID_ARGUMENT', 'The enableUnstableFileVersion23 option must be a boolean');
+  }
+  const writesVersion23 = options.fileVersion?.major === 2 && options.fileVersion.minor === 3;
+  if (writesVersion23 && enabled === false) {
+    throw new LanceError('INVALID_ARGUMENT', 'Lance 2.3 requires enableUnstableFileVersion23 to be enabled');
+  }
+  return enabled === undefined && !writesVersion23 ? {} : { enableUnstableFileVersion23: enabled ?? true };
+}
+
 function datasetOpenOptions(options: {
   readonly branch?: string;
   readonly signal?: AbortSignal;
   readonly enableUnstableDataOverlayFiles?: boolean;
   readonly compressionCodecs?: LanceCompressionCodecs;
   readonly fileVersion?: LanceFileVersion;
+  readonly enableUnstableFileVersion23?: boolean;
   readonly externalManifestStore?: LanceExternalManifestStore;
   readonly enableUnstableFragmentTrees?: boolean;
 }) {
@@ -180,21 +180,58 @@ function datasetOpenOptions(options: {
       ? {}
       : { enableUnstableFragmentTrees: options.enableUnstableFragmentTrees }),
     ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
-    ...(options.fileVersion?.major === 2 && options.fileVersion.minor === 3
-      ? { enableUnstableFileVersion23: true }
-      : {}),
+    ...fileVersionReadOptions(options),
     ...(options.externalManifestStore === undefined
       ? {}
       : { externalManifestStore: options.externalManifestStore }),
   };
 }
 
+function openPublishedLanceDataset(
+  storage: LanceWritableStorage,
+  openOptions: ReturnType<typeof datasetOpenOptions>,
+  version: bigint,
+): Promise<LanceDataset> {
+  // A published version remains available even if cancellation arrives during publication.
+  const { signal: _signal, ...options } = openOptions;
+  return LanceDataset.open(storage, { ...options, version });
+}
+
 export interface LanceExternalManifestOptions {
   readonly externalManifestStore?: LanceExternalManifestStore;
 }
 
+export interface LanceDatasetWriteOptions extends LanceExternalManifestOptions {
+  /** Allows operations and their returned datasets to read Lance 2.3 files. */
+  readonly enableUnstableFileVersion23?: boolean;
+}
+
+interface LanceVersionPrecondition {
+  /** Require this version to be current and fail if another commit wins. */
+  readonly expectedVersion?: bigint;
+}
+
+function validateExpectedVersion(version: bigint | undefined): void {
+  if (version !== undefined && (typeof version !== 'bigint' || version < 1n)) {
+    throw new LanceError('INVALID_ARGUMENT', 'Expected Lance dataset version must be a positive bigint');
+  }
+}
+
+function requireExpectedVersion(version: bigint | undefined, current: LanceDataset): void {
+  if (version !== undefined && current.version !== version) {
+    throw new LanceError('CONFLICT', `Expected Lance dataset version ${version}, found ${current.version}`);
+  }
+}
+
+function requireUnchangedVersion(version: bigint | undefined): void {
+  if (version !== undefined) {
+    throw new LanceError('CONFLICT', 'Lance dataset version changed before commit');
+  }
+}
+
 interface LanceManifestPublishOptions extends LanceExternalManifestOptions {
   readonly branch?: string;
+  readonly signal?: AbortSignal;
 }
 
 async function manifestBytesMatch(
@@ -233,6 +270,7 @@ async function publishLanceManifest(
   manifestBytes: Uint8Array,
   options: LanceManifestPublishOptions,
 ): Promise<boolean> {
+  options.signal?.throwIfAborted();
   const canonicalPath = formatLanceManifestPath(version, naming);
   const externalManifestStore = options.externalManifestStore;
   if (externalManifestStore === undefined) {
@@ -246,6 +284,14 @@ async function publishLanceManifest(
   if (!await storage.writeIfAbsent(stagedPath, manifestBytes)) {
     throw new LanceError('IO_FAILURE', 'Generated staged Lance manifest path already exists');
   }
+  if (options.signal?.aborted) {
+    try {
+      await storage.deleteIfExists?.(stagedPath);
+    } catch {
+      // The stage is unreferenced until the catalog creates the version.
+    }
+    options.signal.throwIfAborted();
+  }
   let record;
   try {
     record = await externalManifestStore.createVersion({
@@ -256,16 +302,24 @@ async function publishLanceManifest(
       ...(options.branch === undefined ? {} : { branch: options.branch }),
     });
   } catch (error) {
-    if (error instanceof LanceError && error.lanceCode === 'CONFLICT') {
-      try {
-        const existing = await externalManifestStore.getVersion(version, options.branch);
-        if (existing.manifestPath !== stagedPath) await storage.deleteIfExists?.(stagedPath);
-      } catch {
-        // Keep the stage when the catalog cannot confirm which path owns the version.
+    if (!(error instanceof LanceError) || error.lanceCode !== 'CONFLICT') throw error;
+    try {
+      const existing = await externalManifestStore.getVersion(version, options.branch);
+      if (existing.version !== version) throw error;
+      if (resolveExternalManifestPath(storage, existing.manifestPath) === stagedPath) {
+        record = existing;
+      } else {
+        try {
+          await storage.deleteIfExists?.(stagedPath);
+        } catch {
+          // The catalog owns a different stage, so this one is unreferenced.
+        }
+        return false;
       }
-      return false;
+    } catch {
+      // The catalog could have registered this stage before reporting a conflict.
+      throw error;
     }
-    throw error;
   }
 
   if (record.version !== version) {
@@ -293,41 +347,43 @@ function metadataBytes(metadata: ReadonlyMap<string, string>): ReadonlyMap<strin
   return encoded;
 }
 
+function arrowTimeUnit(unit: TimeUnit): string {
+  switch (unit) {
+    case TimeUnit.SECOND: return 's';
+    case TimeUnit.MILLISECOND: return 'ms';
+    case TimeUnit.MICROSECOND: return 'us';
+    case TimeUnit.NANOSECOND: return 'ns';
+    default: throw new LanceError('INVALID_ARGUMENT', 'Arrow time unit is invalid');
+  }
+}
+
 function arrowPrimitiveType(type: ArrowDataType): string {
   if (type instanceof Dictionary) {
     return arrowPrimitiveType(type.dictionary);
   }
   if (type instanceof Null) return 'null';
   if (type instanceof Bool) return 'bool';
-  if (type instanceof Int8) return 'int8';
-  if (type instanceof Int16) return 'int16';
-  if (type instanceof Int32) return 'int32';
-  if (type instanceof Int64) return 'int64';
-  if (type instanceof Uint8) return 'uint8';
-  if (type instanceof Uint16) return 'uint16';
-  if (type instanceof Uint32) return 'uint32';
-  if (type instanceof Uint64) return 'uint64';
-  if (type instanceof Float16) return 'halffloat';
-  if (type instanceof Float32) return 'float';
-  if (type instanceof Float64) return 'double';
+  if (type instanceof Int && [8, 16, 32, 64].includes(type.bitWidth)) {
+    return `${type.isSigned ? 'int' : 'uint'}${type.bitWidth}`;
+  }
+  if (type instanceof Float) {
+    switch (type.precision) {
+      case Precision.HALF: return 'halffloat';
+      case Precision.SINGLE: return 'float';
+      case Precision.DOUBLE: return 'double';
+    }
+  }
   if (type instanceof Utf8 || type instanceof Utf8View) return 'string';
   if (type instanceof LargeUtf8) return 'large_string';
   if (type instanceof Binary || type instanceof BinaryView) return 'binary';
   if (type instanceof LargeBinary) return 'large_binary';
-  if (type instanceof DateDay) return 'date32:day';
-  if (type instanceof DateMillisecond) return 'date64:ms';
-  if (type instanceof TimeSecond) return 'time32:s';
-  if (type instanceof TimeMillisecond) return 'time32:ms';
-  if (type instanceof TimeMicrosecond) return 'time64:us';
-  if (type instanceof TimeNanosecond) return 'time64:ns';
-  if (type instanceof TimestampSecond) return `timestamp:s${type.timezone ? `:${type.timezone}` : ''}`;
-  if (type instanceof TimestampMillisecond) return `timestamp:ms${type.timezone ? `:${type.timezone}` : ''}`;
-  if (type instanceof TimestampMicrosecond) return `timestamp:us${type.timezone ? `:${type.timezone}` : ''}`;
-  if (type instanceof TimestampNanosecond) return `timestamp:ns${type.timezone ? `:${type.timezone}` : ''}`;
-  if (type instanceof DurationSecond) return 'duration:s';
-  if (type instanceof DurationMillisecond) return 'duration:ms';
-  if (type instanceof DurationMicrosecond) return 'duration:us';
-  if (type instanceof DurationNanosecond) return 'duration:ns';
+  if (type instanceof Date_) {
+    if (type.unit === DateUnit.DAY) return 'date32:day';
+    if (type.unit === DateUnit.MILLISECOND) return 'date64:ms';
+  }
+  if (type instanceof Time) return `time${type.bitWidth}:${arrowTimeUnit(type.unit)}`;
+  if (type instanceof Timestamp) return `timestamp:${arrowTimeUnit(type.unit)}${type.timezone ? `:${type.timezone}` : ''}`;
+  if (type instanceof Duration) return `duration:${arrowTimeUnit(type.unit)}`;
   if (type instanceof Decimal) {
     const logicalType = `decimal:${type.bitWidth}:${type.precision}:${type.scale}`;
     parseLanceDecimalType(logicalType, 'INVALID_ARGUMENT');
@@ -681,13 +737,8 @@ function convertArrowSchema(schema: Table['schema'] | RecordBatch['schema']): Ar
 
 function integerArrowValues(vector: ArrowVector, type: ArrowDataType): LancePrimitiveValue[] {
   if (
-    type instanceof Decimal || type instanceof DateDay || type instanceof DateMillisecond ||
-    type instanceof TimestampSecond || type instanceof TimestampMillisecond ||
-    type instanceof TimestampMicrosecond || type instanceof TimestampNanosecond ||
-    type instanceof TimeSecond || type instanceof TimeMillisecond ||
-    type instanceof TimeMicrosecond || type instanceof TimeNanosecond ||
-    type instanceof DurationSecond || type instanceof DurationMillisecond ||
-    type instanceof DurationMicrosecond || type instanceof DurationNanosecond
+    type instanceof Decimal || type instanceof Date_ || type instanceof Timestamp ||
+    type instanceof Time || type instanceof Duration
   ) {
     const values: LancePrimitiveValue[] = [];
     for (const chunk of vector.data) {
@@ -1507,7 +1558,8 @@ async function prepareBlobWriteTable(
       throw new LanceError('CORRUPT_FILE', 'Blob sidecar owner path must end in .lance');
     }
     const dataFileKey = fileName.slice(0, -'.lance'.length);
-    const sidecarPath = `${path}/${dataFileKey}/${blobSidecarName(blobId)}`;
+    const directory = path.slice(0, path.length - fileName.length);
+    const sidecarPath = `${directory}${dataFileKey}/${blobSidecarName(blobId)}`;
     if (dataFile.baseId === undefined) return `data/${sidecarPath}`;
     const basePath = basePaths.find((candidate) => candidate.id === dataFile.baseId);
     if (basePath === undefined) {
@@ -1728,49 +1780,6 @@ async function prepareBlobWriteTable(
   ): Promise<LancePrimitiveColumnValue> => {
     if (isBlobV2Field(field)) return prepareBlobValue(field, value, rowIndex);
     if (!blobPathBranchIds.has(field.id)) return value;
-    if (field.kind === 'repeated' && field.logicalType === 'map') {
-      if (value === null) {
-        if (!field.nullable) {
-          throw new LanceError('INVALID_ARGUMENT', `Map field ${field.name} row ${rowIndex} is not nullable`);
-        }
-        return null;
-      }
-      if (!Array.isArray(value)) {
-        throw new LanceError('INVALID_ARGUMENT', `Map field ${field.name} row ${rowIndex} must be an entry array or null`);
-      }
-      const entries = fieldsByParent.get(field.id)?.[0];
-      const entryChildren = entries === undefined ? [] : fieldsByParent.get(entries.id) ?? [];
-      const key = entryChildren[0];
-      const mapValue = entryChildren[1];
-      if (entries?.kind !== 'parent' || entries.logicalType !== 'struct' ||
-          entryChildren.length !== 2 || key?.name !== 'key' || mapValue?.name !== 'value') {
-        throw new LanceError('INVALID_ARGUMENT', `Map field ${field.name} has an invalid entries schema`);
-      }
-      return Promise.all(value.map(async (entry) => {
-        if (Array.isArray(entry)) {
-          if (entry.length !== 2) {
-            throw new LanceError('INVALID_ARGUMENT', `Map field ${field.name} entries must contain key and value`);
-          }
-          return [entry[0] as LancePrimitiveColumnValue,
-            await transformBlobPaths(mapValue, entry[1] as LancePrimitiveColumnValue, rowIndex)];
-        }
-        if (!isBlobInputRecord(entry)) {
-          throw new LanceError('INVALID_ARGUMENT', `Map field ${field.name} entries must be key/value pairs`);
-        }
-        if (!Object.prototype.hasOwnProperty.call(entry, key.name) ||
-            !Object.prototype.hasOwnProperty.call(entry, mapValue.name)) {
-          throw new LanceError('INVALID_ARGUMENT', `Map field ${field.name} entry is missing key or value`);
-        }
-        return {
-          ...entry,
-          [mapValue.name]: await transformBlobPaths(
-            mapValue,
-            entry[mapValue.name] as LancePrimitiveColumnValue,
-            rowIndex,
-          ),
-        };
-      }));
-    }
     if (field.kind === 'repeated' &&
         (field.logicalType === 'list' || field.logicalType === 'large_list')) {
       if (value === null) {
@@ -1866,10 +1875,11 @@ async function writePreparedBlobPayloads(
 ): Promise<readonly string[]> {
   const fileName = dataPath.split('/').at(-1)!;
   const fileKey = fileName.endsWith('.lance') ? fileName.slice(0, -'.lance'.length) : fileName;
+  const directory = dataPath.slice(0, dataPath.length - fileName.length);
   const writtenPaths: string[] = [];
   try {
     for (const sidecar of prepared.sidecars) {
-      const path = `data/${dataPath}/${fileKey}/${blobSidecarName(sidecar.id)}`;
+      const path = `data/${directory}${fileKey}/${blobSidecarName(sidecar.id)}`;
       if (!await storage.writeIfAbsent(path, sidecar.contents)) {
         throw new LanceError('IO_FAILURE', 'Generated Blob sidecar path already exists');
       }
@@ -1948,11 +1958,12 @@ function dataFileMetadata(
     return false;
   };
   for (const field of schema.fields) {
+    if (isBlobChild(field) || packedChildIds.has(field.id)) continue;
     fieldIds.push(field.id);
     const columnIndex = physicalColumnIndices.get(field.id);
     if (columnIndex !== undefined) {
       columnIndices.push(columnIndex);
-    } else if (field.kind === 'leaf' && !packedChildIds.has(field.id) && !isBlobChild(field)) {
+    } else if (field.kind === 'leaf') {
       throw new LanceError('INTERNAL_ERROR', `Leaf field ${field.id} has no physical data column`);
     } else {
       columnIndices.push(-1);
@@ -2086,7 +2097,7 @@ function encodeOverwriteTransaction(
   ]);
 }
 
-export interface CreateLanceDatasetOptions extends LanceExternalManifestOptions {
+export interface CreateLanceDatasetOptions extends LanceDatasetWriteOptions {
   readonly branch?: string;
   readonly allowExternalBlobOutsideBases?: boolean;
   readonly basePaths?: readonly LanceManifestBasePath[];
@@ -2099,7 +2110,7 @@ export interface CreateLanceDatasetOptions extends LanceExternalManifestOptions 
   readonly enableUnstableFragmentTrees?: boolean;
 }
 
-export interface CreateLanceZoneMapIndexOptions extends LanceExternalManifestOptions {
+export interface CreateLanceZoneMapIndexOptions extends LanceDatasetWriteOptions {
   readonly branch?: string;
   readonly compressionCodecs?: LanceCompressionCodecs;
   readonly enableUnstableDataOverlayFiles?: boolean;
@@ -2113,7 +2124,7 @@ export interface CreateLanceZoneMapIndexOptions extends LanceExternalManifestOpt
   readonly storeNullBitmap?: boolean;
 }
 
-export interface CreateLanceBTreeIndexOptions extends LanceExternalManifestOptions {
+export interface CreateLanceBTreeIndexOptions extends LanceDatasetWriteOptions {
   readonly branch?: string;
   readonly compressionCodecs?: LanceCompressionCodecs;
   readonly enableUnstableDataOverlayFiles?: boolean;
@@ -2124,7 +2135,7 @@ export interface CreateLanceBTreeIndexOptions extends LanceExternalManifestOptio
   readonly signal?: AbortSignal;
 }
 
-export interface CreateLanceBitmapIndexOptions extends LanceExternalManifestOptions {
+export interface CreateLanceBitmapIndexOptions extends LanceDatasetWriteOptions {
   readonly branch?: string;
   readonly compressionCodecs?: LanceCompressionCodecs;
   readonly enableUnstableDataOverlayFiles?: boolean;
@@ -2135,7 +2146,7 @@ export interface CreateLanceBitmapIndexOptions extends LanceExternalManifestOpti
   readonly signal?: AbortSignal;
 }
 
-export interface CreateLanceBloomFilterIndexOptions extends LanceExternalManifestOptions {
+export interface CreateLanceBloomFilterIndexOptions extends LanceDatasetWriteOptions {
   readonly branch?: string;
   readonly compressionCodecs?: LanceCompressionCodecs;
   readonly enableUnstableDataOverlayFiles?: boolean;
@@ -2148,7 +2159,7 @@ export interface CreateLanceBloomFilterIndexOptions extends LanceExternalManifes
   readonly signal?: AbortSignal;
 }
 
-export interface CreateLanceFtsIndexOptions extends LanceExternalManifestOptions {
+export interface CreateLanceFtsIndexOptions extends LanceDatasetWriteOptions {
   readonly branch?: string;
   readonly enableUnstableDataOverlayFiles?: boolean;
   readonly enableUnstableFragmentTrees?: boolean;
@@ -2161,7 +2172,7 @@ export interface CreateLanceFtsIndexOptions extends LanceExternalManifestOptions
   readonly withPosition?: boolean;
 }
 
-export interface CreateLanceIvfFlatIndexOptions extends LanceExternalManifestOptions {
+export interface CreateLanceIvfFlatIndexOptions extends LanceDatasetWriteOptions {
   readonly branch?: string;
   readonly compressionCodecs?: LanceCompressionCodecs;
   readonly enableUnstableDataOverlayFiles?: boolean;
@@ -2202,7 +2213,7 @@ export interface CreateLanceIvfHnswSqIndexOptions extends CreateLanceIvfSqIndexO
   readonly hnsw?: Partial<LanceHnswBuildParams>;
 }
 
-export interface MigrateLanceStableRowIdsOptions extends LanceExternalManifestOptions {
+export interface MigrateLanceStableRowIdsOptions extends LanceDatasetWriteOptions {
   /** Selects the branch to update. Defaults to `main`. */
   readonly branch?: string;
   readonly enableUnstableDataOverlayFiles?: boolean;
@@ -2211,7 +2222,7 @@ export interface MigrateLanceStableRowIdsOptions extends LanceExternalManifestOp
   readonly signal?: AbortSignal;
 }
 
-export interface AppendLanceDatasetOptions extends LanceExternalManifestOptions {
+export interface AppendLanceDatasetOptions extends LanceDatasetWriteOptions, LanceVersionPrecondition {
   /** Selects the branch to update. Defaults to `main`. */
   readonly branch?: string;
   readonly allowExternalBlobOutsideBases?: boolean;
@@ -2225,7 +2236,7 @@ export interface AppendLanceDatasetOptions extends LanceExternalManifestOptions 
   readonly maxCommitRetries?: number;
 }
 
-export interface CompactLanceDatasetOptions extends LanceExternalManifestOptions {
+export interface CompactLanceDatasetOptions extends LanceDatasetWriteOptions {
   /** Selects the branch to update. Defaults to `main`. */
   readonly branch?: string;
   readonly blobPackFileSizeThreshold?: number;
@@ -2250,7 +2261,7 @@ export interface LanceSchemaProjection {
   readonly dropFieldIds?: readonly number[];
 }
 
-export interface ProjectLanceSchemaOptions extends LanceExternalManifestOptions {
+export interface ProjectLanceSchemaOptions extends LanceDatasetWriteOptions {
   /** Selects the branch to update. Defaults to `main`. */
   readonly branch?: string;
   readonly enableUnstableDataOverlayFiles?: boolean;
@@ -2273,7 +2284,7 @@ export interface UpdateLanceDatasetMetadata {
   readonly fieldMetadata?: ReadonlyMap<number, LanceStringMapUpdate>;
 }
 
-export interface UpdateLanceDatasetMetadataOptions extends LanceExternalManifestOptions {
+export interface UpdateLanceDatasetMetadataOptions extends LanceDatasetWriteOptions {
   /** Selects the branch to update. Defaults to `main`. */
   readonly branch?: string;
   readonly enableUnstableDataOverlayFiles?: boolean;
@@ -2293,7 +2304,7 @@ export interface AddLanceColumnsBackfill {
   readonly rows: Table | RecordBatch;
 }
 
-export interface AddLanceColumnsOptions extends LanceExternalManifestOptions {
+export interface AddLanceColumnsOptions extends LanceDatasetWriteOptions {
   /** Selects the branch to update. Defaults to `main`. */
   readonly branch?: string;
   readonly backfills?: readonly AddLanceColumnsBackfill[];
@@ -2311,7 +2322,7 @@ export interface ReplaceLanceColumnsSelection {
   readonly rows: Table | RecordBatch;
 }
 
-export interface ReplaceLanceColumnsOptions extends LanceExternalManifestOptions, BlobWriteConfiguration {
+export interface ReplaceLanceColumnsOptions extends LanceDatasetWriteOptions, BlobWriteConfiguration {
   /** Selects the branch to update. Defaults to `main`. */
   readonly branch?: string;
   /** Defaults to true, matching the Lance transaction contract. */
@@ -2329,7 +2340,7 @@ export interface DeleteLanceRowsSelection {
   readonly rowOffsets: readonly (bigint | number)[];
 }
 
-export interface DeleteLanceRowsOptions extends LanceExternalManifestOptions {
+export interface DeleteLanceRowsOptions extends LanceDatasetWriteOptions, LanceVersionPrecondition {
   /** Selects the branch to update. Defaults to `main`. */
   readonly branch?: string;
   readonly enableUnstableDataOverlayFiles?: boolean;
@@ -2345,7 +2356,7 @@ export interface UpdateLanceRowsSelection {
   readonly rows: Table | RecordBatch;
 }
 
-export interface UpdateLanceRowsOptions extends LanceExternalManifestOptions, BlobWriteConfiguration {
+export interface UpdateLanceRowsOptions extends LanceDatasetWriteOptions, BlobWriteConfiguration, LanceVersionPrecondition {
   /** Selects the branch to update. Defaults to `main`. */
   readonly branch?: string;
   readonly compressionEncoders?: LanceCompressionEncoders;
@@ -2490,6 +2501,7 @@ export async function createLanceDataset(
   input: Table | RecordBatch,
   options: CreateLanceDatasetOptions = {},
 ): Promise<LanceDataset> {
+  const openOptions = datasetOpenOptions(options);
   storage = storageForLanceBranch(storage, options.branch);
   if (options.enableStableRowIds !== undefined && typeof options.enableStableRowIds !== 'boolean') {
     throw new LanceError('INVALID_ARGUMENT', 'The enableStableRowIds option must be a boolean');
@@ -2592,7 +2604,7 @@ export async function createLanceDataset(
     throw new LanceError('INVALID_ARGUMENT', 'A Lance dataset already has a version 1 manifest');
   }
   return LanceDataset.open(storage, {
-    ...datasetOpenOptions(options),
+    ...openOptions,
     version: 1n,
   });
 }
@@ -2688,6 +2700,34 @@ function assertArrowSchemaCompatibleForAppend(
     schemaWithoutBlobChildren(candidate),
     schemaWithoutBlobChildren(existingSchema),
   );
+}
+
+function alignArrowTableForAppend(table: WritableArrowTable, dataset: LanceDataset): WritableArrowTable {
+  // Arrow assigns fresh IDs, while projected tables retain their original IDs.
+  const incoming = schemaWithoutBlobChildren(table.schema).fields;
+  const existing = schemaWithoutBlobChildren({
+    fields: dataset.manifest.fields,
+    metadata: dataset.manifest.schemaMetadata,
+  }).fields;
+  const ids = new Map(incoming.map((field, index) => [field.id, existing[index]!.id]));
+  let nextId = dataset.manifest.fields.reduce((max, field) => Math.max(max, field.id), -1) + 1;
+  for (const field of table.schema.fields) {
+    if (ids.has(field.id)) continue;
+    const parentId = ids.get(field.parentId);
+    const matching = dataset.manifest.fields.find((candidate) =>
+      candidate.parentId === parentId && candidate.name === field.name);
+    ids.set(field.id, matching?.id ?? nextId++);
+  }
+  const fields = table.schema.fields.map((field): LanceFieldDescriptor => ({
+    ...field,
+    id: ids.get(field.id)!,
+    parentId: field.parentId === -1 ? -1 : ids.get(field.parentId)!,
+  }));
+  return {
+    ...table,
+    schema: { ...table.schema, fields },
+    columns: table.columns.map((column) => ({ ...column, fieldId: ids.get(column.fieldId)! })),
+  };
 }
 
 function appendFileVersion(
@@ -3002,51 +3042,61 @@ export async function createLanceZoneMapIndex(
       },
       {
         ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
-        ...(options.fileVersion?.major === 2 && options.fileVersion.minor === 3
-          ? { enableUnstableFileVersion23: true }
-          : {}),
+        ...fileVersionReadOptions(options),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       },
     );
-    if (!await storage.writeIfAbsent(segment.filePath, segment.fileContents)) {
-      throw new LanceError('IO_FAILURE', 'Generated Zone Map index path already exists');
-    }
-
-    const previousSection = await readIndexSectionBytes(storage, current, options.signal);
-    const updatedSection = updateIndexSectionForReplacement(previousSection, current, name, segment.metadata);
     const transactionUuid = uuidV4().text;
     const transactionFile = `${current.version}-${transactionUuid}.txn`;
-    const transaction = encodeCreateIndexTransaction(
-      current.version,
-      transactionUuid,
-      segment.metadata,
-      updatedSection.removedMetadata,
-    );
-    if (!await storage.writeIfAbsent(`_transactions/${transactionFile}`, transaction)) {
-      throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
-    }
-
+    let wroteIndex = false;
+    let wroteTransaction = false;
+    // An unknown publication outcome must retain the files referenced by the manifest.
+    let published: boolean | undefined = false;
     const nextVersion = current.version + 1n;
-    const manifest: LanceManifest = {
-      ...current.manifest,
-      version: nextVersion,
-      ...(current.manifest.fragmentTreePresent ? { fragments: [] } : {}),
-      transactionFile,
-      transactionSectionPosition: 0n,
-      indexSectionPosition: current.manifest.indexSectionPosition ?? 0n,
-    };
-    const manifestBytes = writeLanceManifestFile(manifest, {
-      transactionFile,
-      inlineTransaction: transaction,
-      indexSection: updatedSection.section,
-      preserveExistingManifest: current.manifest,
-    });
-    const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
-    if (await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options)) {
-      return LanceDataset.open(storage, { ...openOptions, version: nextVersion });
+    try {
+      if (!await storage.writeIfAbsent(segment.filePath, segment.fileContents)) {
+        throw new LanceError('IO_FAILURE', 'Generated Zone Map index path already exists');
+      }
+      wroteIndex = true;
+      const previousSection = await readIndexSectionBytes(storage, current, options.signal);
+      const updatedSection = updateIndexSectionForReplacement(previousSection, current, name, segment.metadata);
+      const transaction = encodeCreateIndexTransaction(
+        current.version,
+        transactionUuid,
+        segment.metadata,
+        updatedSection.removedMetadata,
+      );
+      if (!await storage.writeIfAbsent(`_transactions/${transactionFile}`, transaction)) {
+        throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
+      }
+      wroteTransaction = true;
+      const manifest: LanceManifest = {
+        ...current.manifest,
+        version: nextVersion,
+        ...(current.manifest.fragmentTreePresent ? { fragments: [] } : {}),
+        transactionFile,
+        transactionSectionPosition: 0n,
+        indexSectionPosition: current.manifest.indexSectionPosition ?? 0n,
+      };
+      const manifestBytes = writeLanceManifestFile(manifest, {
+        transactionFile,
+        inlineTransaction: transaction,
+        indexSection: updatedSection.section,
+        preserveExistingManifest: current.manifest,
+      });
+      const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
+      options.signal?.throwIfAborted();
+      published = undefined;
+      published = await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options);
+    } finally {
+      if (published === false) {
+        await Promise.all([
+          ...(wroteIndex ? [storage.deleteIfExists?.(segment.filePath)] : []),
+          ...(wroteTransaction ? [storage.deleteIfExists?.(`_transactions/${transactionFile}`)] : []),
+        ]);
+      }
     }
-
-    await storage.deleteIfExists?.(segment.filePath);
+    if (published) return openPublishedLanceDataset(storage, openOptions, nextVersion);
     const latest = await LanceDataset.open(storage, openOptions);
     if (latest.version <= current.version) {
       throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
@@ -3081,10 +3131,12 @@ export async function createLanceFtsIndex(
   const openOptions = datasetOpenOptions(options);
   const requestedTokenizer = options.tokenizer ?? {};
   const baseTokenizer: LanceFtsBaseTokenizer = requestedTokenizer.baseTokenizer ?? 'simple';
-  if (requestedTokenizer.splitIdentifiers !== undefined ||
-      requestedTokenizer.splitOnNumerics !== undefined ||
-      requestedTokenizer.preserveOriginal !== undefined ||
-      requestedTokenizer.indexOperators !== undefined) {
+  if (baseTokenizer !== 'code' && (
+    requestedTokenizer.splitIdentifiers !== undefined ||
+    requestedTokenizer.splitOnNumerics !== undefined ||
+    requestedTokenizer.preserveOriginal !== undefined ||
+    requestedTokenizer.indexOperators !== undefined
+  )) {
     throw new LanceError('INVALID_ARGUMENT', 'Code tokenizer options require the code base tokenizer');
   }
   if (baseTokenizer !== 'ngram' && (
@@ -3163,7 +3215,7 @@ export async function createLanceFtsIndex(
       }
     };
 
-    let published = false;
+    let published: boolean | undefined = false;
     const nextVersion = current.version + 1n;
     try {
       const rowIdIterator = current.scanPrimitiveColumn(-3, options.signal === undefined
@@ -3221,12 +3273,14 @@ export async function createLanceFtsIndex(
         preserveExistingManifest: current.manifest,
       });
       const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
+      options.signal?.throwIfAborted();
+      published = undefined;
       published = await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options);
     } catch (error) {
-      await cleanup();
+      if (published === false) await cleanup();
       throw error;
     }
-    if (published) return LanceDataset.open(storage, { ...openOptions, version: nextVersion });
+    if (published) return openPublishedLanceDataset(storage, openOptions, nextVersion);
     await cleanup();
 
     const latest = await LanceDataset.open(storage, openOptions);
@@ -3289,9 +3343,7 @@ export async function createLanceBTreeIndex(
       { uuid: indexUuid, name },
       {
         ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
-        ...(options.fileVersion?.major === 2 && options.fileVersion.minor === 3
-          ? { enableUnstableFileVersion23: true }
-          : {}),
+        ...fileVersionReadOptions(options),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       },
     );
@@ -3309,7 +3361,7 @@ export async function createLanceBTreeIndex(
       ]);
     };
 
-    let published = false;
+    let published: boolean | undefined = false;
     const nextVersion = current.version + 1n;
     try {
       if (!await storage.writeIfAbsent(segment.pageLookupPath, segment.pageLookupContents)) {
@@ -3348,10 +3400,12 @@ export async function createLanceBTreeIndex(
         preserveExistingManifest: current.manifest,
       });
       const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
+      options.signal?.throwIfAborted();
+      published = undefined;
       published = await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options);
-      if (published) return LanceDataset.open(storage, { ...openOptions, version: nextVersion });
+      if (published) return openPublishedLanceDataset(storage, openOptions, nextVersion);
     } finally {
-      if (!published) await cleanup();
+      if (published === false) await cleanup();
     }
 
     const latest = await LanceDataset.open(storage, openOptions);
@@ -3414,9 +3468,7 @@ export async function createLanceBitmapIndex(
       { uuid: indexUuid, name },
       {
         ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
-        ...(options.fileVersion?.major === 2 && options.fileVersion.minor === 3
-          ? { enableUnstableFileVersion23: true }
-          : {}),
+        ...fileVersionReadOptions(options),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       },
     );
@@ -3432,7 +3484,7 @@ export async function createLanceBitmapIndex(
       ]);
     };
 
-    let published = false;
+    let published: boolean | undefined = false;
     const nextVersion = current.version + 1n;
     try {
       if (!await storage.writeIfAbsent(segment.filePath, segment.fileContents)) {
@@ -3466,12 +3518,14 @@ export async function createLanceBitmapIndex(
         preserveExistingManifest: current.manifest,
       });
       const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
+      options.signal?.throwIfAborted();
+      published = undefined;
       published = await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options);
     } catch (error) {
-      await cleanup();
+      if (published === false) await cleanup();
       throw error;
     }
-    if (published) return LanceDataset.open(storage, { ...openOptions, version: nextVersion });
+    if (published) return openPublishedLanceDataset(storage, openOptions, nextVersion);
     await cleanup();
 
     const latest = await LanceDataset.open(storage, openOptions);
@@ -3534,9 +3588,7 @@ export async function createLanceBloomFilterIndex(
       { uuid: indexUuid, name, ...parameters },
       {
         ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
-        ...(options.fileVersion?.major === 2 && options.fileVersion.minor === 3
-          ? { enableUnstableFileVersion23: true }
-          : {}),
+        ...fileVersionReadOptions(options),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       },
     );
@@ -3552,7 +3604,7 @@ export async function createLanceBloomFilterIndex(
       ]);
     };
 
-    let published = false;
+    let published: boolean | undefined = false;
     const nextVersion = current.version + 1n;
     try {
       if (!await storage.writeIfAbsent(segment.filePath, segment.fileContents)) {
@@ -3586,12 +3638,14 @@ export async function createLanceBloomFilterIndex(
         preserveExistingManifest: current.manifest,
       });
       const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
+      options.signal?.throwIfAborted();
+      published = undefined;
       published = await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options);
     } catch (error) {
-      await cleanup();
+      if (published === false) await cleanup();
       throw error;
     }
-    if (published) return LanceDataset.open(storage, { ...openOptions, version: nextVersion });
+    if (published) return openPublishedLanceDataset(storage, openOptions, nextVersion);
     await cleanup();
 
     const latest = await LanceDataset.open(storage, openOptions);
@@ -3953,7 +4007,7 @@ async function createLanceIvfIndex(
       ]);
     };
 
-    let published = false;
+    let published: boolean | undefined = false;
     const nextVersion = current.version + 1n;
     try {
       if (!await storage.writeIfAbsent(indexPath, segment.indexFileContents)) {
@@ -3983,13 +4037,15 @@ async function createLanceIvfIndex(
         preserveExistingManifest: current.manifest,
       });
       const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
+      options.signal?.throwIfAborted();
+      published = undefined;
       published = await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options);
     } catch (error) {
-      await cleanup();
+      if (published === false) await cleanup();
       throw error;
     }
     if (published) {
-      return LanceDataset.open(storage, { ...openOptions, version: nextVersion });
+      return openPublishedLanceDataset(storage, openOptions, nextVersion);
     }
     await cleanup();
 
@@ -4121,15 +4177,38 @@ function fragmentsMatchExceptDeletion(
   });
 }
 
+function validateLanceRowSelections(
+  selections: readonly DeleteLanceRowsSelection[],
+  operation: 'delete' | 'update',
+): void {
+  if (!Array.isArray(selections)) {
+    throw new LanceError('INVALID_ARGUMENT', `Lance row ${operation} selections must be an array`);
+  }
+  for (const selection of selections) {
+    if (selection === null || typeof selection !== 'object') {
+      throw new LanceError('INVALID_ARGUMENT', `Each Lance row ${operation} must name a fragment and row offsets`);
+    }
+    if (typeof selection.fragmentId !== 'bigint' || selection.fragmentId < 0n) {
+      throw new LanceError('INVALID_ARGUMENT', 'Lance fragment ids must be non-negative');
+    }
+    if (!Array.isArray(selection.rowOffsets)) {
+      throw new LanceError('INVALID_ARGUMENT', 'Lance row offsets must be an array');
+    }
+    if (operation === 'update') {
+      const rows = 'rows' in selection ? selection.rows : undefined;
+      if (!Table.isTable(rows) && !RecordBatch.isRecordBatch(rows)) {
+        throw new LanceError('INVALID_ARGUMENT', 'Lance row updates require an Arrow Table or RecordBatch');
+      }
+    }
+  }
+}
+
 function normalizeDeleteSelections(
   selections: readonly DeleteLanceRowsSelection[],
   dataset: LanceDataset,
 ): Map<bigint, Set<bigint>> {
   const normalized = new Map<bigint, Set<bigint>>();
   for (const selection of selections) {
-    if (typeof selection.fragmentId !== 'bigint' || selection.fragmentId < 0n) {
-      throw new LanceError('INVALID_ARGUMENT', 'Lance fragment ids must be non-negative');
-    }
     const fragment = dataset.manifest.fragments.find((candidate) => candidate.id === selection.fragmentId);
     if (fragment === undefined) {
       throw new LanceError('INVALID_ARGUMENT', 'Lance dataset has no fragment id ' + selection.fragmentId);
@@ -5045,13 +5124,20 @@ function parseFtsTokenizerParameters(value: string): {
     ...(customStopWords === undefined ? {} : { customStopWords: customStopWords as string[] }),
     ...(maxTokenLength === null ? { maxTokenLength: null } :
       maxTokenLength === undefined ? {} : { maxTokenLength: maxTokenLength as number }),
-    ...(uintValue('min_ngram_length') === undefined ? {} : { minNgramLength: uintValue('min_ngram_length')! }),
-    ...(uintValue('max_ngram_length') === undefined ? {} : { maxNgramLength: uintValue('max_ngram_length')! }),
-    ...(params.prefix_only === undefined ? {} : { prefixOnly: booleanValue('prefix_only', false) }),
-    ...(params.split_identifiers === undefined ? {} : { splitIdentifiers: booleanValue('split_identifiers', false) }),
-    ...(params.split_on_numerics === undefined ? {} : { splitOnNumerics: booleanValue('split_on_numerics', true) }),
-    ...(params.preserve_original === undefined ? {} : { preserveOriginal: booleanValue('preserve_original', true) }),
-    ...(params.index_operators === undefined ? {} : { indexOperators: booleanValue('index_operators', false) }),
+    ...(baseTokenizer !== 'ngram' || uintValue('min_ngram_length') === undefined
+      ? {} : { minNgramLength: uintValue('min_ngram_length')! }),
+    ...(baseTokenizer !== 'ngram' || uintValue('max_ngram_length') === undefined
+      ? {} : { maxNgramLength: uintValue('max_ngram_length')! }),
+    ...(baseTokenizer !== 'ngram' || params.prefix_only === undefined
+      ? {} : { prefixOnly: booleanValue('prefix_only', false) }),
+    ...(baseTokenizer !== 'code' || params.split_identifiers === undefined
+      ? {} : { splitIdentifiers: booleanValue('split_identifiers', false) }),
+    ...(baseTokenizer !== 'code' || params.split_on_numerics === undefined
+      ? {} : { splitOnNumerics: booleanValue('split_on_numerics', true) }),
+    ...(baseTokenizer !== 'code' || params.preserve_original === undefined
+      ? {} : { preserveOriginal: booleanValue('preserve_original', true) }),
+    ...(baseTokenizer !== 'code' || params.index_operators === undefined
+      ? {} : { indexOperators: booleanValue('index_operators', false) }),
   });
   return { tokenizer, withPosition };
 }
@@ -5093,9 +5179,7 @@ async function readFtsTokenizerParameters(
     const reader = await LanceFileReader.open(file, {
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
-      ...(options.fileVersion?.major === 2 && options.fileVersion.minor === 3
-        ? { enableUnstableFileVersion23: true }
-        : {}),
+      ...fileVersionReadOptions(options),
     });
     const params = reader.schema.metadata.get('params');
     if (params === undefined) {
@@ -5143,9 +5227,7 @@ async function rebuildVectorIndexForRewrite(
     ? await readLanceIvfRqPcaModel(storage, dataset.manifest, metadata, field.id, {
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
-      ...(options.fileVersion?.major === 2 && options.fileVersion.minor === 3
-        ? { enableUnstableFileVersion23: true }
-        : {}),
+      ...fileVersionReadOptions(options),
     })
     : undefined;
   const rows: LanceVectorIndexRow[] = [];
@@ -5367,9 +5449,7 @@ async function rebuildIndexesForRewrite(
           name: metadata.name,
         }, {
           ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
-          ...(options.fileVersion?.major === 2 && options.fileVersion.minor === 3
-            ? { enableUnstableFileVersion23: true }
-            : {}),
+          ...fileVersionReadOptions(options),
           ...(options.signal === undefined ? {} : { signal: options.signal }),
         });
         metadataBytes = segment.metadata;
@@ -5383,9 +5463,7 @@ async function rebuildIndexesForRewrite(
           name: metadata.name,
         }, {
           ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
-          ...(options.fileVersion?.major === 2 && options.fileVersion.minor === 3
-            ? { enableUnstableFileVersion23: true }
-            : {}),
+          ...fileVersionReadOptions(options),
           ...(options.signal === undefined ? {} : { signal: options.signal }),
         });
         metadataBytes = segment.metadata;
@@ -5393,9 +5471,7 @@ async function rebuildIndexesForRewrite(
       } else if (kind === 'bloom_filter') {
         const parameters = await readLanceBloomFilterParameters(dataset, metadata, {
           ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
-          ...(options.fileVersion?.major === 2 && options.fileVersion.minor === 3
-            ? { enableUnstableFileVersion23: true }
-            : {}),
+          ...fileVersionReadOptions(options),
           ...(options.signal === undefined ? {} : { signal: options.signal }),
         });
         const segment = await buildLanceBloomFilterIndexSegment(storage, indexDataset, field, {
@@ -5404,9 +5480,7 @@ async function rebuildIndexesForRewrite(
           ...parameters,
         }, {
           ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
-          ...(options.fileVersion?.major === 2 && options.fileVersion.minor === 3
-            ? { enableUnstableFileVersion23: true }
-            : {}),
+          ...fileVersionReadOptions(options),
           ...(options.signal === undefined ? {} : { signal: options.signal }),
         });
         metadataBytes = segment.metadata;
@@ -5420,9 +5494,7 @@ async function rebuildIndexesForRewrite(
           storeNullBitmap: zoneMapDetailBoolean(metadata, 3, 'Zone Map has_null_bitmap'),
         }, {
           ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
-          ...(options.fileVersion?.major === 2 && options.fileVersion.minor === 3
-            ? { enableUnstableFileVersion23: true }
-            : {}),
+          ...fileVersionReadOptions(options),
           ...(options.signal === undefined ? {} : { signal: options.signal }),
         });
         metadataBytes = segment.metadata;
@@ -5706,6 +5778,54 @@ function projectedSchemaFields(
       throw new LanceError('INVALID_ARGUMENT', `A sibling field is already named ${field.name}`);
     }
   }
+
+  const childrenByParent = new Map<number, LanceFieldDescriptor[]>();
+  for (const field of fields) {
+    const children = childrenByParent.get(field.parentId) ?? [];
+    children.push(field);
+    childrenByParent.set(field.parentId, children);
+  }
+  for (const field of fields) {
+    const children = childrenByParent.get(field.id) ?? [];
+    if (field.kind === 'parent' && field.logicalType === 'struct' && children.length === 0) {
+      throw new LanceError('INVALID_ARGUMENT', `Struct field ${field.name} must retain at least one child`);
+    }
+    if (field.kind !== 'repeated') continue;
+    if (children.length !== 1) {
+      throw new LanceError('INVALID_ARGUMENT', `Repeated field ${field.name} must retain its child`);
+    }
+    if (field.logicalType === 'map') {
+      const entries = children[0]!;
+      const entryChildren = childrenByParent.get(entries.id) ?? [];
+      const [key, value] = entryChildren;
+      if (entries.kind !== 'parent' || entries.logicalType !== 'struct' || entries.nullable ||
+          (renameById.has(entries.id) && renameById.get(entries.id) !== fieldsById.get(entries.id)!.name) ||
+          entryChildren.length !== 2 || key?.name !== 'key' || key.nullable || value?.name !== 'value') {
+        throw new LanceError('INVALID_ARGUMENT', `Map field ${field.name} must retain its key and value`);
+      }
+    }
+  }
+  for (const field of currentFields) {
+    if (dropped.has(field.id)) continue;
+    if (isBlobV2Field(field) || isBlobDescriptorEncodingField(field)) {
+      for (const child of currentFields.filter((candidate) => candidate.parentId === field.id)) {
+        if (dropped.has(child.id) || (renameById.has(child.id) && renameById.get(child.id) !== child.name)) {
+          throw new LanceError('UNSUPPORTED_FEATURE', `Blob field ${field.name} requires its descriptor children`);
+        }
+      }
+    }
+  }
+  for (const fieldId of dropRoots) {
+    let parentId = fieldsById.get(fieldId)!.parentId;
+    while (parentId !== -1) {
+      const parent = fieldsById.get(parentId);
+      if (parent === undefined) break;
+      if (isPackedStructField(parent) && !dropped.has(parent.id)) {
+        throw new LanceError('UNSUPPORTED_FEATURE', `Packed Struct field ${parent.name} cannot drop children`);
+      }
+      parentId = parent.parentId;
+    }
+  }
   return fields;
 }
 
@@ -5787,10 +5907,7 @@ export async function projectLanceSchema(
     });
     const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
     if (await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options)) {
-      return LanceDataset.open(storage, {
-        ...openOptions,
-        version: nextVersion,
-      });
+      return openPublishedLanceDataset(storage, openOptions, nextVersion);
     }
 
     const latest = await LanceDataset.open(storage, openOptions);
@@ -6227,6 +6344,13 @@ export async function updateLanceDatasetMetadata(
     const tableMetadata = applyStringMapUpdate(current.manifest.tableMetadata, normalizedUpdates.tableMetadata);
     const encoder = new TextEncoder();
     const schemaMetadata = applyBytesMapUpdate(current.manifest.schemaMetadata, normalizedUpdates.schemaMetadata, encoder);
+    const managedBlobsFlag = managedBlobSchemaEnabled(schemaMetadata) ? 1n << 14n : 0n;
+    if (managedBlobsFlag !== 0n && normalizedUpdates.schemaMetadata !== undefined) {
+      assertSchemaFileVersion(
+        { fields: current.manifest.fields, metadata: schemaMetadata },
+        appendFileVersion(current.manifest.dataFormat?.version, undefined),
+      );
+    }
     let fieldMetadataChanged = false;
     const fields = current.manifest.fields.map((field): LanceFieldDescriptor => {
       const update = fieldUpdates.get(field.id);
@@ -6269,12 +6393,12 @@ export async function updateLanceDatasetMetadata(
       schemaMetadata,
       fields,
       readerFeatureFlags: explicitlyEnablesZoneWriteSeeds
-        ? current.manifest.readerFeatureFlags | zoneWriteSeedsFlag
-        : current.manifest.readerFeatureFlags,
+        ? current.manifest.readerFeatureFlags | zoneWriteSeedsFlag | managedBlobsFlag
+        : current.manifest.readerFeatureFlags | managedBlobsFlag,
       writerFeatureFlags: hasConfig
-        ? current.manifest.writerFeatureFlags | tableConfigFlag |
+        ? current.manifest.writerFeatureFlags | tableConfigFlag | managedBlobsFlag |
           (explicitlyEnablesZoneWriteSeeds ? zoneWriteSeedsFlag : 0n)
-        : (current.manifest.writerFeatureFlags & ~tableConfigFlag) |
+        : (current.manifest.writerFeatureFlags & ~tableConfigFlag) | managedBlobsFlag |
           (explicitlyEnablesZoneWriteSeeds ? zoneWriteSeedsFlag : 0n),
       ...(current.manifest.fragmentTreePresent ? { fragments: [] } : {}),
       transactionFile,
@@ -6293,10 +6417,7 @@ export async function updateLanceDatasetMetadata(
     });
     const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
     if (await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options)) {
-      return LanceDataset.open(storage, {
-        ...openOptions,
-        version: nextVersion,
-      });
+      return openPublishedLanceDataset(storage, openOptions, nextVersion);
     }
 
     const latest = await LanceDataset.open(storage, openOptions);
@@ -6576,10 +6697,7 @@ export async function addLanceColumns(
     });
     const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
     if (await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options)) {
-      return LanceDataset.open(storage, {
-        ...openOptions,
-        version: nextVersion,
-      });
+      return openPublishedLanceDataset(storage, openOptions, nextVersion);
     }
 
     const latest = await LanceDataset.open(storage, openOptions);
@@ -6911,10 +7029,7 @@ export async function replaceLanceColumns(
   if (!await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options)) {
     throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
   }
-  return LanceDataset.open(storage, {
-    ...openOptions,
-    version: nextVersion,
-  });
+  return openPublishedLanceDataset(storage, openOptions, nextVersion);
 }
 
 /** Append an Arrow table as a new fragment and publish an atomic manifest version. */
@@ -6923,6 +7038,7 @@ export async function appendLanceDataset(
   input: Table | RecordBatch,
   options: AppendLanceDatasetOptions = {},
 ): Promise<LanceDataset> {
+  validateExpectedVersion(options.expectedVersion);
   storage = storageForLanceBranch(storage, options.branch);
   const maxCommitRetries = options.maxCommitRetries ?? 8;
   if (!Number.isSafeInteger(maxCommitRetries) || maxCommitRetries < 0) {
@@ -6931,6 +7047,7 @@ export async function appendLanceDataset(
   const arrowTable = readArrowTable(input);
   const openOptions = datasetOpenOptions(options);
   let current = await LanceDataset.open(storage, openOptions);
+  requireExpectedVersion(options.expectedVersion, current);
   const writeBaseId = branchRootBaseId(storage, current.manifest, options.branch);
   assertArrowSchemaCompatibleForAppend(arrowTable.schema, current);
   if (arrowTable.numRows === 0) return current;
@@ -6945,18 +7062,14 @@ export async function appendLanceDataset(
     metadata: current.manifest.schemaMetadata,
   };
   assertSchemaFileVersion(lanceSchema, version);
-  const prepared = await prepareBlobWriteTable(storage, arrowTable, options, current.manifest.basePaths);
-  const fileSchema = blobPhysicalSchema(lanceSchema);
-  const columns = prepared.columns.map((column, index) => ({
-    ...column,
-    fieldId: currentRoots[index]!.id,
-  }));
+  const aligned = alignArrowTableForAppend(arrowTable, current);
+  const prepared = await prepareBlobWriteTable(storage, aligned, options, current.manifest.basePaths);
   const dataUuid = uuidV4();
   const dataPath = lanceDataFileName(dataUuid.bytes);
   const writeResult = await writePrimitiveLanceFileIfAbsent(
     storage,
     `data/${dataPath}`,
-    writeDatasetDataFile(current, prepared.schema, columns, version, options.compressionEncoders),
+    writeDatasetDataFile(current, prepared.schema, prepared.columns, version, options.compressionEncoders),
   );
   if (!writeResult.created) {
     throw new LanceError('IO_FAILURE', 'Generated Lance data file path already exists');
@@ -6967,7 +7080,7 @@ export async function appendLanceDataset(
     lanceSchema,
     dataPath,
     version,
-    fileSchema,
+    prepared.schema,
     writeBaseId,
   );
   let retries = 0;
@@ -7029,13 +7142,14 @@ export async function appendLanceDataset(
     });
     const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
     if (await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options)) {
-      return LanceDataset.open(storage, { ...openOptions, version: nextVersion });
+      return openPublishedLanceDataset(storage, openOptions, nextVersion);
     }
 
     const latest = await LanceDataset.open(storage, openOptions);
     if (latest.version <= current.version) {
       throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
     }
+    requireUnchangedVersion(options.expectedVersion);
     if (retries >= maxCommitRetries) {
       throw new LanceError('CONFLICT', 'Append could not commit within the configured retry limit');
     }
@@ -7268,7 +7382,7 @@ export async function compactLanceDataset(
   );
   const artifacts: string[] = [];
   let transactionFile: string | undefined;
-  let committed = false;
+  let committed: boolean | undefined = false;
   let descriptorCursor = 0n;
   const advanceBlobDescriptors = async (rows: bigint): Promise<void> => {
     while (descriptorCursor < rows) {
@@ -7508,13 +7622,15 @@ export async function compactLanceDataset(
       ...(rewrittenIndexes.section === undefined ? {} : { indexSection: rewrittenIndexes.section }),
     });
     const naming = parseLanceExternalManifestPath(reserved.manifestPath)?.naming ?? 'inverted';
-    if (!await publishLanceManifest(storage, rewriteVersion, naming, manifestBytes, options)) {
+    options.signal?.throwIfAborted();
+    committed = undefined;
+    committed = await publishLanceManifest(storage, rewriteVersion, naming, manifestBytes, options);
+    if (!committed) {
       throw new LanceError('CONFLICT', 'Lance fragment rewrite conflicted with a concurrent commit');
     }
-    committed = true;
-    return LanceDataset.open(storage, { ...openOptions, version: rewriteVersion });
+    return openPublishedLanceDataset(storage, openOptions, rewriteVersion);
   } catch (error) {
-    if (!committed) {
+    if (committed === false) {
       await Promise.allSettled(artifacts.map(async (path) => storage.deleteIfExists?.(path)));
       if (transactionFile !== undefined) {
         await storage.deleteIfExists?.(`_transactions/${transactionFile}`);
@@ -7613,7 +7729,7 @@ export async function migrateLanceStableRowIds(
   if (!await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options)) {
     throw new LanceError('CONFLICT', 'Stable row ID migration could not commit against the current version');
   }
-  return LanceDataset.open(storage, { ...openOptions, version: nextVersion });
+  return openPublishedLanceDataset(storage, openOptions, nextVersion);
 }
 
 /** Delete physical row offsets from one or more Lance fragments. */
@@ -7622,6 +7738,8 @@ export async function deleteLanceRows(
   selections: readonly DeleteLanceRowsSelection[],
   options: DeleteLanceRowsOptions = {},
 ): Promise<LanceDataset> {
+  validateExpectedVersion(options.expectedVersion);
+  validateLanceRowSelections(selections, 'delete');
   storage = storageForLanceBranch(storage, options.branch);
   const maxCommitRetries = options.maxCommitRetries ?? 8;
   if (!Number.isSafeInteger(maxCommitRetries) || maxCommitRetries < 0) {
@@ -7629,6 +7747,7 @@ export async function deleteLanceRows(
   }
   const openOptions = datasetOpenOptions(options);
   let current = await LanceDataset.open(storage, openOptions);
+  requireExpectedVersion(options.expectedVersion, current);
   const writeBaseId = branchRootBaseId(storage, current.manifest, options.branch);
   const selectedOffsets = normalizeDeleteSelections(selections, current);
   const sourceFragments = new Map<bigint, LanceManifestFragment>();
@@ -7719,13 +7838,14 @@ export async function deleteLanceRows(
     });
     const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
     if (await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options)) {
-      return LanceDataset.open(storage, { ...openOptions, version: nextVersion });
+      return openPublishedLanceDataset(storage, openOptions, nextVersion);
     }
 
     const latest = await LanceDataset.open(storage, openOptions);
     if (latest.version <= current.version) {
       throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
     }
+    requireUnchangedVersion(options.expectedVersion);
     if (retries >= maxCommitRetries) {
       throw new LanceError('CONFLICT', 'Delete could not commit within the configured retry limit');
     }
@@ -7747,6 +7867,8 @@ export async function updateLanceRows(
   selections: readonly UpdateLanceRowsSelection[],
   options: UpdateLanceRowsOptions = {},
 ): Promise<LanceDataset> {
+  validateExpectedVersion(options.expectedVersion);
+  validateLanceRowSelections(selections, 'update');
   storage = storageForLanceBranch(storage, options.branch);
   const maxCommitRetries = options.maxCommitRetries ?? 8;
   if (!Number.isSafeInteger(maxCommitRetries) || maxCommitRetries < 0) {
@@ -7754,6 +7876,7 @@ export async function updateLanceRows(
   }
   const openOptions = datasetOpenOptions(options);
   let current = await LanceDataset.open(storage, openOptions);
+  requireExpectedVersion(options.expectedVersion, current);
   const writeBaseId = branchRootBaseId(storage, current.manifest, options.branch);
   if (((current.manifest.readerFeatureFlags | current.manifest.writerFeatureFlags) & 2n) !== 0n) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Row updates on stable-row-id datasets require row-id sequence writing');
@@ -7767,9 +7890,6 @@ export async function updateLanceRows(
     readonly arrowTable: WritableArrowTable;
   }[] = [];
   for (const selection of selections) {
-    if (typeof selection.fragmentId !== 'bigint' || selection.fragmentId < 0n) {
-      throw new LanceError('INVALID_ARGUMENT', 'Lance fragment ids must be non-negative');
-    }
     if (seenFragments.has(selection.fragmentId)) {
       throw new LanceError('INVALID_ARGUMENT', 'Use one row update selection per Lance fragment');
     }
@@ -8000,18 +8120,26 @@ export async function updateLanceRows(
       transactionFile,
       inlineTransaction: transaction,
       preserveExistingManifest: current.manifest,
-      ...(fragmentTree === undefined ? { appendedFragments: newFragments, updatedFragments } : {}),
+      ...(fragmentTree === undefined ? {
+        appendedFragments: newFragments,
+        updatedFragments,
+        rewrittenFragmentGroups: removedFragmentIds.map((fragmentId) => ({
+          oldFragments: [current.manifest.fragments.find((fragment) => fragment.id === fragmentId)!],
+          newFragments: [],
+        })),
+      } : {}),
       ...(indexSection === undefined ? {} : { indexSection }),
     });
     const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
     if (await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options)) {
-      return LanceDataset.open(storage, { ...openOptions, version: nextVersion });
+      return openPublishedLanceDataset(storage, openOptions, nextVersion);
     }
 
     const latest = await LanceDataset.open(storage, openOptions);
     if (latest.version <= current.version) {
       throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
     }
+    requireUnchangedVersion(options.expectedVersion);
     if (retries >= maxCommitRetries) {
       throw new LanceError('CONFLICT', 'Update could not commit within the configured retry limit');
     }

@@ -19,6 +19,12 @@ export interface LanceCompressionCodecs {
     expectedOutputLength: number,
     maxOutputLength?: number,
   ) => Uint8Array | Promise<Uint8Array>;
+  /** Decode an Arrow IPC LZ4 frame, respecting the expected size and output limit. */
+  readonly lz4Frame?: (
+    compressedFrame: Uint8Array,
+    expectedOutputLength: number,
+    maxOutputLength?: number,
+  ) => Uint8Array | Promise<Uint8Array>;
   /** Decode one raw Zstandard frame after the reader removes Lance's optional eight-byte prefix; respect maxOutputLength before allocating. */
   readonly zstd?: (
     compressedFrame: Uint8Array,
@@ -76,6 +82,18 @@ function zstdFrame(bytes: Uint8Array): boolean {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (view.getUint32(0, true) !== 0xfd2f_b528) return false;
   return (bytes[4]! & 0x10) === 0;
+}
+
+export async function runLanceDecompressor(
+  scheme: LanceBufferCompression | 'lz4 frame',
+  decode: () => Uint8Array | Promise<Uint8Array>,
+): Promise<Uint8Array> {
+  try {
+    return await decode();
+  } catch (error) {
+    if (error instanceof LanceError) throw error;
+    throw new LanceError('CORRUPT_FILE', `Unable to decompress ${scheme} buffer`, { cause: error });
+  }
 }
 
 export async function decompressLanceBuffer(
@@ -136,13 +154,13 @@ export async function decompressLanceBuffer(
     if (decode === undefined) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'An lz4 decompressor must be supplied to read this Lance page');
     }
-    decoded = await decode(payload.slice(), declaredLength!, maxOutputLength);
+    decoded = await runLanceDecompressor(scheme, () => decode(payload.slice(), declaredLength!, maxOutputLength));
   } else {
     const decode = codecs?.zstd;
     if (decode === undefined) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'A zstd decompressor must be supplied to read this Lance page');
     }
-    decoded = await decode(payload.slice(), declaredLength, maxOutputLength);
+    decoded = await runLanceDecompressor(scheme, () => decode(payload.slice(), declaredLength, maxOutputLength));
   }
   if (!(decoded instanceof Uint8Array)) {
     throw new LanceError('INTERNAL_ERROR', `${scheme} decompressor must return a Uint8Array`);
@@ -156,7 +174,7 @@ export async function decompressLanceBuffer(
   if (declaredLength !== undefined && decoded.byteLength !== declaredLength) {
     throw new LanceError('CORRUPT_FILE', `${scheme} decompressor returned ${decoded.byteLength} bytes, expected ${declaredLength}`);
   }
-  return decoded;
+  return new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
 }
 
 export function parseLanceBufferCompression(bytes: Uint8Array, label: string): LanceBufferCompression {

@@ -194,6 +194,41 @@ function fragmentTreeObjectToken(leafPath: string): string {
   return leafPath.slice(FRAGMENT_TREE_PATH_PREFIX.length, -'.lance'.length);
 }
 
+/** Builds the interior levels above already-written fragment-tree leaves. */
+export function buildLanceFragmentTreeInteriorNodes(
+  leaves: readonly LanceFragmentTreeChild[],
+  token: string,
+): { readonly children: readonly LanceFragmentTreeChild[]; readonly objects: readonly LanceFragmentTreeObjectFile[] } {
+  const objects: LanceFragmentTreeObjectFile[] = [];
+  let nextLevel = leaves;
+  let nextNodeIndex = 0;
+  while (nextLevel.length > MAX_FRAGMENT_TREE_NODE_CHILDREN) {
+    const parentLevel: LanceFragmentTreeChild[] = [];
+    for (const children of partitionTreeChildren(nextLevel, MAX_FRAGMENT_TREE_NODE_CHILDREN)) {
+      if (children.length < 2) {
+        throw new LanceError('INTERNAL_ERROR', 'Fragment-tree interior nodes require at least two children');
+      }
+      const path = `_bt/node/${token}-${nextNodeIndex++}.node`;
+      const contents = concatBytes(children.map((child) => encodeProtoBytes(1, encodeFragmentTreeChild(child))));
+      const child: LanceFragmentTreeChild = {
+        path,
+        minKey: children[0]!.minKey,
+        numKeys: children.reduce((total, entry) => total + entry.numKeys, 0n),
+        height: children[0]!.height + 1,
+        numChildren: children.length,
+        totalRows: children.reduce((total, entry) => total + entry.totalRows, 0n),
+        objectSize: BigInt(contents.byteLength),
+        materializedThroughActionSequence: 0n,
+        visibleRows: children.reduce((total, entry) => total + entry.visibleRows, 0n),
+      };
+      parentLevel.push(child);
+      objects.push({ path, contents });
+    }
+    nextLevel = parentLevel;
+  }
+  return { children: nextLevel, objects };
+}
+
 /** Builds a balanced immutable fragment-tree snapshot with bounded leaves and nodes. */
 export function writeLanceFragmentTreeSnapshot(
   fragmentsInput: readonly LanceManifestFragment[],
@@ -253,36 +288,12 @@ export function writeLanceFragmentTreeSnapshot(
     objects.push({ path, contents });
   }
 
-  let nextLevel = leafChildren;
-  let nextNodeIndex = 0;
-  while (nextLevel.length > MAX_FRAGMENT_TREE_NODE_CHILDREN) {
-    const parentLevel: LanceFragmentTreeChild[] = [];
-    for (const children of partitionTreeChildren(nextLevel, MAX_FRAGMENT_TREE_NODE_CHILDREN)) {
-      if (children.length < 2) {
-        throw new LanceError('INTERNAL_ERROR', 'Fragment-tree interior nodes require at least two children');
-      }
-      const path = `_bt/node/${token}-${nextNodeIndex++}.node`;
-      const contents = concatBytes(children.map((child) => encodeProtoBytes(1, encodeFragmentTreeChild(child))));
-      const child: LanceFragmentTreeChild = {
-        path,
-        minKey: children[0]!.minKey,
-        numKeys: children.reduce((total, entry) => total + entry.numKeys, 0n),
-        height: children[0]!.height + 1,
-        numChildren: children.length,
-        totalRows: children.reduce((total, entry) => total + entry.totalRows, 0n),
-        objectSize: BigInt(contents.byteLength),
-        materializedThroughActionSequence: 0n,
-        visibleRows: children.reduce((total, entry) => total + entry.visibleRows, 0n),
-      };
-      parentLevel.push(child);
-      objects.push({ path, contents });
-    }
-    nextLevel = parentLevel;
-  }
+  const interior = buildLanceFragmentTreeInteriorNodes(leafChildren, token);
+  for (const object of interior.objects) objects.push(object);
 
   return {
     tree: {
-      root: { kind: 'inline', value: { children: nextLevel, buffer: [], nextActionSequence: 1n } },
+      root: { kind: 'inline', value: { children: interior.children, buffer: [], nextActionSequence: 1n } },
       mutationsSinceRoot: [],
       nextActionSequence: 1n,
     },

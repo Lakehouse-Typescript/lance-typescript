@@ -31,6 +31,10 @@ export interface CreateLanceBranchOptions {
   readonly metadata?: Readonly<Record<string, string>>;
   /** Dataset root URI for storage adapters that cannot report it themselves. */
   readonly datasetRootUri?: string;
+  /** Opt in when the source contains experimental data overlays. */
+  readonly enableUnstableDataOverlayFiles?: boolean;
+  /** Opt in when the source uses Lance file version 2.3. */
+  readonly enableUnstableFileVersion23?: boolean;
 }
 
 export interface DeleteLanceBranchOptions {
@@ -44,6 +48,22 @@ export interface LanceBranchReservation {
   readonly sourceVersion: bigint;
   readonly referenceBytes: Uint8Array;
   readonly datasetRootUri?: string;
+  readonly enableUnstableDataOverlayFiles?: boolean;
+  readonly enableUnstableFileVersion23?: boolean;
+}
+
+type BranchReadOptions = Pick<CreateLanceBranchOptions,
+  'enableUnstableDataOverlayFiles' | 'enableUnstableFileVersion23'>;
+
+function branchReadOptions(options: BranchReadOptions): BranchReadOptions {
+  return {
+    ...(options.enableUnstableDataOverlayFiles === undefined ? {} : {
+      enableUnstableDataOverlayFiles: options.enableUnstableDataOverlayFiles,
+    }),
+    ...(options.enableUnstableFileVersion23 === undefined ? {} : {
+      enableUnstableFileVersion23: options.enableUnstableFileVersion23,
+    }),
+  };
 }
 
 function invalid(message: string): never {
@@ -375,6 +395,7 @@ export async function reserveLanceBranch(
   const source = await LanceDataset.open(storage, {
     branch: sourceBranch,
     ...(options.version === undefined ? {} : { version: options.version }),
+    ...branchReadOptions(options),
   });
   if (source.manifest.fragmentTreePresent) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Shallow branch creation requires the fragment-tree manifest writer');
@@ -415,13 +436,14 @@ export async function reserveLanceBranch(
     sourceVersion: source.version,
     referenceBytes: sourceMetadataBytes,
     ...(options.datasetRootUri === undefined ? {} : { datasetRootUri: options.datasetRootUri }),
+    ...branchReadOptions(options),
   };
 }
 
 export async function completeLanceBranch(
   storage: LanceWritableStorage,
   reservation: LanceBranchReservation,
-  options: Pick<CreateLanceBranchOptions, 'datasetRootUri'> = {},
+  options: Pick<CreateLanceBranchOptions, 'datasetRootUri'> & BranchReadOptions = {},
 ): Promise<LanceDataset> {
   const branch = assertCreatableBranchName(reservation.branch);
   const sourceBranch = validateLanceBranchName(reservation.sourceBranch);
@@ -431,9 +453,11 @@ export async function completeLanceBranch(
       (snapshot.metadata.parentBranch ?? 'main') !== sourceBranch) {
     conflict(`Lance branch ${branch} reservation changed before completion`);
   }
+  const readOptions = { ...branchReadOptions(reservation), ...branchReadOptions(options) };
   const source = await LanceDataset.open(storage, {
     branch: sourceBranch,
     version: reservation.sourceVersion,
+    ...readOptions,
   });
   const rootUri = configuredRootUri(storage, options.datasetRootUri ?? reservation.datasetRootUri);
   const sourceUri = branchRootUri(rootUri, sourceBranch);
@@ -455,7 +479,7 @@ export async function completeLanceBranch(
   const existingVersions = await storage.list(`tree/${branch}/_versions`);
   const hasVersionOne = existingVersions.some((path) => parseLanceManifestPath(path)?.version === 1n);
   if (hasVersionOne) {
-    const existing = await LanceDataset.open(storage, { branch, version: 1n });
+    const existing = await LanceDataset.open(storage, { branch, version: 1n, ...readOptions });
     const transactionFile = existing.manifest.transactionFile;
     if (transactionFile !== undefined) {
       const transaction = await readFileBytes(storage, `tree/${branch}/_transactions/${transactionFile}`);
@@ -515,7 +539,7 @@ export async function completeLanceBranch(
   try {
     await ensureImmutableFile(storage, transactionPath, transaction);
     await ensureImmutableFile(storage, targetManifestPath, manifestBytes);
-    return await LanceDataset.open(storage, { branch, version: 1n });
+    return await LanceDataset.open(storage, { branch, version: 1n, ...readOptions });
   } catch (error) {
     const cleanupErrors: unknown[] = [];
     for (const [path, bytes] of [[targetManifestPath, manifestBytes], [transactionPath, transaction]] as const) {

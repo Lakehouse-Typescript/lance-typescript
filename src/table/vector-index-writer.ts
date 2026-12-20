@@ -1,10 +1,12 @@
 import { LanceError } from '../errors.js';
 import type { LanceFieldDescriptor, LanceSchemaDescriptor } from '../file/descriptor.js';
 import { FIXED_SIZE_LIST_ITEM_NULLABILITY_METADATA_KEY } from '../file/fixed-size-list.js';
+import { encodeFloat16 } from '../file/float16.js';
 import { writePrimitiveLanceFile, type LancePrimitiveColumnValue } from '../file/primitive-writer.js';
 import { writeLanceFile } from '../file/writer.js';
 import { concatBytes, encodePackedUint64, encodeProtoBytes, encodeProtoInt32, encodeProtoString, encodeProtoUint } from '../protobuf/writer.js';
 import type { LanceVectorMetric } from './vector-index-search.js';
+import { lanceCosineDistance, normalizeLanceVector } from './vector-math.js';
 import {
   encodeLancePcaModel,
   projectLancePcaVector,
@@ -161,32 +163,6 @@ function vectorForStorage(vector: readonly number[], itemType: string): readonly
   });
 }
 
-function numberToFloat16(value: number): number {
-  const scratch = new Float32Array([value]);
-  const bits = new Uint32Array(scratch.buffer)[0]!;
-  const sign = (bits >>> 16) & 0x8000;
-  const exponent = (bits >>> 23) & 0xff;
-  const mantissa = bits & 0x7f_ffff;
-  if (exponent === 0xff) return sign | (mantissa === 0 ? 0x7c00 : 0x7e00);
-
-  const halfExponent = exponent - 127 + 15;
-  if (halfExponent >= 0x1f) return sign | 0x7c00;
-  if (halfExponent <= 0) {
-    if (halfExponent < -10) return sign;
-    const significand = mantissa | 0x80_0000;
-    const shift = 14 - halfExponent;
-    const rounded = (significand + (1 << (shift - 1)) - 1 + ((significand >>> shift) & 1)) >>> shift;
-    return sign | rounded;
-  }
-
-  const roundedMantissa = mantissa + 0x0fff + ((mantissa >>> 13) & 1);
-  if ((roundedMantissa & 0x80_0000) !== 0) {
-    const nextExponent = halfExponent + 1;
-    return sign | (nextExponent >= 0x1f ? 0x7c00 : nextExponent << 10);
-  }
-  return sign | (halfExponent << 10) | (roundedMantissa >>> 13);
-}
-
 function float16ToNumber(half: number): number {
   const sign = (half & 0x8000) === 0 ? 1 : -1;
   const exponent = (half >>> 10) & 0x1f;
@@ -199,7 +175,7 @@ function float16ToNumber(half: number): number {
 function roundToPqStorageType(value: number, itemType: string): number {
   if (itemType === 'lance.bfloat16') return roundToBfloat16(value);
   if (itemType === 'float16' || itemType === 'halffloat') {
-    return float16ToNumber(numberToFloat16(value));
+    return float16ToNumber(encodeFloat16(value));
   }
   if (itemType === 'float64' || itemType === 'double') return value;
   return Math.fround(value);
@@ -226,7 +202,7 @@ function encodePqTensor(
     if (useBfloat16) {
       view.setUint16(offset, numberToBfloat16(value), true);
     } else if (useFloat16) {
-      const half = numberToFloat16(value);
+      const half = encodeFloat16(value);
       if ((half & 0x7c00) === 0x7c00) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'PQ codebook exceeds the Float16 tensor range');
       }
@@ -272,7 +248,7 @@ function encodeRqRotationTensor(
     if (type === 'bfloat16') {
       view.setUint16(offset, numberToBfloat16(value), true);
     } else if (type === 'float16') {
-      const half = numberToFloat16(value);
+      const half = encodeFloat16(value);
       if ((half & 0x7c00) === 0x7c00) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'IVF_RQ rotation matrix exceeds the Float16 tensor range');
       }
@@ -450,7 +426,7 @@ function packRqBlock(values: readonly number[], exBits: number): Uint8Array {
     }
     packed.set(packRqTopPlane(values, 4), 32);
   } else if (exBits === 6 || exBits === 7) {
-    for (let group = 0; group < 4; group += 1) {
+    for (let group = 0; group < 3; group += 1) {
       for (let index = 0; index < 16; index += 1) {
         packed[16 * group + index] = (values[16 * group + index]! & 63) |
           (((values[48 + index]! >>> (2 * group)) & 3) << 6);
@@ -514,23 +490,17 @@ function vectorDistance(
   right: readonly number[],
   metric: LanceVectorMetric,
 ): number {
+  if (metric === 'cosine') return lanceCosineDistance(left, right);
   let dot = 0;
-  let leftSquared = 0;
-  let rightSquared = 0;
   let squaredDistance = 0;
   for (let index = 0; index < left.length; index += 1) {
     const a = left[index]!;
     const b = right[index]!;
     dot += a * b;
-    leftSquared += a * a;
-    rightSquared += b * b;
     const delta = a - b;
     squaredDistance += delta * delta;
   }
   if (metric === 'dot') return 1 - dot;
-  if (metric === 'cosine') {
-    return 1 - dot / (Math.sqrt(leftSquared) * Math.sqrt(rightSquared));
-  }
   return squaredDistance;
 }
 
@@ -581,12 +551,9 @@ function nearestCentroid(
 }
 
 function normalizeCentroid(centroid: number[]): void {
-  let squaredLength = 0;
-  for (const value of centroid) squaredLength += value * value;
-  if (squaredLength === 0) return;
-  const scale = 1 / Math.sqrt(squaredLength);
+  const normalized = normalizeLanceVector(centroid);
   for (let index = 0; index < centroid.length; index += 1) {
-    centroid[index] = centroid[index]! * scale;
+    centroid[index] = normalized[index]!;
   }
 }
 
@@ -607,6 +574,14 @@ function trainCentroids(input: BuildLanceIvfFlatIndexSegmentInput, dimension: nu
     [samples[index], samples[swapIndex]] = [samples[swapIndex]!, samples[index]!];
   }
   const centroids = samples.slice(0, input.numPartitions).map((row) => [...row.vector]);
+  let sumScale = 1;
+  if (input.metric === 'cosine') {
+    let maximum = 0;
+    for (const row of samples) {
+      for (const value of row.vector) maximum = Math.max(maximum, Math.abs(value));
+    }
+    if (maximum > Number.MAX_VALUE / samples.length / 2) sumScale = maximum;
+  }
 
   for (let iteration = 0; iteration < input.maxIterations; iteration += 1) {
     const sums = new Float64Array(input.numPartitions * dimension);
@@ -616,7 +591,7 @@ function trainCentroids(input: BuildLanceIvfFlatIndexSegmentInput, dimension: nu
       counts[partition] = counts[partition]! + 1;
       const start = partition * dimension;
       for (let coordinate = 0; coordinate < dimension; coordinate += 1) {
-        sums[start + coordinate] = sums[start + coordinate]! + row.vector[coordinate]!;
+        sums[start + coordinate] = sums[start + coordinate]! + row.vector[coordinate]! / sumScale;
       }
     }
 
@@ -628,7 +603,7 @@ function trainCentroids(input: BuildLanceIvfFlatIndexSegmentInput, dimension: nu
       const centroid = centroids[partition]!;
       const next = new Array<number>(dimension);
       for (let coordinate = 0; coordinate < dimension; coordinate += 1) {
-        const value = sums[start + coordinate]! / count;
+        const value = (sums[start + coordinate]! / count) * sumScale;
         const delta = value - centroid[coordinate]!;
         movement += delta * delta;
         next[coordinate] = value;
@@ -892,24 +867,20 @@ function vectorIndexDistance(
   right: readonly number[],
   metric: LanceVectorMetric,
 ): number {
+  if (metric === 'cosine') {
+    const distance = lanceCosineDistance(left, right);
+    return Number.isNaN(distance) ? 1 : distance;
+  }
   let dot = 0;
-  let leftSquared = 0;
-  let rightSquared = 0;
   let squaredDistance = 0;
   for (let index = 0; index < left.length; index += 1) {
     const a = left[index]!;
     const b = right[index]!;
     dot += a * b;
-    leftSquared += a * a;
-    rightSquared += b * b;
     const delta = a - b;
     squaredDistance += delta * delta;
   }
   if (metric === 'dot') return 1 - dot;
-  if (metric === 'cosine') {
-    if (leftSquared === 0 || rightSquared === 0) return 1;
-    return 1 - dot / (Math.sqrt(leftSquared) * Math.sqrt(rightSquared));
-  }
   return squaredDistance;
 }
 
@@ -1171,20 +1142,12 @@ function nearestPqCentroid(vector: readonly number[], centroids: readonly (reado
   return bestIndex;
 }
 
-function normalizedVector(vector: readonly number[]): number[] {
-  let squaredLength = 0;
-  for (const value of vector) squaredLength += value * value;
-  if (squaredLength === 0) return [...vector];
-  const scale = 1 / Math.sqrt(squaredLength);
-  return vector.map((value) => value * scale);
-}
-
 function quantizationVector(
   vector: readonly number[],
   centroid: readonly number[],
   metric: LanceVectorMetric,
 ): number[] {
-  const input = metric === 'cosine' ? normalizedVector(vector) : [...vector];
+  const input = metric === 'cosine' ? normalizeLanceVector(vector) : [...vector];
   if (metric === 'dot') return input;
   return input.map((value, index) => value - centroid[index]!);
 }
@@ -1631,7 +1594,7 @@ export function buildLanceIvfSqIndexSegment(
   for (const row of input.rows) {
     const partition = nearestCentroid(row.vector, ivfCentroids, input.metric);
     partitions[partition]!.push(row);
-    const vector = input.metric === 'cosine' ? normalizedVector(row.vector) : [...row.vector];
+    const vector = input.metric === 'cosine' ? normalizeLanceVector(row.vector) : [...row.vector];
     for (const value of vector) {
       minimum = Math.min(minimum, value);
       maximum = Math.max(maximum, value);
@@ -1666,7 +1629,7 @@ export function buildLanceIvfSqIndexSegment(
   const storedCodes: number[][] = [];
   for (const partition of partitions) {
     for (const row of partition) {
-      const vector = input.metric === 'cosine' ? normalizedVector(row.vector) : row.vector;
+      const vector = input.metric === 'cosine' ? normalizeLanceVector(row.vector) : row.vector;
       rowAddresses.push(row.rowAddress);
       storedCodes.push(vector.map((value) => scalarQuantize(value, minimum, maximum)));
     }
@@ -1792,7 +1755,7 @@ export function buildLanceIvfRqIndexSegment(
   for (const row of indexedRows) {
     const partition = nearestCentroid(row.vector, ivfCentroids, input.metric);
     partitions[partition]!.push(row);
-    rqVectors.set(row.rowAddress, input.metric === 'cosine' ? normalizedVector(row.vector) : [...row.vector]);
+    rqVectors.set(row.rowAddress, input.metric === 'cosine' ? normalizeLanceVector(row.vector) : [...row.vector]);
   }
   for (const partition of partitions) {
     partition.sort((left, right) =>

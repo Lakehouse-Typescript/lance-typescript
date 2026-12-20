@@ -438,10 +438,13 @@ export class GoogleCloudStorageLanceStorage implements LanceWritableStorage {
     const completed = new Promise<void>((resolve, reject) => {
       stream.once('finish', resolve);
       stream.once('error', reject);
+      stream.once('close', () => {
+        if (!stream.writableFinished) reject(new Error('Google Cloud Storage upload stream closed before finishing'));
+      });
     });
     try {
       let bytesWritten = 0n;
-      const reportedSize = await produce(async (chunk) => {
+      const production = Promise.resolve().then(() => produce(async (chunk) => {
         if (!(chunk instanceof Uint8Array)) {
           throw new LanceError('INVALID_ARGUMENT', 'Lance stream chunks must be Uint8Array values');
         }
@@ -449,7 +452,9 @@ export class GoogleCloudStorageLanceStorage implements LanceWritableStorage {
           stream.write(chunk, (error) => error == null ? resolve() : reject(error));
         });
         bytesWritten += BigInt(chunk.byteLength);
-      });
+      }));
+      const uploadFailure = completed.then(() => new Promise<never>(() => {}));
+      const reportedSize = await Promise.race([production, uploadFailure]);
       if (reportedSize !== bytesWritten) {
         throw new LanceError('INTERNAL_ERROR', 'Lance stream size does not match bytes written');
       }
@@ -457,7 +462,7 @@ export class GoogleCloudStorageLanceStorage implements LanceWritableStorage {
       await completed;
       return true;
     } catch (error) {
-      stream.destroy(error instanceof Error ? error : undefined);
+      stream.destroy(error instanceof Error ? error : new Error('Lance stream producer failed', { cause: error }));
       await completed.catch(() => undefined);
       if (isGenerationMismatch(error)) return false;
       throw ioFailure('Cannot stream-create a Google Cloud Storage Lance object', error);

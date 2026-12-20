@@ -317,7 +317,7 @@ export class AzureBlobLanceStorage implements LanceWritableStorage {
     return this.storage.open(path);
   }
 
-  openBasePath(basePath: string, path: string) {
+  async openBasePath(basePath: string, path: string) {
     let normalizedBasePath = basePath;
     if (basePath.startsWith('az://')) {
       normalizedBasePath = internalAzureUri(basePath, this.endpoint, true);
@@ -325,7 +325,7 @@ export class AzureBlobLanceStorage implements LanceWritableStorage {
     return this.storage.openBasePath(normalizedBasePath, path);
   }
 
-  openExternalBlob(uri: string) {
+  async openExternalBlob(uri: string) {
     return this.storage.openExternalBlob(internalAzureUri(uri, this.endpoint, false));
   }
 
@@ -482,13 +482,21 @@ export class AzureBlobLanceStorage implements LanceWritableStorage {
     const reference = { ...root, key: joinObjectKey(root.key, normalizeObjectPath(path)) };
     const stream = new PassThrough({ highWaterMark: this.streamBlockSize });
     const blockBlob = this.blockBlobFor(reference);
+    const streamFailure = new Promise<never>((_, reject) => {
+      stream.once('error', reject);
+      stream.once('close', () => {
+        if (!stream.writableFinished || !stream.readableEnded) {
+          reject(new Error('Azure Blob upload stream closed before finishing'));
+        }
+      });
+    });
     let uploadFailure: unknown;
-    const upload = blockBlob.uploadStream(
+    const upload = Promise.resolve().then(() => blockBlob.uploadStream(
       stream,
       this.streamBlockSize,
       this.streamConcurrency,
       { conditions: { ifNoneMatch: '*' } },
-    );
+    ));
     void upload.catch((error: unknown) => {
       uploadFailure = error;
       stream.destroy(error instanceof Error ? error : undefined);
@@ -496,7 +504,7 @@ export class AzureBlobLanceStorage implements LanceWritableStorage {
 
     let bytesWritten = 0n;
     try {
-      const reportedSize = await produce(async (chunk) => {
+      const production = Promise.resolve().then(() => produce(async (chunk) => {
         if (!(chunk instanceof Uint8Array)) {
           throw new LanceError('INVALID_ARGUMENT', 'Lance stream chunks must be Uint8Array values');
         }
@@ -504,16 +512,17 @@ export class AzureBlobLanceStorage implements LanceWritableStorage {
           stream.write(chunk, (error) => error == null ? resolve() : reject(error));
         });
         bytesWritten += BigInt(chunk.byteLength);
-      });
+      }));
+      const uploadFailed = upload.then(() => new Promise<never>(() => {}));
+      const reportedSize = await Promise.race([production, uploadFailed, streamFailure]);
       if (reportedSize !== bytesWritten) {
         throw new LanceError('INTERNAL_ERROR', 'Lance stream size does not match bytes written');
       }
       stream.end();
-      await upload;
+      await Promise.race([upload, streamFailure]);
       return true;
     } catch (error) {
       stream.destroy(error instanceof Error ? error : undefined);
-      await upload.catch(() => undefined);
       const cause = uploadFailure ?? error;
       if (isAzurePreconditionFailure(cause)) return false;
       if (azureStatusCode(cause) === 409 && azureErrorCode(cause) === 'BlobAlreadyExists') return false;

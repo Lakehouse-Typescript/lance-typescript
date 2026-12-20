@@ -1,4 +1,5 @@
 import { LanceError } from '../errors.js';
+import { encodeFloat16 } from './float16.js';
 
 type FloatWidth = 16 | 32 | 64;
 type PcoMode =
@@ -172,42 +173,6 @@ function float16ToNumber(bits: number): number {
   return sign * 2 ** (exponent - 15) * (1 + fraction / 1024);
 }
 
-function numberToFloat16(value: number): number {
-  const buffer = new ArrayBuffer(4);
-  const view = new DataView(buffer);
-  view.setFloat32(0, value, true);
-  const bits = view.getUint32(0, true);
-  const sign = (bits >>> 16) & 0x8000;
-  const exponent = (bits >>> 23) & 0xff;
-  const fraction = bits & 0x7fffff;
-  if (exponent === 0xff) return sign | (fraction === 0 ? 0x7c00 : 0x7e00);
-  const halfExponent = exponent - 127 + 15;
-  if (halfExponent >= 0x1f) return sign | 0x7c00;
-  if (halfExponent <= 0) {
-    if (halfExponent < -10) return sign;
-    const mantissa = fraction | 0x800000;
-    const shift = 14 - halfExponent;
-    let halfFraction = mantissa >>> shift;
-    const remainder = mantissa & ((1 << shift) - 1);
-    const halfway = 1 << (shift - 1);
-    if (remainder > halfway || (remainder === halfway && (halfFraction & 1) !== 0)) {
-      halfFraction += 1;
-    }
-    return sign | halfFraction;
-  }
-  let halfFraction = fraction >>> 13;
-  const remainder = fraction & 0x1fff;
-  if (remainder > 0x1000 || (remainder === 0x1000 && (halfFraction & 1) !== 0)) {
-    halfFraction += 1;
-    if (halfFraction === 0x400) {
-      halfFraction = 0;
-      if (halfExponent + 1 >= 0x1f) return sign | 0x7c00;
-      return sign | ((halfExponent + 1) << 10) | halfFraction;
-    }
-  }
-  return sign | (halfExponent << 10) | halfFraction;
-}
-
 export function floatBitsToNumber(bits: bigint, width: FloatWidth): number {
   if (width === 16) return float16ToNumber(Number(bits));
   const buffer = new ArrayBuffer(8);
@@ -221,7 +186,7 @@ export function floatBitsToNumber(bits: bigint, width: FloatWidth): number {
 }
 
 export function numberToFloatBits(value: number, width: FloatWidth): bigint {
-  if (width === 16) return BigInt(numberToFloat16(value));
+  if (width === 16) return BigInt(encodeFloat16(value));
   const buffer = new ArrayBuffer(8);
   const view = new DataView(buffer);
   if (width === 32) {

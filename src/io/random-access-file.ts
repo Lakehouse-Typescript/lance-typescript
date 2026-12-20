@@ -31,6 +31,7 @@ export async function readExact(
   length: number,
   signal?: AbortSignal,
 ): Promise<Uint8Array> {
+  signal?.throwIfAborted();
   if (offset < 0n || !Number.isSafeInteger(length) || length < 0) {
     throw new LanceError('INVALID_ARGUMENT', 'Invalid byte range');
   }
@@ -42,6 +43,7 @@ export async function readExact(
     length,
     signal === undefined ? undefined : { signal },
   );
+  signal?.throwIfAborted();
   if (!(result instanceof Uint8Array) || result.byteLength !== length) {
     throw new LanceError('IO_FAILURE', 'Random-access read returned an incomplete range');
   }
