@@ -117,7 +117,9 @@ test('reads Pcodec dictionaries for scalar and tensor values', async () => {
     ['fixed_size_list:float:4', Array.from({ length: count }, (_, i) =>
       Array.from({ length: 4 }, (_, j) => Math.fround(Math.sin(i % 7 + j) * 10)))],
   ];
-  const reader = await LanceFileReader.open(writePrimitiveLanceFile(input(cases)), {
+  const fixture = input(cases.map(([type, values]) => [type, values,
+    type.startsWith('fixed_size_list:') ? { 'planar-codecs': 'current' } : {}]));
+  const reader = await LanceFileReader.open(writePrimitiveLanceFile(fixture), {
     enableUnstableFileVersion23: true, compressionCodecs: codecs,
   });
   const get = (bytes, tag) => readProtoFields(bytes).find((field) => field.number === tag);

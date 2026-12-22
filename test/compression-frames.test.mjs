@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { LanceError } from '../dist/errors.js';
-import { compressLanceBuffer, decompressLanceBuffer, parseLanceBufferCompression } from '../dist/file/compression.js';
+import { compressLanceBuffer, decompressLanceBuffer, decompressLz4Block, parseLanceBufferCompression } from '../dist/file/compression.js';
 import { concatBytes, encodeProtoUint } from '../dist/protobuf/writer.js';
 
 test('reports codec failures as corrupt buffers and preserves their causes', async () => {
@@ -51,6 +51,23 @@ test('frames and decodes LZ4 and Zstandard blocks with bounded output', async ()
   assert.deepEqual(await decompressLanceBuffer(codecs, 'zstd', prefixed, original.length), original);
   assert.deepEqual(await decompressLanceBuffer(codecs, 'zstd', frame, original.length), original);
   assert.deepEqual(await decompressLanceBuffer(codecs, 'zstd', frame), original);
+  assert.deepEqual(await decompressLanceBuffer(undefined, 'zstd', prefixed, original.length), original);
+  assert.deepEqual(await decompressLanceBuffer(undefined, 'zstd', frame), original);
+});
+
+test('decodes LZ4 blocks with literals, overlapping matches, and extended lengths', async () => {
+  const block = Uint8Array.of(0x1f, 0x61, 1, 0, 0, 0x50, 0x77, 0x6f, 0x72, 0x6c, 0x64);
+  const expected = new TextEncoder().encode('a'.repeat(20) + 'world');
+  assert.deepEqual(decompressLz4Block(block, expected.length), expected);
+  const framed = compressLanceBuffer({ lz4: () => block }, 'lz4', expected);
+  assert.deepEqual(await decompressLanceBuffer(undefined, 'lz4', framed), expected);
+  const literals = Uint8Array.from({ length: 20 }, (_, index) => index);
+  assert.deepEqual(decompressLz4Block(Uint8Array.of(0xf0, 5, ...literals), 20), literals);
+  for (const [input, length] of [
+    [Uint8Array.of(0xf0), 15], [Uint8Array.of(0x10), 1], [Uint8Array.of(0x10, 1, 0), 1],
+    [Uint8Array.of(0x10, 1, 0, 0), 5], [Uint8Array.of(0x10, 1, 2, 0), 5],
+    [Uint8Array.of(0x1f, 1, 1, 0), 20], [block, 24], [block, 26],
+  ]) assert.throws(() => decompressLz4Block(input, length), { lanceCode: 'CORRUPT_FILE' });
 });
 
 test('rejects malformed compression metadata and codec results', async () => {
@@ -71,7 +88,7 @@ test('rejects malformed compression metadata and codec results', async () => {
     [undefined, 'zstd', bytes, undefined, 20, 'CORRUPT_FILE'],
     [undefined, 'lz4', Uint8Array.of(255, 255, 255, 255), undefined, 20, 'CORRUPT_FILE'],
     [undefined, 'lz4', lz4, 2, 20, 'CORRUPT_FILE'],
-    [undefined, 'zstd', zstd, undefined, 20, 'UNSUPPORTED_FEATURE'],
+    [undefined, 'zstd', zstd, undefined, 20, 'CORRUPT_FILE'],
     [{ lz4: () => 'bad' }, 'lz4', lz4, 3, 20, 'INTERNAL_ERROR'],
     [{ lz4: () => new Uint8Array(21) }, 'lz4', lz4, 3, 20, 'UNSUPPORTED_FEATURE'],
     [{ zstd: () => bytes.subarray(0, 2) }, 'zstd', zstd, 3, 20, 'CORRUPT_FILE'],
@@ -90,6 +107,5 @@ test('rejects malformed compression metadata and codec results', async () => {
     await assert.rejects(() => decompressLanceBuffer(undefined, scheme, frame, undefined, 10),
       { lanceCode: 'UNSUPPORTED_FEATURE', message: /decompression limit/ });
   }
-  await assert.rejects(() => decompressLanceBuffer(undefined, 'lz4', lz4),
-    { lanceCode: 'UNSUPPORTED_FEATURE', message: /lz4 decompressor must be supplied/ });
+  await assert.rejects(() => decompressLanceBuffer(undefined, 'lz4', lz4), { lanceCode: 'CORRUPT_FILE' });
 });

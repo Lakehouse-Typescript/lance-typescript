@@ -16,7 +16,7 @@ test('rounds Float16 rotation matrices directly to the stored precision', async 
     sampleRate: 1, seed: 42, numBits: 1, rotationType: 'matrix',
   });
   const reader = await LanceFileReader.open(segment.auxiliaryFileContents);
-  const tensor = readProtoFields(await reader.readGlobalBuffer(1)).find((field) => field.number === 3).bytes;
+  const tensor = readProtoFields(await reader.readGlobalBuffer(2)).find((field) => field.number === 3).bytes;
   const bits = new DataView(tensor.buffer, tensor.byteOffset, tensor.byteLength);
   for (let row = 0; row < dimension; row += 1) {
     const actual = [];

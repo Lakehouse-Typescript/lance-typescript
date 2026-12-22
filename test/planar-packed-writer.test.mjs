@@ -106,7 +106,9 @@ test('writes packed tensors using their selected leaf codecs', async () => {
   ];
   for (const [scalar, dimensions, valueAt, expectedCodec, compressed] of cases) {
     const logicalType = [...dimensions].reverse().reduce((type, size) => `fixed_size_list:${type}:${size}`, scalar);
-    const tensor = field(1, 0, 'tensor', 'leaf', logicalType, compressed ? { compression: 'zstd' } : {});
+    const tensor = field(1, 0, 'tensor', 'leaf', logicalType, {
+      'planar-codecs': 'current', ...(compressed ? { compression: 'zstd' } : {}),
+    });
     tensor.metadata.set('lance:fixed-size-list-item-nullability',
       encoder.encode(dimensions.map(() => scalar === 'null' ? '1' : '0').join(',')));
     const shape = (row, sizes, offset = 0) => sizes.length === 1

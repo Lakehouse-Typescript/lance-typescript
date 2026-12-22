@@ -100,7 +100,9 @@ test('validates residual quantizer rotation metadata', async () => {
   }
   const badSigns = await f.rewriteAuxiliary('lance:rabit', rq({ fast_rotation_signs: [] }));
   await assert.rejects(() => f.search(undefined, badSigns), { lanceCode: 'CORRUPT_FILE', message: /invalid length/ });
-  const original = JSON.parse(decoder.decode(f.auxiliary.schema.metadata.get('lance:rabit')));
+  const original = JSON.parse(JSON.parse(
+    decoder.decode(f.auxiliary.schema.metadata.get('storage_metadata')),
+  )[0]);
   assert.equal(original.rotation_type, 'fast');
 });
 

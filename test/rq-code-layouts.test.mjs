@@ -62,9 +62,13 @@ async function useSequentialCodes(storage, root, metadata, dimension, bits) {
     for await (const value of stream) values.push(field.id === 5 ? sequentialCode(value, dimension, bits) : value);
     columns.push({ fieldId: field.id, values });
   }
+  const globalBuffers = [];
+  for (let index = 1; index < reader.footer.numGlobalBuffers; index += 1) {
+    globalBuffers.push(await reader.readGlobalBuffer(index));
+  }
   await reader.file.close?.();
   await writeFile(join(root, path), writePrimitiveLanceFile({
-    schema: { fields, metadata: reader.schema.metadata }, columns, version: { major: 2, minor: 2 },
+    schema: { fields, metadata: reader.schema.metadata }, columns, globalBuffers, version: { major: 2, minor: 2 },
   }));
 }
 

@@ -3,6 +3,7 @@
 import importlib.metadata
 from decimal import Decimal
 from pathlib import Path
+import random
 import shutil
 import subprocess
 import tempfile
@@ -22,18 +23,61 @@ def main():
         source = Path(directory) / "source"
         source.mkdir()
 
+        def save_table(name, table):
+            with pa.OSFile(str(source / f"{name}.arrow"), "wb") as sink:
+                with pa.ipc.new_file(sink, table.schema) as writer:
+                    writer.write_table(table)
+
         def save(name, data_type, values, packed=False, settings=None):
             metadata = {b"lance-encoding:packed": b"true"} if packed else None
             if settings:
                 metadata = {**(metadata or {}), **settings}
             schema = pa.schema([pa.field("value", data_type, nullable=True, metadata=metadata)])
-            table = pa.Table.from_arrays([pa.array(values, type=data_type)], schema=schema)
-            with pa.OSFile(str(source / f"{name}.arrow"), "wb") as sink:
-                with pa.ipc.new_file(sink, schema) as writer:
-                    writer.write_table(table)
+            array = values if isinstance(values, pa.Array) else pa.array(values, type=data_type)
+            table = pa.Table.from_arrays([array], schema=schema)
+            save_table(name, table)
 
         def tensor(item_type, size):
             return pa.list_(pa.field("item", item_type, nullable=True), size)
+
+        random_values = random.Random(42)
+        count = 8192
+        save_table("random-mixed", pa.table({
+            "id": pa.array(range(count), type=pa.int32()),
+            "category": pa.array([f"category-{row // 512}" for row in range(count)]),
+            "score": pa.array([random_values.random() for _ in range(count)], type=pa.float64()),
+            "optional": pa.array([None if row % 7 == 0 else random_values.randrange(-1000, 1000)
+                                  for row in range(count)], type=pa.int32()),
+            "created": pa.array([None if row % 11 == 0 else 1_600_000_000_000 + row * 123
+                                 for row in range(count)], type=pa.timestamp("ms")),
+        }))
+
+        save("long-runs", pa.int32(), [7] * 1000 + [9] * 1000)
+        save("repeated-strings", pa.string(), [f"category-{row // 30}" for row in range(1000)])
+        save("bitpacked-floats", pa.float64(), [row / 1000 for row in range(1000)])
+        for unit in ("s", "ms", "us", "ns"):
+            save(f"naive-timestamp-{unit}", pa.timestamp(unit), [0, 1234567, None, -1234567])
+        for name, value_type, values in (
+            ("date", pa.date32(), [18262, 19000]),
+            ("timestamp", pa.timestamp("ns", "UTC"), [1577836800123456789, -123]),
+        ):
+            dictionary = pa.DictionaryArray.from_arrays(
+                pa.array([1, None, 0, 1], type=pa.int8()), pa.array(values, type=value_type),
+            )
+            save(f"arrow-dict-{name}", dictionary.type, dictionary)
+
+        save("compaction-rle", pa.int32(), [
+            None if row % 31 == 0 else (row // 64) % 5 for row in range(4096)
+        ])
+        save("compaction-fixed-list", tensor(pa.float32(), 4), [
+            None if row % 31 == 0 else [row, row + 0.5, row % 5, 1]
+            for row in range(4096)
+        ])
+
+        save("compressed-tensor", tensor(pa.int32(), 128), [
+            None if row % 11 == 0 else [col % 4 + row for col in range(128)]
+            for row in range(40)
+        ], settings={b"lance-encoding:compression": b"zstd"})
 
         for name, item_type, value in [
             ("bool", pa.bool_(), lambda row, col: (row + col) % 3 == 0),
@@ -117,6 +161,10 @@ def main():
         save("nested-struct-map-list", pa.struct([pa.field("values", pa.map_(pa.string(), numbers))]),
              [None, {"values": None}, {"values": []}, {"values": [("a", [1, None]), ("b", None)]}])
         def supported(file, minor):
+            if file.stem.startswith("compaction-"):
+                return minor == 2
+            if file.stem == "compressed-tensor":
+                return minor == 3
             if minor == 1 and ("map" in file.stem or
                                file.stem.startswith("packed-") and file.stem != "packed-fixed"):
                 return False
@@ -125,6 +173,12 @@ def main():
         def compare(file, dataset):
             with pa.memory_map(str(file)) as reader:
                 expected = pa.ipc.open_file(reader).read_all()
+            if any(pa.types.is_dictionary(column.type) for column in expected.columns):
+                expected = pa.Table.from_arrays([
+                    column.combine_chunks().dictionary_decode()
+                    if pa.types.is_dictionary(column.type) else column
+                    for column in expected.columns
+                ], names=expected.column_names)
             try:
                 actual = lance.dataset(str(dataset)).to_table()
             except Exception as error:
@@ -141,7 +195,7 @@ def main():
 
         files = sorted(source.glob("*.arrow"))
         written = read = 0
-        for minor in [1, 2]:
+        for minor in [1, 2, 3]:
             stable_source = Path(directory) / f"source-2-{minor}"
             stable_output = Path(directory) / f"output-2-{minor}"
             native = Path(directory) / f"native-2-{minor}"
@@ -156,6 +210,19 @@ def main():
             for file in stable_files:
                 compare(file, stable_output / file.stem)
                 written += 1
+                # PyLance cannot encode Arrow dictionaries with temporal values.
+                if file.stem.startswith("arrow-dict-"):
+                    continue
+                if file.stem.startswith("compaction-"):
+                    dataset = lance.dataset(str(stable_output / file.stem))
+                    nulls = dataset.to_table().column("value").null_count
+                    count = dataset.count_rows()
+                    assert nulls > 0
+                    dataset.delete("value IS NULL")
+                    remaining = lance.dataset(str(stable_output / file.stem)).to_table()
+                    assert remaining.num_rows == count - nulls
+                    assert remaining.column("value").null_count == 0
+                    continue
                 # Native packed structs containing nullable tensor items can panic during writing.
                 if file.stem.startswith("packed-") and file.stem not in {"packed-simple", "packed-fixed"}:
                     continue

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { LanceFileReader } from '../dist/file/reader.js';
 import { writePrimitiveLanceFile } from '../dist/file/primitive-writer.js';
 import { asRandomAccessFile } from '../dist/io/random-access-file.js';
-import { readProtoFields } from '../dist/protobuf/wire.js';
+import { readPackedVarints, readProtoFields } from '../dist/protobuf/wire.js';
 import { concatBytes, encodePackedUint64, encodeProtoBytes } from '../dist/protobuf/writer.js';
 import { writeLanceRoaringDeletionVector } from '../dist/table/deletion-vector.js';
 import { parseLanceIndexSection } from '../dist/table/index-section.js';
@@ -34,12 +34,17 @@ test('reads three-dimensional PQ codebooks and row-major codes', async () => {
     maxIterations: 3, sampleRate: 16, seed: 42, numBits: 4, numSubVectors: 4 });
   const metadata = parseLanceIndexSection(encodeProtoBytes(1, segment.metadata)).indices[0];
   const reader = await LanceFileReader.open(segment.auxiliaryFileContents);
-  const tensor = readProtoFields(await reader.readGlobalBuffer(1));
+  const partitionBuffer = await reader.readGlobalBuffer(1);
+  const tensor = readProtoFields(await reader.readGlobalBuffer(2));
   const tensor3d = concatBytes(tensor.map((entry) => entry.number === 2
     ? encodePackedUint64(2, [16n, 4n, 2n]) : entry.encoded));
   const addresses = await readColumn(reader, 0, 'uint64');
   const transposed = await readColumn(reader, 1, 'fixed_size_list:uint8:2', true);
-  const partitions = JSON.parse(decode.decode(reader.schema.metadata.get('lance:ivf')));
+  const partitionFields = readProtoFields(partitionBuffer);
+  const values = (number) => partitionFields.filter((entry) => entry.number === number)
+    .flatMap((entry) => entry.wireType === 2 ? readPackedVarints(entry.bytes) : [entry.integer])
+    .map(Number);
+  const partitions = { offsets: values(2), lengths: values(3) };
   const rowMajor = [];
   for (const [partition, count] of partitions.lengths.entries()) {
     const start = partitions.offsets[partition];
@@ -49,10 +54,10 @@ test('reads three-dimensional PQ codebooks and row-major codes', async () => {
   const schemaMetadata = new Map(reader.schema.metadata);
   const storageMetadata = JSON.parse(decode.decode(schemaMetadata.get('storage_metadata')));
   const quantizer = JSON.parse(storageMetadata[0]);
-  quantizer.pq.transposed = false;
+  quantizer.transposed = false;
   schemaMetadata.set('storage_metadata', text.encode(JSON.stringify([JSON.stringify(quantizer)])));
   const auxiliary = writePrimitiveLanceFile({ version: { major: 2, minor: 2 },
-    schema: { ...reader.schema, metadata: schemaMetadata }, globalBuffers: [tensor3d],
+    schema: { ...reader.schema, metadata: schemaMetadata }, globalBuffers: [partitionBuffer, tensor3d],
     columns: [{ fieldId: 0, values: addresses }, { fieldId: 1, values: rowMajor }] });
 
   async function search(auxiliaryBytes) {
@@ -78,7 +83,7 @@ test('samples PQ training rows reproducibly when the sample is smaller than the 
   const codebook = async (seed) => {
     const segment = buildLanceIvfPqIndexSegment({ ...input, seed });
     const reader = await LanceFileReader.open(segment.auxiliaryFileContents);
-    return reader.readGlobalBuffer(1);
+    return reader.readGlobalBuffer(2);
   };
   const first = await codebook(42);
   assert.deepEqual(await codebook(42), first);

@@ -15,6 +15,35 @@ const variable = (codec, bits) => concat([bytes(1, codec), uint(3, BigInt(bits))
 const packed = (...fields) => bytes(13, concat(fields.map((field) => bytes(1, field))));
 const field = (logicalType, extra = {}) => ({ name: 'value', logicalType, nullable: false, ...extra });
 
+test('reads dense chunked PackedStruct rows with nullable roots', async () => {
+  const compression = bytes(12, concat([uint(1, 32n), uint(1, 32n), bytes(2, flat(64))]));
+  const levels = bytes(2, flat(16));
+  const chunked = concat([bytes(1, compression), bytes(2, levels), uint(4, 1n), uint(5, 4n)]);
+  const layout = concat([bytes(1, bytes(1, uint(1, 3n))), bytes(2, bytes(1, chunked))]);
+  const block = new Uint8Array(48);
+  const view = new DataView(block.buffer);
+  view.setUint16(0, 4, true);
+  view.setUint16(2, 8, true);
+  view.setUint32(4, 32, true);
+  [0, 1, 0, 0].forEach((value, row) => view.setUint16(8 + row * 2, value, true));
+  for (let row = 0; row < 4; row += 1) {
+    view.setInt32(16 + row * 8, row, true);
+    view.setFloat32(20 + row * 8, row / 8, true);
+  }
+  const metadata = new Uint8Array(4);
+  new DataView(metadata.buffer).setUint32(0, 80, true);
+  const page = { numRows: 4n, encoding: { layout: 'planar', location: { kind: 'direct' }, layoutPayload: layout } };
+  const fields = [field('int32', { name: 'number' }), field('float', { name: 'score' })];
+  const read = (buffers, nullable) => decodePackedStructPage({
+    version: { major: 2, minor: 3 }, readPageBuffers: async () => buffers,
+  }, 0, 0, page, fields, nullable);
+  assert.deepEqual(await read([metadata, block], true), [
+    { number: 0, score: 0 }, null, { number: 2, score: 0.25 }, { number: 3, score: 0.375 },
+  ]);
+  await assert.rejects(() => read([metadata, block], false), { lanceCode: 'CORRUPT_FILE' });
+  await assert.rejects(() => read([metadata, block.subarray(0, 47)], true), { lanceCode: 'CORRUPT_FILE' });
+});
+
 function decode(compression, fields, {
   fixedBits = 32n, offsetBits, rows = 2n, buffers = [], layer = 1n, definitionBits = 0n, nullableRoot = false,
 } = {}) {

@@ -29,6 +29,7 @@ test('writes planar tensor dictionaries with varied leaf encodings', async () =>
         ['lance-encoding:dict-values-compression', encoder.encode('zstd')],
         ['lance-encoding:bss', encoder.encode('on')],
       ]) : new Map();
+      metadata.set('lance-encoding:planar-codecs', encoder.encode('current'));
       const schema = { metadata: new Map(), fields: [
         { id: 0, parentId: -1, name: 'tensor', kind: 'leaf', nullable: true, logicalType, metadata },
       ] };
@@ -83,7 +84,8 @@ test('round-trips repeated tensor values in a dictionary', async () => {
   const values = Array.from({ length: 100 }, (_, row) =>
     Array.from({ length: 320 }, (_, index) => (index < 280 ? 1000 : 2000) + row % 7));
   const schema = { metadata: new Map(), fields: [
-    { id: 0, parentId: -1, name: 'tensor', kind: 'leaf', nullable: false, logicalType, metadata: new Map() },
+    { id: 0, parentId: -1, name: 'tensor', kind: 'leaf', nullable: false, logicalType,
+      metadata: new Map([['lance-encoding:planar-codecs', encoder.encode('current')]]) },
   ] };
   const file = writePrimitiveLanceFile({
     schema, version: { major: 2, minor: 3 }, columns: [{ fieldId: 0, values }],

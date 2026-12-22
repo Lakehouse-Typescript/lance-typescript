@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { zstdDecompressSync } from 'node:zlib';
+import * as zlib from 'node:zlib';
 import { Int32, Table, Uint16, Uint32, tableToIPC, vectorFromArray } from 'apache-arrow';
 import { LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
@@ -10,7 +10,7 @@ import { parseLanceArrowDeletionVector } from '../dist/table/deletion-vector.js'
 
 const directory = fileURLToPath(new URL('./fixtures/upstream-datasets/datasets/v2.2-deletions/', import.meta.url));
 const codecs = {
-  zstd: (frame, _expected, maxOutputLength) => zstdDecompressSync(frame, { maxOutputLength }),
+  zstd: (frame, _expected, maxOutputLength) => zlib.zstdDecompressSync(frame, { maxOutputLength }),
 };
 
 function sortedValues(vector) {
@@ -28,7 +28,13 @@ test('reads upstream Arrow deletion buffers with and without compression', async
   const raw = await upstreamDeletion(1);
   const compressed = await upstreamDeletion(2);
   assert.deepEqual(sortedValues(await parseLanceArrowDeletionVector(raw, 5003n)), [3n, 1001n, 5001n]);
-  await assert.rejects(parseLanceArrowDeletionVector(compressed, 5003n), { lanceCode: 'UNSUPPORTED_FEATURE' });
+  if (typeof zlib.zstdDecompressSync === 'function') {
+    assert.deepEqual(sortedValues(await parseLanceArrowDeletionVector(compressed, 5003n)),
+      sortedValues(await parseLanceArrowDeletionVector(compressed, 5003n, codecs)));
+  } else {
+    await assert.rejects(parseLanceArrowDeletionVector(compressed, 5003n), { lanceCode: 'UNSUPPORTED_FEATURE' });
+    return;
+  }
   await assert.rejects(parseLanceArrowDeletionVector(compressed, 5003n, codecs, 32), {
     lanceCode: 'UNSUPPORTED_FEATURE',
   });
@@ -99,14 +105,21 @@ test('passes Arrow IPC LZ4 frames to the supplied decoder', async () => {
   });
 });
 
-test('scans an upstream table with a compressed deletion file', async () => {
+test('scans an upstream table with a compressed deletion file', {
+  skip: typeof zlib.zstdDecompressSync !== 'function',
+}, async () => {
   const storage = new NodeLanceStorage(directory);
   const withoutCodec = await LanceDataset.open(storage);
-  await assert.rejects(async () => {
-    for await (const _batch of withoutCodec.scanBatches([0])) {
-      // Reading the first batch resolves the deletion file.
-    }
-  }, { lanceCode: 'UNSUPPORTED_FEATURE' });
+  const readWithoutCodec = async () => {
+    let count = 0;
+    for await (const batch of withoutCodec.scanBatches([0])) count += batch.numRows;
+    return count;
+  };
+  if (typeof zlib.zstdDecompressSync === 'function') {
+    assert.equal(await readWithoutCodec(), Number(await withoutCodec.countRows()));
+  } else {
+    await assert.rejects(readWithoutCodec, { lanceCode: 'UNSUPPORTED_FEATURE' });
+  }
 
   const dataset = await LanceDataset.open(storage, { compressionCodecs: codecs });
   const ids = [];

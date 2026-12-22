@@ -52,7 +52,7 @@ test('rejects malformed MiniBlock descriptors and chunks', async () => {
     [bytes(2, empty), { type: 'string' }, 'UNSUPPORTED_FEATURE', /Compressed variable-width/],
     [bytes(2, bytes(1, flat(16))), { type: 'string' }, 'UNSUPPORTED_FEATURE', /offsets must use 32-bit/],
     [bytes(5, empty), { buffers: 2 }, 'CORRUPT_FILE', /InlineBitpacking mini-block values require one buffer/],
-    [bytes(5, empty), { type: 'float' }, 'UNSUPPORTED_FEATURE', /InlineBitpacking is not supported/],
+    [bytes(5, empty), { type: 'float' }, 'CORRUPT_FILE', /Flat value width does not match/],
     [bytes(8, empty), {}, 'CORRUPT_FILE', /RLE descriptor is incomplete/],
     [rle(bytes(3, empty), flat(8)), {}, 'UNSUPPORTED_FEATURE', /Flat or General/],
     [rle(general(bytes(3, empty)), flat(8)), {}, 'UNSUPPORTED_FEATURE', /General child must use Flat/],

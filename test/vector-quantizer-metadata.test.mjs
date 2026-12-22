@@ -38,6 +38,7 @@ async function fixture(build, settings) {
   }
   function auxiliary(key, value) {
     const schemaMetadata = new Map(reader.schema.metadata);
+    if (key === 'lance:rabit') schemaMetadata.delete('storage_metadata');
     if (value === undefined) schemaMetadata.delete(key);
     else schemaMetadata.set(key, encoder.encode(value));
     return writePrimitiveLanceFile({ version: reader.version,
@@ -77,7 +78,7 @@ test('validates scalar quantizer bounds and partition metadata', async () => {
 test('validates residual quantizer rotation and code metadata', async () => {
   const { auxiliary, search, schemaMetadata } = await fixture(buildLanceIvfRqIndexSegment, { numBits: 3, rotationType: 'matrix' });
   const key = 'lance:rabit';
-  const original = JSON.parse(decoder.decode(schemaMetadata.get(key)));
+  const original = JSON.parse(JSON.parse(decoder.decode(schemaMetadata.get('storage_metadata')))[0]);
   const change = (values) => JSON.stringify({ ...original, ...values });
   for (const [value, message] of [
     ['{', /metadata is not valid JSON/u], ['null', /must be a JSON object/u],

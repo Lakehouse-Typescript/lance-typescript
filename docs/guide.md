@@ -238,6 +238,13 @@ probes covered partitions, and searches fragments without
 coverage exactly. IVF_PQ, IVF_SQ, IVF_RQ, IVF_HNSW_PQ, and IVF_HNSW_SQ rank
 covered rows with approximate distances; IVF_FLAT and IVF_HNSW_FLAT score
 reached candidates with the stored vectors.
+
+Set `refineFactor` to re-rank quantized candidates using the original vectors.
+For example, `{ k: 10, refineFactor: 20 }` retrieves up to 200 candidates,
+computes their full-vector distances, and returns the nearest 10. A factor of
+1 also recomputes distances. The option applies to both single and batch
+searches. When setting `ef` for HNSW, use at least `k * refineFactor`.
+The candidate limit is 1,000,000.
 Live vector rows updated through enabled data overlays are rescored from their
 current values during indexed search.
 The default `k` is 10; `nprobes` defaults to 20. HNSW queries can set `ef` to
@@ -1069,6 +1076,10 @@ entropy is below 4 bits. Sixteen-bit ByteStreamSplit candidates apply to
 Float16 and `lance.bfloat16` values. Explicit `on` also considers eligible
 32- and 64-bit integer and temporal values. Candidates compete by complete
 serialized page size, including sparse scalar leaves.
+For Lance 2.3, the default `lance-encoding:planar-codecs` setting is
+`pylance-15`. Set it to `current` on a leaf field to also consider the latest
+IntegerBitpacking, ShiftedBitpacking, fixed-length variable, and optimized tensor
+encodings when your readers support the current 2.3 format.
 Fixed-width leaves beneath sparse List, FixedSizeList, Struct, and Map
 structures also compare Chunked Flat, InlineBitpacking, IntegerBitpacking,
 RLE, and shared-dictionary candidates. Sparse Chunked values cover the terminal slot
@@ -1178,16 +1189,18 @@ preserve nullable nested Struct paths for top-level Structs with primitive
 leaves. Sparse Map scans support top-level Maps with primitive scalar, nested
 primitive-list, or recursive Struct values with primitive leaves.
 
-Each codec receives a raw compressed block and its expected output length when
-the Lance frame carries one. The reader handles Lance's length prefixes and
-checks the decoded byte count. Pass `compressionCodecs` to `openLanceFile` or
-`LanceDataset.open` so the storage runtime can choose its codec implementation.
+The reader decodes LZ4 blocks by default. Node.js 22.15 or later also decodes
+Zstandard frames using its built-in codec. Pass `compressionCodecs` to
+`openLanceFile` or `LanceDataset.open` to use custom codecs, or to decode
+Zstandard in a browser. Each codec receives a raw compressed block and its expected
+output length when the Lance frame carries one. The reader handles Lance's
+length prefixes and checks the decoded byte count.
 Arrow IPC deletion files can use Zstandard or LZ4 frame compression. Supply
-`zstd` or `lz4Frame` to read compressed buffers. Uncompressed buffers are read
+`lz4Frame` to read LZ4 frame buffers. Uncompressed buffers are read
 directly. The configured `maxDecompressedBufferBytes` limit applies to
 both Lance pages and Arrow deletion buffers.
 
-For example, Node.js can decode Zstandard frames with its built-in codec.
+For example, a custom Zstandard codec can be supplied as follows.
 
 ```ts
 import { zstdDecompressSync } from 'node:zlib';
@@ -1972,6 +1985,12 @@ To check Lance 2.1–2.3 compatibility in both directions, install
 `python scripts/check-release-interop.py` in that environment. The check creates
 temporary datasets, compares TypeScript output with the Python reader, and scans
 and selects Python-written datasets in TypeScript.
+
+Run `PYTHON=/path/to/python node scripts/check-vector-interop.mjs` to verify
+IVF_PQ searches against a Python-built index and a TypeScript-built index.
+The check uses the same Python environment. Run
+`node benchmarks/vector-search.mjs 100000 128 --index` to measure exact search,
+index construction, indexed search, and recall on a deterministic dataset.
 
 ## Specification layers
 

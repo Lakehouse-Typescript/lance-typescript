@@ -47,6 +47,34 @@ const variants = [
   ['hnsw-sq', createLanceIvfHnswSqIndex, { hnsw }],
 ];
 
+test('searches compatible older IVF index metadata without a vector scan', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'lance-vector-index-version-'));
+  try {
+    for (const [createIndex, options, version] of [
+      [createLanceIvfPqIndex, { numBits: 4, numSubVectors: 2 }, 1],
+      [createLanceIvfRqIndex, { numBits: 3 }, 2],
+    ]) {
+      const storage = new NodeLanceStorage(join(directory, String(version)));
+      const initial = await createLanceDataset(storage, table);
+      const vector = initial.schema.find((field) => field.name === 'embedding').id;
+      const id = initial.schema.find((field) => field.name === 'id').id;
+      const indexed = await createIndex(storage, vector, {
+        numPartitions: 2, maxIterations: 4, sampleRate: 2, ...options,
+      });
+      indexed.indices[0].indexVersion = version;
+      indexed.scanFixedSizeListColumn = () => {
+        throw new Error('Vector search fell back to a full scan');
+      };
+      const result = await indexed.searchVector(vector, vectors[7], {
+        k: 3, nprobes: 2, fieldIds: [id],
+      });
+      assert.equal(result.numRows, 3);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 for (const [name, createIndex, options] of variants) {
   test(`builds and searches ${name} vector indexes`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-vector-index-'));

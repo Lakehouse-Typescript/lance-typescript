@@ -148,7 +148,7 @@ for (const [name, mutate] of mutations) {
   });
 }
 
-test('retains index files when a manifest write loses its acknowledgement', async () => {
+test('acknowledges a published index and retains its files when the response is lost', async () => {
   const data = tableFromArrays({
     id: vectorFromArray([1, 2, 3, 4], new Int32()),
     text: vectorFromArray(['red apple', 'green pear', 'red pear', null], new Utf8()),
@@ -177,7 +177,8 @@ test('retains index files when a manifest write loses its acknowledgement', asyn
       }
       return created;
     };
-    await assert.rejects(() => createIndex(storage), (error) => error === failure, name);
+    const result = await createIndex(storage);
+    assert.equal(result.version, 2n, name);
     assert.ok(staged.some((path) => path.startsWith('_indices/')), name);
     assert.ok(staged.every((path) => files.has(path)), name);
     const published = await LanceDataset.open(storage);

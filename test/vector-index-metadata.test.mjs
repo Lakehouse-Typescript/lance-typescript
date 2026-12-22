@@ -36,7 +36,8 @@ async function fixture() {
   const index = await LanceFileReader.open(segment.indexFileContents);
   const auxiliary = await LanceFileReader.open(segment.auxiliaryFileContents);
   const ivf = await index.readGlobalBuffer(1);
-  const codebook = await auxiliary.readGlobalBuffer(1);
+  const auxiliaryIvf = await auxiliary.readGlobalBuffer(1);
+  const codebook = await auxiliary.readGlobalBuffer(2);
   const addresses = await readColumn(auxiliary, 0, 'uint64');
   const codes = await readColumn(auxiliary, 1, 'fixed_size_list:uint8:1', true);
 
@@ -52,7 +53,7 @@ async function fixture() {
     if (value === undefined) schemaMetadata.delete(key);
     else schemaMetadata.set(key, encode.encode(value));
     return writePrimitiveLanceFile({ version: { major: 2, minor: 2 },
-      schema: { ...auxiliary.schema, metadata: schemaMetadata }, globalBuffers: [buffer],
+      schema: { ...auxiliary.schema, metadata: schemaMetadata }, globalBuffers: [auxiliaryIvf, buffer],
       columns: [{ fieldId: 0, values: addresses }, { fieldId: 1, values: codes }] });
   }
   async function search(indexBytes = segment.indexFileContents, auxiliaryBytes = segment.auxiliaryFileContents) {
@@ -101,15 +102,15 @@ test('rejects malformed IVF index configuration and partition buffers', async ()
 test('validates PQ quantizer and auxiliary partition metadata', async () => {
   const { auxiliaryFile, search, codebook, auxiliary } = await fixture();
   const quantizer = JSON.parse(JSON.parse(decode.decode(auxiliary.schema.metadata.get('storage_metadata')))[0]);
-  const pq = (changes) => JSON.stringify([{ pq: { ...quantizer.pq, ...changes } }]);
+  const pq = (changes) => JSON.stringify([{ ...quantizer, ...changes }]);
   for (const [key, value, message] of [
     ['storage_metadata', '{', /storage metadata is not valid JSON/u],
     ['storage_metadata', '[]', /one quantizer entry/u],
     ['storage_metadata', '["{"]', /quantizer metadata is not valid JSON/u],
-    ['storage_metadata', '[null]', /has no pq object/u],
+    ['storage_metadata', '[null]', /quantizer metadata must be an object/u],
     ['storage_metadata', pq({ nbits: 3 }), /invalid parameters/u],
     ['storage_metadata', pq({ num_sub_vectors: 1 }), /subvector count is not even/u],
-    ['storage_metadata', pq({ codebook_position: 2 }), /codebook global buffer reference/u],
+    ['storage_metadata', pq({ codebook_position: 999 }), /codebook global buffer reference/u],
     ['lance:ivf', '{', /partition metadata is not valid JSON/u],
     ['lance:ivf', 'null', /partition metadata must be an object/u],
     ['lance:ivf', '{}', /must contain offsets and lengths/u],

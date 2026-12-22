@@ -31,7 +31,9 @@ async function dictionaryFixture(type, expected) {
   const input = {
     version: { major: 2, minor: 3 },
     schema: { metadata: new Map(), fields: [{ id: 0, parentId: -1, name: 'tensor', kind: 'leaf',
-      nullable: true, logicalType: type, metadata: new Map() }] },
+      nullable: true, logicalType: type, metadata: new Map(type.startsWith('fixed_size_list:') ? [
+        ['lance-encoding:planar-codecs', new TextEncoder().encode('current')],
+      ] : []) }] },
     columns: [{ fieldId: 0, values: expected }],
   };
   const reader = await LanceFileReader.open(writePrimitiveLanceFile(input), { enableUnstableFileVersion23: true });
