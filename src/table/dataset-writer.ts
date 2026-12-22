@@ -2281,6 +2281,8 @@ export interface CompactLanceDatasetOptions extends LanceDatasetWriteOptions {
   /** Selects the branch to update. Defaults to `main`. */
   readonly branch?: string;
   readonly blobPackFileSizeThreshold?: number;
+  /** Allows compaction to discard coverage for indexes it cannot rebuild. Defaults to false. */
+  readonly allowIndexCoverageLoss?: boolean;
   readonly compressionCodecs?: LanceCompressionCodecs;
   readonly compressionEncoders?: LanceCompressionEncoders;
   readonly enableUnstableDataOverlayFiles?: boolean;
@@ -4615,7 +4617,7 @@ function mergeRebuiltIndexMetadata(
   existing: Uint8Array,
   rebuilt: Uint8Array,
 ): Uint8Array {
-  const replaceNumbers = new Set([1, 4, 5, 6, 7, 10]);
+  const replaceNumbers = new Set([1, 4, 5, 6, 7, 9, 10]);
   const replacements = new Map<number, Uint8Array[]>();
   for (const field of readProtoFields(rebuilt)) {
     if (!replaceNumbers.has(field.number)) continue;
@@ -4626,7 +4628,8 @@ function mergeRebuiltIndexMetadata(
   const written = new Set<number>();
   const chunks: Uint8Array[] = [];
   for (const field of readProtoFields(existing)) {
-    if (field.number === 14) continue;
+    // Rebuilt files have new fragment IDs and may have a new base path.
+    if (field.number === 14 || (field.number === 9 && !replacements.has(9))) continue;
     const replacement = replacements.get(field.number);
     if (replacement === undefined) chunks.push(field.encoded);
     else if (!written.has(field.number)) {
@@ -4879,19 +4882,49 @@ function rewriteableIndexKind(
   if (metadata.indexFeatureFlags !== 0n || metadata.fields.length !== 1 ||
       metadata.coveringFields.length > 0 || metadata.details === undefined) return undefined;
   const typeUrl = metadata.details.typeUrl.toLowerCase();
-  if (typeUrl.endsWith('lance.table.btreeindexdetails') && metadata.indexVersion === 1) return 'btree';
-  if (typeUrl.endsWith('lance.table.bitmapindexdetails') && metadata.indexVersion === 1) return 'bitmap';
+  if (typeUrl.endsWith('lance.table.btreeindexdetails') && (metadata.indexVersion === 0 || metadata.indexVersion === 1)) return 'btree';
+  if (typeUrl.endsWith('lance.table.bitmapindexdetails') && (metadata.indexVersion === 0 || metadata.indexVersion === 1)) return 'bitmap';
   if (typeUrl.endsWith('lance.index.pb.bloomfilterindexdetails') && metadata.indexVersion === 0) {
     return 'bloom_filter';
   }
   if (typeUrl.endsWith('lance.table.zonemapindexdetails') &&
       (metadata.indexVersion === 0 || metadata.indexVersion === 1)) return 'zone_map';
   if (typeUrl.endsWith('lance.index.pb.vectorindexdetails') &&
-      (metadata.indexVersion === 3 || metadata.indexVersion === 4)) return 'vector';
+      (metadata.indexVersion === 1 || metadata.indexVersion === 3 || metadata.indexVersion === 4)) return 'vector';
   if ((typeUrl.endsWith('lance.index.pb.invertedindexdetails') ||
       typeUrl.endsWith('lance.table.invertedindexdetails')) &&
-      (metadata.indexVersion === 0 || metadata.indexVersion === 3)) return 'fts';
+      (metadata.indexVersion === 0 || metadata.indexVersion === 2 || metadata.indexVersion === 3)) return 'fts';
   return undefined;
+}
+
+function assertRewriteIndexCoverage(
+  dataset: LanceDataset,
+  replacedFragmentIds: ReadonlySet<bigint>,
+  allowCoverageLoss: boolean,
+): void {
+  const usesIndexManifest = (dataset.manifest.writerFeatureFlags & (1n << 25n)) !== 0n;
+  for (const metadata of dataset.indices) {
+    if (metadata.fragmentBitmap.byteLength === 0) continue;
+    const covered = parseLanceRoaringDeletionVector(metadata.fragmentBitmap, 0x1_0000_0000n);
+    let affected = false;
+    for (const id of covered.values()) {
+      if (replacedFragmentIds.has(id)) { affected = true; break; }
+    }
+    if (!affected) continue;
+    if (metadata.indexFeatureFlags !== 0n) {
+      throw new LanceError('UNSUPPORTED_FEATURE', `Compaction cannot rewrite index ${metadata.name} with unknown feature flags`);
+    }
+    const field = dataset.manifest.fields.find((candidate) => candidate.id === metadata.fields[0]);
+    const baseAvailable = metadata.baseId === undefined || (dataset.storage.openBasePath !== undefined &&
+      dataset.manifest.basePaths.some((base) => base.id === metadata.baseId));
+    if (usesIndexManifest || rewriteableIndexKind(metadata) === undefined || !baseAvailable ||
+        field?.kind !== 'leaf' || field.parentId !== -1) {
+      if (!allowCoverageLoss) {
+        throw new LanceError('UNSUPPORTED_FEATURE',
+          `Compaction cannot preserve index ${metadata.name}. Set allowIndexCoverageLoss to discard its rewritten coverage`);
+      }
+    }
+  }
 }
 
 function zoneMapRowsPerZone(metadata: LanceIndexMetadata): number {
@@ -5061,9 +5094,9 @@ interface VectorRewriteConfig {
 
 function vectorRewriteConfig(metadata: LanceIndexMetadata): VectorRewriteConfig {
   const fields = readProtoFields(metadata.details!.value);
-  const metricValue = detailsInteger(fields, 1, 'Vector index metric');
+  const metricValue = detailsInteger(fields, 1, 'Vector index metric') ?? 0;
   const targetPartitionSize = detailsInteger(fields, 2, 'Vector target partition size');
-  if (metricValue === undefined || metricValue > 2 || targetPartitionSize === undefined || targetPartitionSize < 1) {
+  if (metricValue > 2 || targetPartitionSize === undefined || targetPartitionSize < 1) {
     throw new LanceError('CORRUPT_FILE', 'Vector index details have invalid metric or partition size');
   }
   const metric: LanceVectorMetric = metricValue === 0 ? 'l2' : metricValue === 1 ? 'cosine' : 'dot';
@@ -5169,7 +5202,7 @@ function parseFtsTokenizerParameters(value: string): {
     throw new LanceError('CORRUPT_FILE', 'FTS language must be a string');
   }
   const customStopWords = params.custom_stop_words;
-  if (customStopWords !== undefined &&
+  if (customStopWords !== undefined && customStopWords !== null &&
       (!Array.isArray(customStopWords) || customStopWords.some((word) => typeof word !== 'string'))) {
     throw new LanceError('CORRUPT_FILE', 'FTS custom_stop_words must be an array of strings');
   }
@@ -5184,7 +5217,7 @@ function parseFtsTokenizerParameters(value: string): {
     removeStopWords: booleanValue('remove_stop_words', baseTokenizer !== 'code' && baseTokenizer !== 'ngram'),
     lowerCase: booleanValue('lower_case', true),
     asciiFolding: booleanValue('ascii_folding', true),
-    ...(customStopWords === undefined ? {} : { customStopWords: customStopWords as string[] }),
+    ...(customStopWords == null ? {} : { customStopWords: customStopWords as string[] }),
     ...(maxTokenLength === null ? { maxTokenLength: null } :
       maxTokenLength === undefined ? {} : { maxTokenLength: maxTokenLength as number }),
     ...(baseTokenizer !== 'ngram' || uintValue('min_ngram_length') === undefined
@@ -5442,7 +5475,7 @@ async function rebuildIndexesForRewrite(
     options.signal?.throwIfAborted();
     const metadata = dataset.indices[indexPosition]!;
     const kind = rewriteableIndexKind(metadata);
-    if (kind === undefined || metadata.fragmentBitmap.byteLength === 0 || metadata.baseId !== undefined) continue;
+    if (kind === undefined || metadata.fragmentBitmap.byteLength === 0) continue;
     const covered = new Set(parseLanceRoaringDeletionVector(
       metadata.fragmentBitmap,
       0x1_0000_0000n,
@@ -5557,7 +5590,12 @@ async function rebuildIndexesForRewrite(
       }
     } catch (error) {
       if (error instanceof LanceError &&
-          (error.lanceCode === 'UNSUPPORTED_FEATURE' || error.lanceCode === 'UNSUPPORTED_VERSION')) continue;
+          (error.lanceCode === 'UNSUPPORTED_FEATURE' || error.lanceCode === 'UNSUPPORTED_VERSION')) {
+        if (options.allowIndexCoverageLoss === true) continue;
+        throw new LanceError('UNSUPPORTED_FEATURE',
+          `Compaction cannot preserve index ${metadata.name}. Set allowIndexCoverageLoss to discard its rewritten coverage`,
+          { cause: error });
+      }
       throw error;
     }
 
@@ -5566,6 +5604,12 @@ async function rebuildIndexesForRewrite(
         throw new LanceError('IO_FAILURE', 'Generated compacted index path already exists');
       }
       artifacts.push(file.path);
+    }
+    const rootUri = dataset.storage.getRootUri?.();
+    if (dataset.manifest.branch !== undefined && rootUri !== undefined) {
+      const branchUri = new URL(`tree/${dataset.manifest.branch}/`, rootUri.endsWith('/') ? rootUri : `${rootUri}/`).href;
+      const base = dataset.manifest.basePaths.find((candidate) => candidate.isDatasetRoot && candidate.path === branchUri);
+      if (base !== undefined) metadataBytes = replaceEncodedProtoField(metadataBytes, 9, [encodeProtoUint(9, BigInt(base.id))]);
     }
     const newMetadata = parseLanceIndexSection(encodeProtoBytes(1, metadataBytes)).indices[0];
     if (newMetadata === undefined) throw new LanceError('CORRUPT_FILE', 'Rebuilt index metadata could not be parsed');
@@ -7256,6 +7300,9 @@ export async function compactLanceDataset(
   options: CompactLanceDatasetOptions = {},
 ): Promise<LanceDataset> {
   storage = storageForLanceBranch(storage, options.branch);
+  if (options.allowIndexCoverageLoss !== undefined && typeof options.allowIndexCoverageLoss !== 'boolean') {
+    throw new LanceError('INVALID_ARGUMENT', 'allowIndexCoverageLoss must be a boolean');
+  }
   const openOptions = datasetOpenOptions(options);
   const targetRows = options.targetRowsPerFragment ?? 1_000_000;
   if (!Number.isSafeInteger(targetRows) || targetRows < 1 || targetRows > 0xffff_ffff) {
@@ -7342,6 +7389,9 @@ export async function compactLanceDataset(
     });
   }
   if (plans.length === 0) return current;
+  const rewrittenIds = new Set(plans.filter((plan) => plan.newFragmentCount > 0)
+    .flatMap((plan) => plan.spans.map((span) => span.fragment.id)));
+  assertRewriteIndexCoverage(current, rewrittenIds, options.allowIndexCoverageLoss === true);
   const outputFragmentCount = plans.reduce((total, plan) => total + plan.newFragmentCount, 0);
   if (!Number.isSafeInteger(outputFragmentCount) || outputFragmentCount > 0xffff_ffff) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Compaction output fragment count exceeds the supported range');

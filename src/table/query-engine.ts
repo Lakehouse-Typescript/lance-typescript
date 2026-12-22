@@ -1,5 +1,6 @@
 import {
   Bool,
+  Decimal,
   FixedSizeList,
   Field as ArrowField,
   Float64,
@@ -54,13 +55,13 @@ interface SqlFieldReference {
 }
 
 interface SqlOrderBy {
-  readonly reference: SqlFieldReference;
+  readonly key: SqlExpression;
   readonly direction: 'asc' | 'desc';
   readonly nullsFirst?: boolean;
 }
 
 type SqlLiteral =
-  | { readonly kind: 'string' | 'number'; readonly value: string }
+  | { readonly kind: 'string' | 'number' | 'date' | 'timestamp'; readonly value: string }
   | { readonly kind: 'boolean'; readonly value: boolean }
   | { readonly kind: 'null' };
 
@@ -463,6 +464,13 @@ class SelectParser {
     if (this.consumeSymbol('-')) sign = '-';
     else if (this.consumeSymbol('+')) sign = '+';
     const token = this.current();
+    if (sign === '' && token?.kind === 'word' &&
+        ['date', 'timestamp'].includes(token.value.toLowerCase()) && this.tokens[this.position + 1]?.kind === 'string') {
+      const kind = token.value.toLowerCase() as 'date' | 'timestamp';
+      const value = this.tokens[this.position + 1]!.value;
+      this.position += 2;
+      return { kind, value };
+    }
     if (token?.kind === 'string') {
       if (sign !== '') throw sqlError('does not allow a sign on a string literal', token.offset);
       this.position += 1;
@@ -518,6 +526,16 @@ class SelectParser {
       return { kind: 'predicate', field, operator: negate ? 'isNotNull' : 'isNull' };
     }
     const negateIn = this.consumeWord('not');
+    if (this.consumeWord('between')) {
+      const lower = this.parseLiteral();
+      this.expectWord('and');
+      const upper = this.parseLiteral();
+      const expression: SqlWhere = { kind: 'and', children: [
+        { kind: 'predicate', field, operator: 'gte', value: lower },
+        { kind: 'predicate', field, operator: 'lte', value: upper },
+      ] };
+      return negateIn ? { kind: 'not', child: expression } : expression;
+    }
     if (this.consumeWord('in')) {
       if (!this.consumeSymbol('(')) throw sqlError('expected ( after IN', this.current()?.offset);
       if (this.isWord('select')) {
@@ -530,7 +548,7 @@ class SelectParser {
       const expression: SqlWhere = { kind: 'predicate', field, operator: 'in', values };
       return negateIn ? { kind: 'not', child: expression } : expression;
     }
-    if (negateIn) throw sqlError('expected IN after NOT', this.current()?.offset);
+    if (negateIn) throw sqlError('expected IN or BETWEEN after NOT', this.current()?.offset);
     const token = this.current();
     if (token?.kind !== 'symbol') throw sqlError('expected a scalar comparison operator', token?.offset);
     const operators: Readonly<Record<string, 'eq' | 'neq' | 'lt' | 'lte' | 'gt' | 'gte'>> = {
@@ -549,7 +567,8 @@ class SelectParser {
     }
     if (this.allowFieldComparisons &&
         (right?.kind === 'quotedIdentifier' ||
-          (right?.kind === 'word' && !['true', 'false', 'null'].includes(right.value.toLowerCase())))) {
+          (right?.kind === 'word' && !['true', 'false', 'null'].includes(right.value.toLowerCase()) &&
+           !(['date', 'timestamp'].includes(right.value.toLowerCase()) && this.tokens[this.position + 1]?.kind === 'string')))) {
       return { kind: 'fieldComparison', left: field, operator, right: this.parseFieldReference() };
     }
     const value = this.parseLiteral();
@@ -598,7 +617,7 @@ class SelectParser {
   private parseOrderBy(): readonly SqlOrderBy[] {
     const orderBy: SqlOrderBy[] = [];
     do {
-      const reference = this.parseFieldReference();
+      const key = this.parseExpression();
       let direction: 'asc' | 'desc' = 'asc';
       if (this.consumeWord('desc')) direction = 'desc';
       else this.consumeWord('asc');
@@ -609,7 +628,7 @@ class SelectParser {
         else throw sqlError('expected FIRST or LAST after NULLS', this.current()?.offset);
       }
       orderBy.push({
-        reference,
+        key,
         direction,
         ...(nullsFirst === undefined ? {} : { nullsFirst }),
       });
@@ -893,7 +912,7 @@ function sqlWhereNeedsInMemoryEvaluation(where: SqlWhere | undefined): boolean {
     where.kind === 'scalarQuery' || where.kind === 'constant';
 }
 
-type SqlValueKind = 'int64' | 'uint64' | 'float64' | 'bool' | 'string' | 'null';
+type SqlValueKind = 'int64' | 'uint64' | 'float64' | 'decimal' | 'bool' | 'string' | 'null';
 type SqlRuntimeValue = bigint | number | boolean | string | Uint8Array | Date | null;
 
 type ResolvedSqlExpression =
@@ -940,6 +959,7 @@ interface SqlAggregateDefinition {
   readonly argument?: ResolvedSqlExpression;
   readonly valueKind: SqlValueKind;
   readonly resultField?: ResolvedSqlRelationField;
+  readonly resultLogicalType?: string;
 }
 
 interface SqlHavingComparison {
@@ -991,11 +1011,26 @@ function sqlOrderType(expression: ResolvedSqlExpression, aggregates?: ReadonlyMa
     return expression.field.logicalType;
   }
   if (expression.kind === 'aggregate') {
-    const field = aggregates?.get(expression.aggregateId)?.resultField;
+    const definition = aggregates?.get(expression.aggregateId);
+    if (definition?.resultLogicalType !== undefined) return definition.resultLogicalType;
+    const field = definition?.resultField;
     if (field !== undefined) return field.field.logicalType;
   }
   const kind = sqlExpressionOutputKind(expression);
   return kind === 'float64' ? 'double' : kind;
+}
+
+function sqlDecimalAggregateType(logicalType: string, name: 'sum' | 'avg'): string {
+  const decimal = parseLanceDecimalType(logicalType);
+  if (decimal === undefined) throw new LanceError('INTERNAL_ERROR', 'SQL decimal aggregate lost its input type');
+  const maxPrecision = (width: number) => width === 32 ? 9 : width === 64 ? 18 : width === 128 ? 38 : 76;
+  let width: number = decimal.bitWidth;
+  const precision = name === 'sum'
+    ? Math.min(maxPrecision(width), decimal.precision + 10)
+    : Math.min(76, decimal.precision + 4);
+  const scale = name === 'sum' ? decimal.scale : Math.min(76, decimal.scale + 4);
+  while (precision > maxPrecision(width) && width < 256) width *= 2;
+  return `decimal:${width}:${precision}:${scale}`;
 }
 
 function sqlNumericKind(field: LanceDataset['manifest']['fields'][number]): 'int64' | 'uint64' | 'float64' | undefined {
@@ -1012,7 +1047,7 @@ function sqlNumericKind(field: LanceDataset['manifest']['fields'][number]): 'int
 function sqlLiteralKind(value: SqlLiteral): SqlValueKind {
   if (value.kind === 'null') return 'null';
   if (value.kind === 'boolean') return 'bool';
-  if (value.kind === 'string') return 'string';
+  if (value.kind !== 'number') return 'string';
   if (/[.eE]/u.test(value.value)) return 'float64';
   let integer: bigint;
   try {
@@ -1180,14 +1215,20 @@ function resolveSqlGroupedExpression(
         );
       let valueKind: SqlValueKind;
       let resultField: ResolvedSqlRelationField | undefined;
+      let resultLogicalType: string | undefined;
       if (expression.name === 'count') {
         valueKind = 'uint64';
       } else if (expression.name === 'sum' || expression.name === 'avg') {
-        const numericKind = argument === undefined ? undefined : sqlExpressionNumericKind(argument);
-        if (numericKind === undefined) {
-          throw sqlError(`${expression.name.toUpperCase()} requires a numeric expression`);
+        if (argument?.kind === 'field' && argument.field.logicalType.startsWith('decimal:')) {
+          valueKind = 'decimal';
+          resultLogicalType = sqlDecimalAggregateType(argument.field.logicalType, expression.name);
+        } else {
+          const numericKind = argument === undefined ? undefined : sqlExpressionNumericKind(argument);
+          if (numericKind === undefined) {
+            throw sqlError(`${expression.name.toUpperCase()} requires a numeric expression`);
+          }
+          valueKind = expression.name === 'avg' ? 'float64' : numericKind;
         }
-        valueKind = expression.name === 'avg' ? 'float64' : numericKind;
       } else {
         if (argument === undefined) throw sqlError(`${expression.name.toUpperCase()} requires an expression`);
         if (argument.kind === 'field') {
@@ -1213,6 +1254,7 @@ function resolveSqlGroupedExpression(
         ...(argument === undefined ? {} : { argument }),
         valueKind,
         ...(resultField === undefined ? {} : { resultField }),
+        ...(resultLogicalType === undefined ? {} : { resultLogicalType }),
       });
     }
     const definition = aggregateDefinitions.get(aggregateId)!;
@@ -1338,7 +1380,8 @@ function sqlHavingContainsAggregate(having: SqlHaving): boolean {
 function sqlQueryContainsAggregate(query: ParsedSelect): boolean {
   return query.columns.some((column) => column.kind === 'expression' &&
       sqlExpressionContainsAggregate(column.expression)) ||
-    (query.having !== undefined && sqlHavingContainsAggregate(query.having));
+    (query.having !== undefined && sqlHavingContainsAggregate(query.having)) ||
+    (query.orderBy?.some((item) => sqlExpressionContainsAggregate(item.key)) ?? false);
 }
 
 function buildSqlGroupedPlan(
@@ -1417,16 +1460,20 @@ function buildSqlGroupedPlan(
       aggregateIdsBySource,
     );
   const orderBy = (query.orderBy ?? []).map((item): ResolvedSqlOrderBy => {
-    let expression = sqlOrderAlias(item.reference, projections);
+    let expression = item.key.kind === 'field' ? sqlOrderAlias(item.key.reference, projections) : undefined;
     if (expression === undefined) {
-      const resolved = resolveField(item.reference);
-      if (!isSqlSortableField(resolved.field)) {
-        throw new LanceError('UNSUPPORTED_FEATURE', 'SQL ORDER BY requires a top-level scalar field');
+      if (item.key.kind === 'field') {
+        const resolved = resolveField(item.key.reference);
+        if (!isSqlSortableField(resolved.field)) {
+          throw new LanceError('UNSUPPORTED_FEATURE', 'SQL ORDER BY requires a top-level scalar field');
+        }
+        if (!groupFieldKeys.has(sqlRelationFieldKey(resolved))) {
+          throw sqlError(`ORDER BY references non-grouped field ${JSON.stringify(resolved.field.name)}`);
+        }
+        expression = resolveDirectField(resolved);
+      } else {
+        expression = resolveExpression(item.key);
       }
-      if (!groupFieldKeys.has(sqlRelationFieldKey(resolved))) {
-        throw sqlError(`ORDER BY references non-grouped field ${JSON.stringify(resolved.field.name)}`);
-      }
-      expression = resolveDirectField(resolved);
     }
     return { ...item, expression, logicalType: sqlOrderType(expression, aggregateDefinitions) };
   });
@@ -1464,6 +1511,7 @@ function sqlArrowType(valueKind: SqlValueKind): ArrowDataType {
   if (valueKind === 'float64') return new Float64();
   if (valueKind === 'bool') return new Bool();
   if (valueKind === 'string') return new Utf8();
+  if (valueKind === 'decimal') throw new LanceError('INTERNAL_ERROR', 'SQL decimal output is missing its type');
   return new Null();
 }
 
@@ -1489,7 +1537,7 @@ function sqlIntegerValue(value: unknown): bigint {
 
 function sqlLiteralValue(value: SqlLiteral, valueKind: SqlValueKind): bigint | number | boolean | string | null {
   if (value.kind === 'null') return null;
-  if (value.kind === 'boolean' || value.kind === 'string') return value.value;
+  if (value.kind !== 'number') return value.value;
   if (/[.eE]/u.test(value.value)) {
     const numeric = Number(value.value);
     if (!Number.isFinite(numeric)) throw sqlError('contains a non-finite numeric literal');
@@ -1691,11 +1739,58 @@ function decimalLiteralValue(value: string, logicalType: string): bigint {
   return unscaled;
 }
 
+function temporalLiteralValue(value: string, logicalType: string, kind: SqlLiteral['kind']): number | bigint {
+  const timestamp = /^timestamp:(s|ms|us|ns)(?::|$)/u.exec(logicalType);
+  const dateType = logicalType === 'date32:day' || logicalType === 'date64:ms';
+  if ((!dateType && timestamp === null) || (dateType && kind === 'timestamp')) {
+    throw sqlError(`temporal literal does not match field type ${logicalType}`);
+  }
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})?)?$/iu.exec(value);
+  if (match === null || (dateType && match[4] !== undefined) || (kind === 'date' && match[4] !== undefined)) {
+    throw sqlError(`contains an invalid temporal literal ${JSON.stringify(value)}`);
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4] ?? 0);
+  const minute = Number(match[5] ?? 0);
+  const second = Number(match[6] ?? 0);
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(hour, minute, second, 0);
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day ||
+      hour > 23 || minute > 59 || second > 59) {
+    throw sqlError(`contains an invalid temporal literal ${JSON.stringify(value)}`);
+  }
+  const zone = match[8];
+  let offsetSeconds = 0;
+  if (zone !== undefined && zone.toUpperCase() !== 'Z') {
+    const zoneHours = Number(zone.slice(1, 3));
+    const zoneMinutes = Number(zone.slice(4, 6));
+    if (zoneHours > 23 || zoneMinutes > 59) throw sqlError('contains an invalid timestamp offset');
+    offsetSeconds = (zone[0] === '-' ? -1 : 1) * (zoneHours * 3600 + zoneMinutes * 60);
+  }
+  const milliseconds = date.getTime();
+  if (logicalType === 'date32:day') return milliseconds / 86_400_000;
+  if (logicalType === 'date64:ms') return BigInt(milliseconds);
+  const unit = timestamp![1]!;
+  const digits = unit === 's' ? 0 : unit === 'ms' ? 3 : unit === 'us' ? 6 : 9;
+  const scale = 10n ** BigInt(digits);
+  const fraction = BigInt((match[7] ?? '').padEnd(digits, '0').slice(0, digits) || '0');
+  const result = (BigInt(milliseconds / 1000) - BigInt(offsetSeconds)) * scale + fraction;
+  if (result < SQL_INT64_MIN || result > SQL_INT64_MAX) throw sqlError(`timestamp exceeds the range of ${logicalType}`);
+  return result;
+}
+
 function convertLiteral(literal: SqlLiteral, logicalType: string): bigint | number | boolean | string {
   if (literal.kind === 'null') throw sqlError('uses NULL only with IS NULL or IS NOT NULL');
   if (literal.kind === 'boolean') {
     if (logicalType !== 'bool') throw sqlError(`boolean literal does not match field type ${logicalType}`);
     return literal.value;
+  }
+  if (literal.kind === 'date' || literal.kind === 'timestamp' ||
+      (literal.kind === 'string' && (logicalType.startsWith('date') || logicalType.startsWith('timestamp:')))) {
+    return temporalLiteralValue(literal.value, logicalType, literal.kind);
   }
   if (literal.kind === 'string') {
     if (logicalType !== 'string' && logicalType !== 'large_string') {
@@ -2301,6 +2396,27 @@ function sqlAggregateValue(row: SqlGroupedRow, definition: SqlAggregateDefinitio
   if (state === undefined) throw new LanceError('INTERNAL_ERROR', 'SQL aggregation lost an aggregate state');
   if (definition.name === 'count') return state.count;
   if (!state.hasValue) return null;
+  if (definition.resultLogicalType !== undefined) {
+    const resultType = parseLanceDecimalType(definition.resultLogicalType);
+    const argument = definition.argument;
+    const inputType = argument?.kind === 'field' ? parseLanceDecimalType(argument.field.logicalType) : undefined;
+    if (resultType === undefined || inputType === undefined || typeof state.total !== 'bigint') {
+      throw new LanceError('INTERNAL_ERROR', 'SQL decimal aggregate lost its type or values');
+    }
+    let value = state.total;
+    if (definition.name === 'avg') {
+      const scaled = value * 10n ** BigInt(resultType.scale - inputType.scale);
+      const quotient = scaled / state.count;
+      const remainder = scaled % state.count;
+      const magnitude = remainder < 0n ? -remainder : remainder;
+      value = magnitude * 2n >= state.count ? quotient + (scaled < 0n ? -1n : 1n) : quotient;
+    }
+    const magnitude = value < 0n ? -value : value;
+    if (magnitude >= 10n ** BigInt(resultType.precision)) {
+      throw sqlError('decimal aggregate exceeds its result precision');
+    }
+    return value;
+  }
   if (definition.name === 'avg') {
     const total = typeof state.total === 'bigint' ? Number(state.total) : state.total!;
     return total / Number(state.count);
@@ -2351,7 +2467,9 @@ function addSqlGroupedRow(
     state.count += 1n;
     state.hasValue = true;
     if (definition.name === 'sum' || definition.name === 'avg') {
-      if (definition.name === 'avg' || definition.valueKind === 'float64') {
+      if (definition.valueKind === 'decimal') {
+        state.total = (state.total as bigint | undefined ?? 0n) + sqlIntegerValue(value);
+      } else if (definition.name === 'avg' || definition.valueKind === 'float64') {
         const number = typeof value === 'bigint' ? Number(value) : Number(value);
         state.total = (state.total as number | undefined ?? 0) + number;
       } else {
@@ -2399,7 +2517,8 @@ function sqlExpressionLogicalType(
 ): string | undefined {
   if (expression.kind === 'field') return expression.field.logicalType;
   if (expression.kind === 'aggregate') {
-    return aggregates.get(expression.aggregateId)?.resultField?.field.logicalType;
+    const definition = aggregates.get(expression.aggregateId);
+    return definition?.resultLogicalType ?? definition?.resultField?.field.logicalType;
   }
   return undefined;
 }
@@ -2503,7 +2622,15 @@ function sqlGroupedProjectionSchema(
     const expression = projection.expression;
     let source: ResolvedSqlRelationField | undefined;
     if (expression.kind === 'field') source = { sourceIndex: expression.sourceIndex, field: expression.field };
-    else if (expression.kind === 'aggregate') source = aggregates.get(expression.aggregateId)?.resultField;
+    else if (expression.kind === 'aggregate') {
+      const definition = aggregates.get(expression.aggregateId);
+      source = definition?.resultField;
+      if (definition?.resultLogicalType !== undefined) {
+        const decimal = parseLanceDecimalType(definition.resultLogicalType);
+        if (decimal === undefined) throw new LanceError('INTERNAL_ERROR', 'SQL decimal output has an invalid type');
+        return new ArrowField(projection.name, new Decimal(decimal.scale, decimal.precision, decimal.bitWidth), expression.nullable);
+      }
+    }
     if (source !== undefined) {
       const input = inputs[source.sourceIndex];
       const sourceField = input?.schema.fields[input.fieldIds.indexOf(source.field.id)];
@@ -3487,8 +3614,8 @@ export class LanceQueryEngine {
       }
     }
     const orderBy: ResolvedSqlOrderBy[] = (query.orderBy ?? []).map((item) => {
-      const expression = sqlOrderAlias(item.reference, projections) ?? resolveSqlExpression(
-        { kind: 'field', reference: item.reference }, (reference) => resolveRelationField(reference, relations),
+      const expression = (item.key.kind === 'field' ? sqlOrderAlias(item.key.reference, projections) : undefined) ?? resolveSqlExpression(
+        item.key, (reference) => resolveRelationField(reference, relations),
       );
       collectSqlJoinExpressionFields(expression, fieldsBySource);
       return { ...item, expression, logicalType: sqlOrderType(expression) };
@@ -3739,8 +3866,8 @@ export class LanceQueryEngine {
     this.collectRowAwareFields(query.where, [relation], [inputFields]);
     for (const projection of projections) collectSqlExpressionFields(projection.expression, inputFields);
     const orderBy: ResolvedSqlOrderBy[] = (query.orderBy ?? []).map((item) => {
-      const expression = sqlOrderAlias(item.reference, projections) ?? resolveSqlExpression(
-        { kind: 'field', reference: item.reference }, (reference) => ({
+      const expression = (item.key.kind === 'field' ? sqlOrderAlias(item.key.reference, projections) : undefined) ?? resolveSqlExpression(
+        item.key, (reference) => ({
           sourceIndex: 0, field: resolveReference(reference, query.tableName, query.tableAlias, dataset.schema),
         }),
       );
@@ -3930,8 +4057,8 @@ export class LanceQueryEngine {
         return { fieldId: field.id, logicalType: field.logicalType };
       });
     const orderBy = (query.orderBy ?? []).map((item): ResolvedSqlOrderBy => {
-      const expression = sqlOrderAlias(item.reference, projections) ?? resolveSqlExpression(
-        { kind: 'field', reference: item.reference }, (reference) => ({
+      const expression = (item.key.kind === 'field' ? sqlOrderAlias(item.key.reference, projections) : undefined) ?? resolveSqlExpression(
+        item.key, (reference) => ({
           sourceIndex: 0, field: resolveReference(reference, query.tableName, query.tableAlias, dataset.schema),
         }),
       );

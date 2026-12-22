@@ -361,7 +361,7 @@ function isPackedStructChild(
   fileMinorVersion: number,
   depth = 0,
 ): boolean {
-  if ((field.nullable && !isPackedStructRootField(field)) || depth > 32) {
+  if (depth > 32) {
     return false;
   }
   if (field.kind === 'parent' && field.logicalType === 'struct') {
@@ -6675,10 +6675,6 @@ export class LanceDataset {
         throw new LanceError('CORRUPT_FILE', 'Struct field has no field-to-column mapping');
       }
       if (dataFile.fileMajorVersion === 2 && dataFile.fileMinorVersion === 0) {
-        if (structFieldNeedsValidity(field, this.manifest.fields) &&
-            packedStructFieldPath(field, this.manifest.fields) !== undefined) {
-          throw new LanceError('UNSUPPORTED_FEATURE', 'Nullable Struct scans require Lance 2.1 or later');
-        }
         if (columnIndex < 0) {
           throw new LanceError('CORRUPT_FILE', 'Lance 2.0 Struct field has no physical marker column');
         }
@@ -6690,7 +6686,7 @@ export class LanceDataset {
               !packedStructMappingsMatch(dataFile, packedFields, columnIndex)) {
             throw new LanceError(
               'UNSUPPORTED_FEATURE',
-              'Packed Struct scans require a root Struct with supported non-nullable descendants',
+              'Packed Struct scans require a root Struct with supported descendants',
             );
           }
           const file = await this.openDataFile(dataFile);
@@ -6756,7 +6752,7 @@ export class LanceDataset {
             !packedStructMappingsMatch(dataFile, packedFields, columnIndex)) {
           throw new LanceError(
             'UNSUPPORTED_FEATURE',
-            'Packed Struct scans require a root Struct with supported non-nullable descendants',
+            'Packed Struct scans require a root Struct with supported descendants',
           );
         }
         const file = await this.openDataFile(dataFile);
@@ -7458,9 +7454,6 @@ export class LanceDataset {
     }
     const { lists, leaves } = listLeafPaths(field, this.manifest.fields);
     const outerStructFields = structAncestorFields(field, this.manifest.fields, { allowNullableStructs: true });
-    const hasMapFixedSizeListLeaves = leaves.some((path) =>
-      path.mapEntry !== undefined && fixedSizeListType(path.field.logicalType) !== undefined);
-
     for (const fragment of this.manifest.fragments) {
       options.signal?.throwIfAborted();
       const deletedRows = await this.readDeletionVector(fragment, options.signal);
@@ -7468,10 +7461,6 @@ export class LanceDataset {
       if (leaves.some((path) => path.mapEntry !== undefined) && rootDataFile !== undefined &&
           (rootDataFile.fileMajorVersion !== 2 || rootDataFile.fileMinorVersion < 2)) {
         throw new LanceError('UNSUPPORTED_VERSION', 'List Map scans require Lance data files at version 2.2 or later');
-      }
-      if (hasMapFixedSizeListLeaves && rootDataFile !== undefined &&
-          (rootDataFile.fileMajorVersion !== 2 || rootDataFile.fileMinorVersion < 3)) {
-        throw new LanceError('UNSUPPORTED_VERSION', 'FixedSizeList Map values require Lance data files at version 2.3 or later');
       }
       const overlayValues = await this.readOverlayValues(fragment, field, options.signal);
       if (rootDataFile?.fileMajorVersion === 0) {
@@ -7496,11 +7485,6 @@ export class LanceDataset {
       if (pathFiles.some(({ path, dataFile }) => path.mapEntry !== undefined && dataFile !== undefined &&
           (dataFile.fileMajorVersion !== 2 || dataFile.fileMinorVersion < 2))) {
         throw new LanceError('UNSUPPORTED_VERSION', 'List Map scans require Lance data files at version 2.2 or later');
-      }
-      if (pathFiles.some(({ path, dataFile }) => path.mapEntry !== undefined &&
-          fixedSizeListType(path.field.logicalType) !== undefined && dataFile !== undefined &&
-          (dataFile.fileMajorVersion !== 2 || dataFile.fileMinorVersion < 3))) {
-        throw new LanceError('UNSUPPORTED_VERSION', 'FixedSizeList Map values require Lance data files at version 2.3 or later');
       }
       if (pathFiles.every(({ dataFile }) => dataFile === undefined)) {
         for (let row = 0n; row < fragment.physicalRows; row += 1n) {
@@ -7622,10 +7606,6 @@ export class LanceDataset {
           field, this.manifest.fields.filter((candidate) => !missing.has(candidate.id)), [], true,
         );
         const physicalPaths = recursiveMapLeafPaths(physicalPlan);
-        if (physicalPaths.some((path) => fixedSizeListType(path.field.logicalType) !== undefined) &&
-            dataFile.fileMinorVersion < 3) {
-          throw new LanceError('UNSUPPORTED_VERSION', 'FixedSizeList recursive Map values require Lance data files at version 2.3 or later');
-        }
         const complete = evolvedValueCompletion(field, this.manifest.fields, missing);
         const leafColumns = physicalPaths.map((path) => {
           const index = dataFile.fieldIds.indexOf(path.field.id);
@@ -7799,10 +7779,6 @@ export class LanceDataset {
         const activeNestedLeaves = valueStructNestedLeaves?.filter((path) => !missing.has(path.field.id));
         const activeListLeaves = valueListStructLeaves?.filter((path) => !missing.has(path.field.id));
         const presentLeaves = valueLeafFields.filter((leaf) => !missing.has(leaf.id));
-        if (presentLeaves.some((leaf) => fixedSizeListType(leaf.logicalType) !== undefined) &&
-            dataFile.fileMinorVersion < 3) {
-          throw new LanceError('UNSUPPORTED_VERSION', 'FixedSizeList Map values require Lance data files at version 2.3 or later');
-        }
         const valueColumns = presentLeaves.map((leaf) => {
           const index = dataFile.fieldIds.indexOf(leaf.id);
           return index < 0 ? undefined : dataFile.columnIndices[index];
@@ -8124,6 +8100,126 @@ export class LanceDataset {
     yield* this.scanBatchesInternal(fieldIds, options, true);
   }
 
+  private async *scanFlatPrimitivePages(
+    field: LanceManifest['fields'][number],
+    signal?: AbortSignal,
+  ): AsyncIterable<readonly LancePrimitiveValue[]> {
+    for (const fragment of this.manifest.fragments) {
+      signal?.throwIfAborted();
+      const dataFile = dataFileForField(fragment, field, this.manifest.fields)!;
+      const columnIndex = fieldColumnIndex(dataFile, field, this.manifest.fields)!;
+      const file = await this.openDataFile(dataFile);
+      try {
+        const reader = await this.openDataFileReader(file, signal);
+        if (reader.numRows !== fragment.physicalRows) {
+          throw new LanceError('CORRUPT_FILE', 'Data file row count does not match its fragment');
+        }
+        const stored = reader.schema.fields.find((candidate) => candidate.id === field.id);
+        if (stored === undefined || stored.kind !== field.kind || stored.parentId !== field.parentId ||
+            stored.logicalType !== field.logicalType || stored.nullable !== field.nullable) {
+          throw new LanceError('CORRUPT_FILE', 'Data file schema does not match its manifest field');
+        }
+        const column = await reader.readColumn(columnIndex);
+        let rows = 0n;
+        for (const [pageIndex, page] of column.pages.entries()) {
+          signal?.throwIfAborted();
+          const decoded = await reader.decodePrimitiveColumnLevelsPage(columnIndex, pageIndex, page, field.logicalType);
+          if (decoded.layers.some((layer) => layer === 2 || layer === 4 || layer === 5 || layer === 6) ||
+              BigInt(decoded.items.length) !== page.numRows) {
+            throw new LanceError('CORRUPT_FILE', 'Primitive page has invalid structural levels');
+          }
+          const values = decoded.items.map((item) => {
+            if (item.value === undefined || Array.isArray(item.value)) {
+              throw new LanceError('CORRUPT_FILE', 'Primitive page has an invalid value');
+            }
+            return item.value as LancePrimitiveValue;
+          });
+          rows += page.numRows;
+          if (values.length > 0) yield values;
+        }
+        if (rows !== fragment.physicalRows) {
+          throw new LanceError('CORRUPT_FILE', 'Data file scan row count does not match its fragment');
+        }
+      } finally {
+        await file.close?.();
+      }
+    }
+  }
+
+  private async *scanFlatPrimitiveBatches(
+    fields: readonly LanceManifest['fields'][number][],
+    arrowFields: readonly ArrowField[],
+    schema: ArrowSchema,
+    batchSize: number,
+    jsonOutput: ReturnType<typeof resolveJsonOutput>,
+    includeRowIndices: boolean,
+    signal?: AbortSignal,
+  ): AsyncIterable<LanceScanBatchWithRowIndices> {
+    const iterators = fields.map((field) => this.scanFlatPrimitivePages(field, signal)[Symbol.asyncIterator]());
+    const pages: Array<readonly LancePrimitiveValue[] | undefined> = fields.map(() => undefined);
+    const offsets = fields.map(() => 0);
+    let rowIndex = 0n;
+    let rowsSinceYield = 0;
+    let columns: LancePrimitiveValue[][] = fields.map(() => []);
+    let rowIndices: bigint[] = [];
+    try {
+      while (true) {
+        signal?.throwIfAborted();
+        const needed = pages.map((page, index) => page === undefined || offsets[index] === page.length);
+        const next = await Promise.all(iterators.map(async (iterator, index) =>
+          needed[index] ? iterator.next() : undefined));
+        for (let index = 0; index < next.length; index += 1) {
+          const result = next[index];
+          if (result === undefined) continue;
+          pages[index] = result.done ? undefined : result.value;
+          offsets[index] = 0;
+        }
+        const exhausted = pages.every((page) => page === undefined);
+        if (!exhausted && pages.some((page) => page === undefined)) {
+          throw new LanceError('CORRUPT_FILE', 'Selected Lance columns have different row counts');
+        }
+        if (!exhausted) {
+          let count = Math.min(batchSize - columns[0]!.length, 8192 - rowsSinceYield);
+          for (let index = 0; index < pages.length; index += 1) {
+            count = Math.min(count, pages[index]!.length - offsets[index]!);
+          }
+          for (let index = 0; index < pages.length; index += 1) {
+            const start = offsets[index]!;
+            const page = pages[index]!;
+            for (let row = start; row < start + count; row += 1) columns[index]!.push(page[row]!);
+            offsets[index] = start + count;
+          }
+          if (includeRowIndices) {
+            for (let row = 0; row < count; row += 1) rowIndices.push(rowIndex + BigInt(row));
+          }
+          rowIndex += BigInt(count);
+          rowsSinceYield += count;
+        }
+        if (exhausted || columns[0]!.length === batchSize) {
+          const count = columns[0]!.length;
+          if (count > 0) {
+            const vectors = columns.map((values, index) =>
+              makeArrowFieldVector(values, fields[index]!, this.manifest.fields, jsonOutput));
+            let offset = 0;
+            for (const batch of makeArrowRecordBatches(schema, arrowFields, vectors, count)) {
+              yield { batch, rowIndices: includeRowIndices ? rowIndices.slice(offset, offset + batch.numRows) : [] };
+              offset += batch.numRows;
+            }
+            columns = fields.map(() => []);
+            rowIndices = [];
+          }
+          if (exhausted) return;
+        }
+        if (rowsSinceYield >= 8192) {
+          rowsSinceYield = 0;
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
+      }
+    } finally {
+      await Promise.all(iterators.map(async (iterator) => { await iterator.return?.(); }));
+    }
+  }
+
   private async *scanBatchesInternal(
     fieldIds: readonly number[],
     options: ScanBatchesOptions,
@@ -8162,6 +8258,21 @@ export class LanceDataset {
     }
     if (options.predicate !== undefined || options.filter !== undefined) {
       yield* this.scanBatchesWithPredicate(fieldIds, fields, options, batchSize, includeRowIndices);
+      return;
+    }
+    const flatPages = batchSizeBytes === undefined && fields.every((field) =>
+      field.id >= 0 && field.parentId === -1 && field.kind === 'leaf' &&
+      fixedSizeListType(field.logicalType) === undefined) && this.manifest.fragments.every((fragment) =>
+      fragment.deletionFile === undefined && getLanceManifestFragmentOverlays(fragment).length === 0 &&
+      fields.every((field) => {
+        const file = dataFileForField(fragment, field, this.manifest.fields);
+        const index = file === undefined ? undefined : fieldColumnIndex(file, field, this.manifest.fields);
+        return file?.fileMajorVersion === 2 && (file.fileMinorVersion === 1 || file.fileMinorVersion === 2) &&
+          index !== undefined && index >= 0;
+      }));
+    if (flatPages) {
+      yield* this.scanFlatPrimitiveBatches(fields, arrowFields, schema, batchSize, jsonOutput,
+        includeRowIndices, options.signal);
       return;
     }
     const iterators = fields.map((field) => this.scanFieldValues(field, options)[Symbol.asyncIterator]());
@@ -8705,9 +8816,7 @@ export class LanceDataset {
       for (const parent of parents.values()) {
         const dataFile = fragment.files.find((candidate) => candidate.fieldIds.includes(parent.id));
         if (dataFile === undefined) continue;
-        if (dataFile.fileMajorVersion !== 2 ||
-            (dataFile.fileMinorVersion === 0 && structFieldNeedsValidity(parent, this.manifest.fields) &&
-              packedStructFieldPath(parent, this.manifest.fields) !== undefined)) return false;
+        if (dataFile.fileMajorVersion !== 2) return false;
         const mappingIndex = dataFile.fieldIds.indexOf(parent.id);
         const columnIndex = dataFile.columnIndices[mappingIndex];
         if (mappingIndex < 0 || columnIndex === undefined || columnIndex < -1) return false;
@@ -9255,15 +9364,6 @@ export class LanceDataset {
         })) {
       throw new LanceError('UNSUPPORTED_VERSION', 'Selected List Map reads require Lance data files at version 2.2 or later');
     }
-    if (leaves.some((path) => path.mapEntry !== undefined &&
-        fixedSizeListType(path.field.logicalType) !== undefined &&
-        (() => {
-          const dataFile = fragment.files.find((entry) => entry.fieldIds.includes(path.field.id));
-          return dataFile !== undefined &&
-            (dataFile.fileMajorVersion !== 2 || dataFile.fileMinorVersion < 3);
-        })())) {
-      throw new LanceError('UNSUPPORTED_VERSION', 'Selected FixedSizeList Map reads require Lance data files at version 2.3 or later');
-    }
     const legacyPathFields = [...lists, ...leaves.map((leaf) => leaf.field)];
     const hasLegacyPath = legacyPathFields.some((candidate) => {
       const dataFile = fragment.files.find((entry) => entry.fieldIds.includes(candidate.id));
@@ -9515,10 +9615,6 @@ export class LanceDataset {
       }
       const storedFields = new Map(reader.schema.fields.map((candidate) => [candidate.id, candidate]));
       const missing = missingMapValueFields(dataFile, storedFields, expectedFields, value);
-      if (valuePaths.some((path) => !missing.has(path.field.id) && fixedSizeListType(path.field.logicalType) !== undefined) &&
-          dataFile.fileMinorVersion < 3) {
-        throw new LanceError('UNSUPPORTED_VERSION', 'FixedSizeList Map values require Lance data files at version 2.3 or later');
-      }
       const physicalRecursivePlan = recursiveMapPlan === undefined || missing.size === 0 ? recursiveMapPlan : recursiveMapNode(
         field, this.manifest.fields.filter((candidate) => !missing.has(candidate.id)), [], true,
       );
@@ -9915,10 +10011,6 @@ export class LanceDataset {
     this.assertNoStructOverlays(fragment, field);
     const markerDataFile = fragment.files.find((candidate) => candidate.fieldIds.includes(field.id));
     if (markerDataFile?.fileMajorVersion === 2 && markerDataFile.fileMinorVersion === 0) {
-      if (structFieldNeedsValidity(field, this.manifest.fields) &&
-          packedStructFieldPath(field, this.manifest.fields) !== undefined) {
-        throw new LanceError('UNSUPPORTED_FEATURE', 'Nullable packed Struct selection requires Lance 2.1 or later');
-      }
       const mappingIndex = markerDataFile.fieldIds.indexOf(field.id);
       const columnIndex = markerDataFile.columnIndices[mappingIndex];
       if (mappingIndex < 0 || columnIndex === undefined || columnIndex < 0) {

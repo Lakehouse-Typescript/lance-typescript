@@ -32,7 +32,7 @@ for (const packed of [false, true]) {
       };
       for (const [change, code] of [
         [(value) => ({ ...value, logicalType: 'fixed_size_list:int64:2' })],
-        [(value) => ({ ...value, nullable: true }), packed ? 'UNSUPPORTED_FEATURE' : 'CORRUPT_FILE'],
+        [(value) => ({ ...value, nullable: true }), 'CORRUPT_FILE'],
         [(value) => ({ ...value, metadata: new Map([...value.metadata,
           ['lance:fixed-size-list-item-nullability', new TextEncoder().encode('0')]]) })],
       ]) {

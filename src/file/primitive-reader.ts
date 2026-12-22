@@ -543,10 +543,9 @@ function parseMiniBlockValueLayout(bytes: Uint8Array): {
       throw new LanceError('CORRUPT_FILE', 'RLE mini-block values require two buffers');
     }
   } else if (variants[0]!.number === 9) {
-    let bitsPerValue: bigint | undefined;
-    for (const field of readProtoFields(asBytes(variants[0]!, 'mini-block ByteStreamSplit encoding'))) {
-      if (field.number === 1) bitsPerValue = asInteger(field, 'mini-block ByteStreamSplit width');
-    }
+    const bitsPerValue = planarByteStreamSplitWidth(
+      asBytes(variants[0]!, 'mini-block ByteStreamSplit encoding'), 'mini-block ByteStreamSplit',
+    );
     if (bitsPerValue !== 32n && bitsPerValue !== 64n) {
       throw new LanceError('CORRUPT_FILE', 'Stable Mini-block ByteStreamSplit requires 32- or 64-bit values');
     }
@@ -2254,6 +2253,31 @@ function decodeFastLanesUIntBlock(
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const order = [0, 4, 2, 6, 1, 5, 3, 7] as const;
+  if (valueBits <= 32) {
+    const mask = 2 ** packedBits - 1;
+    const readWord = valueBits === 8
+      ? (offset: number) => view.getUint8(offset)
+      : valueBits === 16
+        ? (offset: number) => view.getUint16(offset, true)
+        : (offset: number) => view.getUint32(offset, true);
+    for (let row = 0; row < valueBits; row += 1) {
+      const bitOffset = row * packedBits;
+      const wordIndex = Math.floor(bitOffset / valueBits);
+      const shift = bitOffset % valueBits;
+      const rowOffset = order[Math.floor(row / 8)]! * 16 + (row % 8) * 128;
+      for (let lane = 0; lane < lanes; lane += 1) {
+        const index = rowOffset + lane;
+        if (index >= valuesToRead) continue;
+        const offset = (wordIndex * lanes + lane) * wordBytes;
+        let value = readWord(offset) >>> shift;
+        if (shift + packedBits > valueBits) {
+          value |= readWord(((wordIndex + 1) * lanes + lane) * wordBytes) << (valueBits - shift);
+        }
+        output[outputStart + index] = (value & mask) >>> 0;
+      }
+    }
+    return;
+  }
   const mask = (1n << BigInt(packedBits)) - 1n;
   for (let row = 0; row < valueBits; row += 1) {
     for (let lane = 0; lane < lanes; lane += 1) {
@@ -2396,6 +2420,14 @@ async function decodeMiniBlockInlineValues(
   }
   const width = bits as 8 | 16 | 32 | 64 | 128;
   const compression = parseMiniBlockInlineBitpackingLayout(valueEncoding, 'Mini-block value', width);
+  if ((width === 8 || width === 16 || width === 32) &&
+      (logicalType === 'int8' || logicalType === 'int16' || logicalType === 'int32' ||
+       logicalType === 'uint8' || logicalType === 'uint16' || logicalType === 'uint32' ||
+       logicalType === 'date32:day' || logicalType === 'time32:s' || logicalType === 'time32:ms')) {
+    const values = await decodeMiniBlockInlineUIntValues(reader, encoded, Number(numValues), compression, width);
+    const shift = 32 - width;
+    return logicalType.startsWith('uint') ? values : values.map((value) => (value << shift) >> shift);
+  }
   const data = compression === undefined ? encoded : await reader.decompressBuffer(compression, encoded);
   const bytes = decodePlanarChunkedInlineBitpacked(data, Number(numValues), width);
   return Array.from({ length: Number(numValues) }, (_, index) => decodeScalar(bytes, index * (width / 8), logicalType));
@@ -2559,9 +2591,6 @@ async function decodeMiniBlockPage(
     if (byteStreamSplit && valueLayout.byteStreamSplitBits !== expectedBits) {
       throw new LanceError('CORRUPT_FILE', 'Mini-block ByteStreamSplit width does not match the field type');
     }
-  }
-  if (packedStructFields?.some((field) => field.nullable)) {
-    throw new LanceError('UNSUPPORTED_FEATURE', 'PackedStruct mini-block fields must be non-nullable');
   }
   const packedStructBitWidths = valueLayout.packedStructBitsPerValue;
   if (packedStruct) {
@@ -7857,7 +7886,7 @@ function fullZipValueLayout(bytes: Uint8Array): FullZipValueLayout {
   }
   let fixedSizeList: FullZipFixedSizeListEncoding | undefined;
   if (compressions[0]!.number === 1) {
-    if (bitsPerValue <= 0n || bitsPerValue > 256n) {
+    if (bitsPerValue <= 0n || bitsPerValue > 0xffff_ffffn) {
       throw new LanceError('CORRUPT_FILE', 'Full-zip scalar value width is invalid');
     }
     flatCompression(asBytes(compressions[0]!, 'flat value encoding'), Number(bitsPerValue));
@@ -8377,7 +8406,7 @@ function fixedPackedStructFieldEncoding(
   field: LancePackedStructField,
   depth: number,
 ): VariablePackedStructFieldEncoding {
-  if (depth > 32 || field.nullable || isVariableWidthType(field.logicalType)) {
+  if (depth > 32 || isVariableWidthType(field.logicalType)) {
     throw new LanceError('UNSUPPORTED_FEATURE', `Fixed PackedStruct field ${field.name} is not fixed-width`);
   }
   if (field.logicalType === 'struct') {
@@ -9045,9 +9074,6 @@ async function decodeFullZipVariablePackedStructPage(
     const hasGeneralWrapper = valueVariant.number === 10;
     const isVariable = isVariableWidthType(field.logicalType);
     const isFixedSizeList = field.logicalType.startsWith('fixed_size_list:');
-    if (field.nullable) {
-      throw new LanceError('UNSUPPORTED_FEATURE', 'PackedStruct FullZip requires non-nullable fields matching their value layouts');
-    }
     if (field.logicalType === 'struct') {
       const children = encoding.children ?? [];
       const childHasVariable = children.some((child) => child.kind === 'variable');
@@ -9414,9 +9440,6 @@ function parsePlanarPackedStructEncoding(
   for (let index = 0; index < fields.length; index += 1) {
     const field = fields[index]!;
     const encoding = encodings[index]!;
-    if (field.nullable) {
-      throw new LanceError('UNSUPPORTED_FEATURE', 'Planar PackedStruct fields must be non-nullable');
-    }
     const valueVariant = planarEncodingVariant(encoding.valueEncoding, 'Planar packed field value encoding');
     if (field.logicalType === 'struct') {
       if (field.children === undefined || field.children.length === 0 || valueVariant.number !== 13) {
@@ -11437,10 +11460,10 @@ async function decodeLegacyPackedStructEncoding(
   let rowWidth = 0;
   for (let index = 0; index < fields.length; index += 1) {
     const child = fields[index]!;
-    if (child.nullable || child.children !== undefined || isVariableWidthType(child.logicalType)) {
+    if (child.children !== undefined || isVariableWidthType(child.logicalType)) {
       throw new LanceError(
         'UNSUPPORTED_FEATURE',
-        'Legacy PackedStruct requires non-nullable fixed-width child fields',
+        'Legacy PackedStruct requires fixed-width child fields',
       );
     }
     const width = legacyPackedStructChildByteWidth(childEncodings[index]!, child.logicalType);

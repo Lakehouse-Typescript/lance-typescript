@@ -35,7 +35,10 @@ test('validates nested Struct and List schema shapes', () => {
     [[struct(0, -1), list(1, 0)], 'INVALID_ARGUMENT', /exactly one child/],
   ];
   for (const [fields, code, message] of cases) check(fields, code, message);
-  check([list(0, -1), field(1, 'null', 'leaf', 0)], 'UNSUPPORTED_VERSION', /Null leaves/, 2);
+  assert.throws(() => writePrimitiveLanceFile({ version: { major: 2, minor: 2 },
+    schema: { fields: [list(0, -1), field(1, 'null', 'leaf', 0, { nullable: true })], metadata: new Map() },
+    columns: [{ fieldId: 0, values: [[1]] }],
+  }), { lanceCode: 'INVALID_ARGUMENT', message: /only null values/ });
   const deep = Array.from({ length: 65 }, (_, id) => list(id, id === 0 ? -1 : id - 1));
   deep.push(field(65, 'int32', 'leaf', 64));
   check(deep, 'UNSUPPORTED_FEATURE', /64 levels/);

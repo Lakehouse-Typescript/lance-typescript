@@ -68,15 +68,15 @@ for (const minor of [1, 2]) {
     }
   });
 
-  test(`reports tensors that exceed a stable MiniBlock in Lance 2.${minor}`, async () => {
+  test(`writes wide nullable tensors with FullZip in Lance 2.${minor}`, async () => {
     const type = 'fixed_size_list:int32:8192';
     const row = new Array(8192).fill(1);
-    assert.throws(() => write(type, [row, null], minor), {
-      lanceCode: 'UNSUPPORTED_FEATURE', message: /does not fit a stable mini-block chunk/,
-    });
-    const reader = await LanceFileReader.open(write(type, [row], minor));
+    const last = new Array(8192).fill(2);
+    last[7] = null;
+    const reader = await LanceFileReader.open(write(type, [row, null, last], minor));
+    assert.equal((await reader.readColumn(0)).pages[0].encoding.layout, 'full-zip');
     const values = [];
     for await (const value of reader.streamFixedSizeListColumn(0, type)) values.push(value);
-    assert.deepEqual(values, [row]);
+    assert.deepEqual(values, [row, null, last]);
   });
 }

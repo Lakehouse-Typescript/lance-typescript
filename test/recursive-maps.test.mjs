@@ -92,11 +92,6 @@ for (const minor of [2, 3]) {
         const vector = vectorFromArray(values, type);
         const input = new Table(new Schema([new Field('value', type, true)]), { value: vector });
         const expected = Array.from(vector, plain);
-        if (minor === 2) {
-          await assert.rejects(() => createLanceDataset(storage, input, { fileVersion: { major: 2, minor } }),
-            { lanceCode: 'UNSUPPORTED_VERSION' });
-          continue;
-        }
         await createLanceDataset(storage, input, { fileVersion: { major: 2, minor } });
         const dataset = await LanceDataset.open(storage, { enableUnstableFileVersion23: minor === 3 });
         const scanned = [];

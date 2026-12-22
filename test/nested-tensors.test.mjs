@@ -47,7 +47,7 @@ for (const minor of [1, 2, 3]) {
     const directory = await mkdtemp(join(tmpdir(), 'lance-nested-tensors-'));
     try {
       for (const [name, type, values] of cases) {
-        if (['map', 'struct-list', 'list-map'].includes(name) && minor < 3) continue;
+        if (['map', 'struct-list', 'list-map'].includes(name) && minor < 2) continue;
         const storage = new NodeLanceStorage(join(directory, name));
         const schema = new Schema([new Field('value', type, true)]);
         const vector = vectorFromArray(values, type);

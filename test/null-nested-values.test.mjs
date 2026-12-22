@@ -22,7 +22,7 @@ function plain(value) {
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, plain(item)]));
 }
 
-test('round-trips Null leaves below Lists, Maps, and Structs in Lance 2.3', async () => {
+test('round-trips Null leaves below Lists, Maps, and Structs in stable and planar files', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-null-nested-'));
   try {
     const cases = [
@@ -32,13 +32,12 @@ test('round-trips Null leaves below Lists, Maps, and Structs in Lance 2.3', asyn
       [list(new Struct([new Field('none', new Null(), true), new Field('number', new Int32(), true)])),
         [[{ none: null, number: 1 }, null, { none: null, number: null }], null, []]],
     ];
-    for (const [index, [type, values]] of cases.entries()) {
-      const storage = new NodeLanceStorage(join(directory, String(index)));
+    for (const minor of [1, 2, 3]) for (const [index, [type, values]] of cases.entries()) {
+      if (minor === 1 && type instanceof Map_) continue;
+      const storage = new NodeLanceStorage(join(directory, `${minor}-${index}`));
       const vector = vectorFromArray(values, type);
       const input = new Table(new Schema([new Field('value', type, true)]), { value: vector });
-      await assert.rejects(() => createLanceDataset(storage, input, { fileVersion: { major: 2, minor: 2 } }),
-        { lanceCode: 'UNSUPPORTED_VERSION', message: /Null leaves below List or Map/u });
-      await createLanceDataset(storage, input, { fileVersion: { major: 2, minor: 3 } });
+      await createLanceDataset(storage, input, { fileVersion: { major: 2, minor } });
       const dataset = await LanceDataset.open(storage, { enableUnstableFileVersion23: true });
       const expected = Array.from(vector, plain);
       const scanned = [];

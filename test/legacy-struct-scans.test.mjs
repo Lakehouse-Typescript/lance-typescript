@@ -54,7 +54,7 @@ test('checks the stored schema of a Lance 2.0 packed Struct', async () => {
     { lanceCode: 'CORRUPT_FILE', message: /schema/ });
   const nullable = dataset.schema.map((field) => field.id === 1 ? { ...field, nullable: true } : field);
   await assert.rejects(() => scan(LanceDataset.createWriterView(dataset, { ...dataset.manifest, fields: nullable }), 0),
-    { lanceCode: 'UNSUPPORTED_FEATURE' });
+    { lanceCode: 'CORRUPT_FILE', message: /schema/ });
 });
 
 test('projects all-valid Lance 2.0 Structs with nullable schemas and empty Lists', async () => {

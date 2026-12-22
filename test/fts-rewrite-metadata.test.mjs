@@ -67,7 +67,10 @@ test('validates FTS tokenizer metadata during compaction', async () => {
       await writeFile(join(root, relative), file);
       const compact = () => compactLanceDataset(new NodeLanceStorage(root), { targetRowsPerFragment: 20 });
       if (lanceCode === 'UNSUPPORTED_FEATURE') {
-        const compacted = await compact();
+        await assert.rejects(compact, { lanceCode: 'UNSUPPORTED_FEATURE' });
+        const compacted = await compactLanceDataset(new NodeLanceStorage(root), {
+          targetRowsPerFragment: 20, allowIndexCoverageLoss: true,
+        });
         assert.deepEqual(compacted.indices[0].uuid, indexed.indices[0].uuid);
         assert.equal(parseLanceRoaringDeletionVector(compacted.indices[0].fragmentBitmap, 0x1_0000_0000n).cardinality, 0n);
       } else {

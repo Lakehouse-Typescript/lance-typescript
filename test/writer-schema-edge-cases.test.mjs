@@ -28,7 +28,6 @@ test('validates nested Struct and Map schema limits', () => {
     [structMap(value(4, 2)), 'UNSUPPORTED_VERSION', /Map fields require/u, 1],
     [[struct(0), map(1, 0), struct(2, 1), key(3, 2, { nullable: true }), value(4, 2)],
       'INVALID_ARGUMENT', /non-nullable key\/value Struct/u],
-    [structMap(value(4, 2, 'fixed_size_list:int32:2')), 'UNSUPPORTED_VERSION', /FixedSizeList Map values/u, 2],
     [structMap(value(4, 2, 'list', 'repeated'), [field(5, 'fixed_size_list:int32:2', 'leaf', 4)]),
       'UNSUPPORTED_FEATURE', /Nested Map values/u, 2],
     [structMap(value(4, 2, 'map', 'repeated'), [struct(5, 4), key(6, 5, { nullable: true }), value(7, 5)]),

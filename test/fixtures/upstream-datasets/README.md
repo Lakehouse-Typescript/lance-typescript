@@ -60,3 +60,8 @@ Run `python generate-temporal.py /tmp/lance-fixtures` to regenerate the temporal
 Run `python generate-packed.py /tmp/lance-fixtures` to regenerate the packed tables.
 Run `python generate-fragment-leaves.py /tmp/lance-fixtures/datasets` to regenerate
 the fragment-tree leaf fixtures.
+
+The `v2.*-packed-nullable-schema` tables cover packed Structs whose child
+schemas are nullable and whose child values are valid. The 2.1–2.3 tables also
+cover null root rows. Run `python generate-packed-nullable.py /tmp/lance-fixtures/datasets`
+to regenerate them. Version 2.3 is experimental.

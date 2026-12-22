@@ -72,7 +72,6 @@ test('validates planar PackedStruct field layouts', async () => {
     [packed(concat([bytes(1, flat(32)), uint(2, 32n), uint(3, 32n)])), [scalar], 'CORRUPT_FILE', /layout is incomplete/],
     [packed(fixed(flat(32), 7)), [scalar], 'CORRUPT_FILE', /field width is invalid/],
     [packed(variable(flat(32), 16)), [string], 'CORRUPT_FILE', /field width is invalid/],
-    [packed(fixed(flat(32), 32)), [field('int32', { nullable: true })], 'UNSUPPORTED_FEATURE', /fields must be non-nullable/],
     [packed(fixed(flat(32), 32)), [struct], 'UNSUPPORTED_FEATURE', /requires child fields and VariablePackedStruct/],
     [packed(fixed(packed(fixed(flat(32), 32)), 16)), [struct], 'CORRUPT_FILE', /Nested PackedStruct fixed width/],
     [packed(variable(packed(fixed(flat(32), 32)), 16)), [struct], 'CORRUPT_FILE', /field width is invalid/],

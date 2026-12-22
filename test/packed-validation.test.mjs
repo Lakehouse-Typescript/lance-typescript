@@ -73,8 +73,7 @@ test('validates fixed-width packed Struct descriptors and buffers', async () => 
   for (const [index, [descriptor, code]] of invalid.entries()) {
     await assert.rejects(() => f.decode(descriptor), { lanceCode: code }, `Invalid descriptor ${index}`);
   }
-  await assert.rejects(() => f.decode(f.zipped, f.buffers, [{ ...f.schema[0], nullable: true }, f.schema[1]]),
-    { lanceCode: 'UNSUPPORTED_FEATURE' });
+  assert.deepEqual(await f.decode(f.zipped, f.buffers, [{ ...f.schema[0], nullable: true }, f.schema[1]]), f.values);
   await assert.rejects(() => f.decode(f.zipped, []), { lanceCode: 'CORRUPT_FILE' });
   await assert.rejects(() => f.decode(f.zipped, [f.buffers[0].subarray(1)]), { lanceCode: 'CORRUPT_FILE' });
   const range = concatBytes([uint(1, 32n), uint(3, 2n)]);

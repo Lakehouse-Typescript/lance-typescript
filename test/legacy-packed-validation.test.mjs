@@ -30,8 +30,7 @@ test('validates legacy packed scalar and tensor descriptors', async () => {
   const cases = [
     [packed([]), [scalar], 'CORRUPT_FILE', /does not match/],
     [bytes(9, bytes(1, flat(32))), [scalar], 'CORRUPT_FILE', /does not match/],
-    [packed([flat(32)]), [field('int32', { nullable: true })], 'UNSUPPORTED_FEATURE', /non-nullable fixed-width/],
-    [packed([flat(32)]), [field('string')], 'UNSUPPORTED_FEATURE', /non-nullable fixed-width/],
+    [packed([flat(32)]), [field('string')], 'UNSUPPORTED_FEATURE', /fixed-width child/],
     [packed([flat(32)]), [field('unknown')], 'UNSUPPORTED_FEATURE', /fixed-width primitive/],
     [packed([bytes(13, empty)]), [scalar], 'UNSUPPORTED_FEATURE', /must use Flat/],
     [packed([flat(16)]), [scalar], 'CORRUPT_FILE', /width does not match/],
@@ -56,6 +55,7 @@ test('validates legacy packed scalar and tensor descriptors', async () => {
   for (const [encoding, fields, code, message] of cases) {
     await assert.rejects(() => decode(encoding, fields, data), { lanceCode: code, message });
   }
+  assert.deepEqual(await decode(packed([flat(32)]), [field('int32', { nullable: true })], Uint8Array.of(7, 0, 0, 0)), [{ value: 7 }]);
   assert.deepEqual(await decode(packed([list(2, flat(32), 1)]),
     [field('fixed_size_list:int32:2', { fixedSizeListItemNullability: [true] })], data), [{ value: [7, null] }]);
   await assert.rejects(() => decode(packed([flat(32)]), [scalar], empty),

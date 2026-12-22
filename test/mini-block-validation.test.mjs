@@ -157,8 +157,8 @@ test('checks MiniBlock PackedStruct field widths against the schema', async () =
   const schema = [{ name: 'x', logicalType: 'int32', nullable: false },
     { name: 'y', logicalType: 'int32', nullable: false }];
   assert.deepEqual(await decodePackedStructPage(reader, 0, 0, page, schema), [{ x: 1, y: 2 }, { x: 3, y: 4 }]);
-  await assert.rejects(() => decodePackedStructPage(reader, 0, 0, page, [{ ...schema[0], nullable: true }, schema[1]]),
-    { lanceCode: 'UNSUPPORTED_FEATURE', message: /fields must be non-nullable/ });
+  assert.deepEqual(await decodePackedStructPage(reader, 0, 0, page, [{ ...schema[0], nullable: true }, schema[1]]),
+    [{ x: 1, y: 2 }, { x: 3, y: 4 }]);
   await assert.rejects(() => decodePackedStructPage(reader, 0, 0, page, schema.slice(0, 1)),
     { lanceCode: 'CORRUPT_FILE', message: /field metadata does not match/ });
   const layout = readProtoFields(page.encoding.layoutPayload)[0].bytes;
