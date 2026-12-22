@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
 import {
-  appendLanceDataset, createLanceDataset, deleteLanceRows, LanceDataset,
-  updateLanceDatasetMetadata, updateLanceRows,
+  appendLanceDataset, compactLanceDataset, createLanceDataset, deleteLanceRows, LanceDataset,
+  replaceLanceColumns, updateLanceDatasetMetadata, updateLanceRows,
 } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -95,3 +95,28 @@ for (const [name, mutate] of operations) {
     });
   });
 }
+
+test('discards staged files when cancelled before publication', async () => {
+  const mutations = [
+    ['append', (storage, options) => appendLanceDataset(storage, table([4]), options)],
+    ['delete', (storage, options) => deleteLanceRows(storage, [{ fragmentId: 0n, rowOffsets: [1] }], options)],
+    ['update', (storage, options) => updateLanceRows(storage, [{ fragmentId: 0n, rowOffsets: [1], rows: table([9]) }], options)],
+    ['replace', (storage, options) => replaceLanceColumns(storage, [{ fragmentId: 0n, rows: table([7, 8, 9]) }], options)],
+    ['compact', (storage, options) => compactLanceDataset(storage, { ...options, targetRowsPerFragment: 10 })],
+  ];
+  for (const [name, mutate] of mutations) {
+    await withStorage(async (storage) => {
+      if (name === 'compact') await appendLanceDataset(storage, table([4]));
+      const before = await storage.listRecursive('');
+      const controller = new AbortController();
+      const reason = new Error('cancelled');
+      const interrupted = adapter(storage, { async writeIfAbsent(path, contents) {
+        const created = await storage.writeIfAbsent(path, contents);
+        if (created && path.startsWith('_transactions/')) controller.abort(reason);
+        return created;
+      } });
+      await assert.rejects(() => mutate(interrupted, { signal: controller.signal }), (error) => error === reason, name);
+      assert.deepEqual(await storage.listRecursive(''), before, name);
+    });
+  }
+});

@@ -1388,7 +1388,7 @@ function assertSchema(
     const currentAncestors = [parent, ...ancestors];
     const nestedFields = children.get(parent.id) ?? [];
     if (nestedFields.length === 0) {
-      throw new LanceError('UNSUPPORTED_FEATURE', 'Struct writing requires at least one primitive child field');
+      throw new LanceError('UNSUPPORTED_FEATURE', 'Empty Struct fields are not supported by this writer');
     }
     const leaves: WritableStructLeaf[] = [];
     for (const child of nestedFields) {
@@ -5871,6 +5871,37 @@ function stableFixedSizeListCompression(
   return childEncoding;
 }
 
+function encodeStableFixedSizeListValues(
+  data: StableFixedSizeListValues,
+  itemOffset: number,
+  itemCount: number,
+): Uint8Array {
+  if (isNullType(data.itemType)) return new Uint8Array(0);
+  const bits = primitiveBitWidth(data.itemType);
+  const width = bits === 1 ? 0 : primitiveByteWidth(data.itemType);
+  const values = new Uint8Array(Math.ceil(itemCount * bits / 8));
+  const view = data.itemType === 'float' || data.itemType === 'double' ? new DataView(values.buffer) : undefined;
+  for (let index = 0; index < itemCount; index += 1) {
+    const value = data.values[itemOffset + index]!;
+    if (value === null) continue;
+    if (view !== undefined) {
+      if (typeof value !== 'number') {
+        throw new LanceError('INVALID_ARGUMENT', `${data.itemType} fields require number values`);
+      }
+      if (data.itemType === 'float') view.setFloat32(index * width, value, true);
+      else view.setFloat64(index * width, value, true);
+      continue;
+    }
+    const encoded = encodeScalar(value, data.itemType);
+    if (bits === 1) {
+      if (encoded[0] === 1) values[Math.floor(index / 8)]! |= 1 << (index % 8);
+    } else {
+      values.set(encoded, index * width);
+    }
+  }
+  return values;
+}
+
 function encodeStableFixedSizeListValueBuffers(
   data: StableFixedSizeListValues,
   rowOffset: number,
@@ -5883,22 +5914,7 @@ function encodeStableFixedSizeListValueBuffers(
       itemOffset + itemCount > data.values.length) {
     throw new LanceError('INTERNAL_ERROR', 'FixedSizeList chunk range does not match its values');
   }
-  const allItemsNull = isNullType(data.itemType) && data.values.length > 0;
-  const bitsPerItem = isNullType(data.itemType) ? 0 : primitiveBitWidth(data.itemType);
-  const width = data.itemType === 'bool' || isNullType(data.itemType) ? 0 : primitiveByteWidth(data.itemType);
-  const values = new Uint8Array(allItemsNull ? 0 : Math.ceil(itemCount * bitsPerItem / 8));
-  if (!allItemsNull) {
-    for (let index = 0; index < itemCount; index += 1) {
-      const value = data.values[itemOffset + index]!;
-      if (value === null) continue;
-      const encoded = encodeScalar(value, data.itemType);
-      if (bitsPerItem === 1) {
-        if (encoded[0] === 1) values[Math.floor(index / 8)]! |= 1 << (index % 8);
-      } else {
-        values.set(encoded, index * width);
-      }
-    }
-  }
+  const values = encodeStableFixedSizeListValues(data, itemOffset, itemCount);
 
   const validityBuffers: Uint8Array[] = [];
   let cumulativeDimension = 1;
@@ -6088,19 +6104,7 @@ function makeFixedSizeListMiniBlockPage(
     throw new LanceError('UNSUPPORTED_FEATURE', 'FixedSizeList value buffer is too large for this runtime');
   }
 
-  const values = new Uint8Array(valueByteLength);
-  if (!allItemsNull) {
-    for (let itemIndex = 0; itemIndex < data.values.length; itemIndex += 1) {
-      const value = data.values[itemIndex]!;
-      if (value === null) continue;
-      const encoded = encodeScalar(value, data.itemType);
-      if (bitsPerItem === 1) {
-        if (encoded[0] === 1) values[Math.floor(itemIndex / 8)]! |= 1 << (itemIndex % 8);
-      } else {
-        values.set(encoded, itemIndex * width);
-      }
-    }
-  }
+  const values = encodeStableFixedSizeListValues(data, 0, expectedItemCount);
 
   const chunks: Uint8Array[] = [];
   const metadataWords: number[] = [];
