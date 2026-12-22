@@ -1,3 +1,4 @@
+import { appendValues } from '../append-values.js';
 import { LanceError } from '../errors.js';
 import { parseLanceDecimalType } from './decimal.js';
 import { decodePcoFloatFile } from './pco.js';
@@ -165,9 +166,20 @@ export function primitiveBitWidth(logicalType: string): number {
   return logicalType === 'bool' ? 1 : primitiveByteWidth(logicalType) * 8;
 }
 
+const scalarViews = new WeakMap<Uint8Array, DataView>();
+const littleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+
+function scalarView(bytes: Uint8Array): DataView {
+  let view = scalarViews.get(bytes);
+  if (!view || view.byteLength !== bytes.byteLength) {
+    view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    scalarViews.set(bytes, view);
+  }
+  return view;
+}
+
 function float16(bytes: Uint8Array, offset: number): number {
-  const bits = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    .getUint16(offset, true);
+  const bits = scalarView(bytes).getUint16(offset, true);
   const sign = (bits & 0x8000) === 0 ? 1 : -1;
   const exponent = (bits >> 10) & 0x1f;
   const fraction = bits & 0x03ff;
@@ -194,23 +206,23 @@ export function decodeScalar(bytes: Uint8Array, offset: number, logicalType: str
     if (value !== 0 && value !== 1) throw new LanceError('CORRUPT_FILE', 'Invalid boolean value');
     return value === 1;
   }
-  if (logicalType === 'int8') return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getInt8(offset);
+  if (logicalType === 'int8') return scalarView(bytes).getInt8(offset);
   if (logicalType === 'uint8') return bytes[offset]!;
-  if (logicalType === 'int16') return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getInt16(offset, true);
-  if (logicalType === 'uint16') return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint16(offset, true);
+  if (logicalType === 'int16') return scalarView(bytes).getInt16(offset, true);
+  if (logicalType === 'uint16') return scalarView(bytes).getUint16(offset, true);
   if (logicalType === 'halffloat') return float16(bytes, offset);
   if (logicalType === 'int32' || logicalType === 'date32:day' || logicalType === 'time32:s' || logicalType === 'time32:ms') {
-    return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getInt32(offset, true);
+    return scalarView(bytes).getInt32(offset, true);
   }
-  if (logicalType === 'uint32') return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(offset, true);
-  if (logicalType === 'float') return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getFloat32(offset, true);
+  if (logicalType === 'uint32') return scalarView(bytes).getUint32(offset, true);
+  if (logicalType === 'float') return scalarView(bytes).getFloat32(offset, true);
   if (logicalType === 'int64' || logicalType === 'date64:ms' || logicalType.startsWith('timestamp:') || logicalType.startsWith('duration:') || logicalType === 'time64:us' || logicalType === 'time64:ns') {
-    return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigInt64(offset, true);
+    return scalarView(bytes).getBigInt64(offset, true);
   }
   if (logicalType === 'uint64') {
-    return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(offset, true);
+    return scalarView(bytes).getBigUint64(offset, true);
   }
-  if (logicalType === 'double') return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getFloat64(offset, true);
+  if (logicalType === 'double') return scalarView(bytes).getFloat64(offset, true);
   if (logicalType.startsWith('decimal:')) {
     const widthBits = width * 8;
     const value = littleEndianInteger(bytes, offset, width);
@@ -354,7 +366,7 @@ function parseMiniBlockValueLayout(bytes: Uint8Array): {
     else if (field.number === 5) numDictionaryItems = asInteger(field, 'mini-block dictionary item count');
     else if (field.number === 6) {
       if (field.wireType === 2) {
-        layers.push(...readPackedVarints(asBytes(field, 'mini-block structural layers')));
+        appendValues(layers, readPackedVarints(asBytes(field, 'mini-block structural layers')));
       } else {
         layers.push(asInteger(field, 'mini-block structural layer'));
       }
@@ -553,7 +565,7 @@ function parseMiniBlockValueLayout(bytes: Uint8Array): {
         if (field.wireType === 0) {
           packedFields.push(asInteger(field, 'PackedStruct field width'));
         } else if (field.wireType === 2) {
-          packedFields.push(...readPackedVarints(asBytes(field, 'PackedStruct field widths')));
+          appendValues(packedFields, readPackedVarints(asBytes(field, 'PackedStruct field widths')));
         } else {
           throw new LanceError('CORRUPT_FILE', 'PackedStruct field widths have an invalid wire type');
         }
@@ -2375,13 +2387,14 @@ async function decodeMiniBlockInlineValues(
   logicalType: string,
   valueEncoding: Uint8Array,
 ): Promise<readonly LancePrimitiveValue[]> {
-  if (!isLegacyIntegerType(logicalType)) {
+  const bits = primitiveBitWidth(logicalType);
+  if (![8, 16, 32, 64, 128].includes(bits) || (bits === 128 && reader.version.minor < 3)) {
     throw new LanceError('UNSUPPORTED_FEATURE', `InlineBitpacking is not supported for ${logicalType} values`);
   }
   if (numValues > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'InlineBitpacking value count is too large for this runtime');
   }
-  const width = primitiveBitWidth(logicalType) as 8 | 16 | 32 | 64;
+  const width = bits as 8 | 16 | 32 | 64 | 128;
   const compression = parseMiniBlockInlineBitpackingLayout(valueEncoding, 'Mini-block value', width);
   const data = compression === undefined ? encoded : await reader.decompressBuffer(compression, encoded);
   const bytes = decodePlanarChunkedInlineBitpacked(data, Number(numValues), width);
@@ -2474,6 +2487,24 @@ async function decodeFixedSizeListChunk(
       { outer: [], buffer: leafCompression },
       Number(expectedValueBytesBig),
     );
+    if (schema.itemType === 'uint8' && layers.length === 1) {
+      const dimension = layers[0]!.dimension;
+      const validity = validityByLayer[0];
+      const rows: LanceFixedSizeListValue[] = new Array(rowCount);
+      for (let row = 0; row < rowCount; row += 1) {
+        const start = row * dimension;
+        if (validity === undefined) {
+          rows[row] = Array.from(valueBytes.subarray(start, start + dimension));
+        } else {
+          const values: LancePrimitiveValue[] = new Array(dimension);
+          for (let item = 0; item < dimension; item += 1) {
+            values[item] = validity[start + item] ? valueBytes[start + item]! : null;
+          }
+          rows[row] = values;
+        }
+      }
+      return rows;
+    }
     if (schema.itemType === 'bool') {
       for (let item = 0; item < itemCount; item += 1) {
         decodedItems.push((valueBytes[Math.floor(item / 8)]! & (1 << (item % 8))) !== 0);
@@ -2506,9 +2537,6 @@ async function decodeMiniBlockPage(
   const packedStruct = valueLayout.valueKind === 'packed-struct';
   const runLengthEncoded = valueLayout.valueKind === 'rle';
   const byteStreamSplit = valueLayout.valueKind === 'byte-stream-split';
-  if (valueLayout.valueKind === 'inline-bitpacked' && !hasDictionary && !isLegacyIntegerType(logicalType)) {
-    throw new LanceError('UNSUPPORTED_FEATURE', `InlineBitpacking is not supported for ${logicalType} values`);
-  }
   if (hasDictionary && (fixedSizeList !== undefined || packedStruct || logicalType === 'struct')) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Mini-block dictionaries currently require a primitive scalar field');
   }
@@ -2518,10 +2546,11 @@ async function decodeMiniBlockPage(
     throw new LanceError('CORRUPT_FILE', 'Mini-block value encoding does not match the field type');
   }
   if (runLengthEncoded || byteStreamSplit) {
-    if (variable || logicalType === 'bool' || logicalType === 'null') {
+    const fixedType = hasDictionary ? primitiveDictionaryIndexType(logicalType) : logicalType;
+    if ((!hasDictionary && variable) || fixedType === 'bool' || fixedType === 'null') {
       throw new LanceError('CORRUPT_FILE', 'Mini-block fixed-width encoding does not match the field type');
     }
-    const expectedBits = primitiveBitWidth(logicalType);
+    const expectedBits = primitiveBitWidth(fixedType);
     if (runLengthEncoded && (valueLayout.rle === undefined ||
         valueLayout.rle.values.bitsPerValue !== expectedBits ||
         ![8, 16, 32, 64].includes(expectedBits))) {
@@ -2573,7 +2602,7 @@ async function decodeMiniBlockPage(
   const fixedSizeListLeafCompression = fixedSizeList === undefined || valueLayout.fixedSizeListLeafKind === 'constant'
     ? undefined
     : flatCompression(valueLayout.valueEncoding, primitiveBitWidth(fixedSizeListShape(logicalType).itemType));
-  const dictionaryIndexLayout = hasDictionary
+  const dictionaryIndexLayout = hasDictionary && !runLengthEncoded && !byteStreamSplit
     ? parseMiniBlockDictionaryIndexLayout(
       valueLayout.valueKind,
       valueLayout.valueEncoding,
@@ -2789,12 +2818,20 @@ async function decodeMiniBlockPage(
     } else {
       const encodedValueBytes = valueBuffers[0]!;
       if (hasDictionary) {
-        decodedDictionaryIndices = await decodeMiniBlockDictionaryIndices(
-          reader,
-          encodedValueBytes,
-          chunkItems,
-          dictionaryIndexLayout!,
-        );
+        const indexType = primitiveDictionaryIndexType(logicalType);
+        if (runLengthEncoded) {
+          decodedDictionaryIndices = (await decodeMiniBlockRleValues(
+            reader, valueLayout.rle!, valueBuffers, Number(chunkItems), indexType,
+          )).map(dictionaryIndexAsNumber);
+        } else if (byteStreamSplit) {
+          decodedDictionaryIndices = decodePlanarByteStreamSplitValues(
+            encodedValueBytes, Number(chunkItems), indexType,
+          ).map(dictionaryIndexAsNumber);
+        } else {
+          decodedDictionaryIndices = await decodeMiniBlockDictionaryIndices(
+            reader, encodedValueBytes, chunkItems, dictionaryIndexLayout!,
+          );
+        }
       } else if (valueLayout.valueKind === 'inline-bitpacked') {
         decodedValues = await decodeMiniBlockInlineValues(
           reader,
@@ -5791,7 +5828,7 @@ async function decodePlanarChunkedScalarValues(
     }
     if (maxRepetition > 0) chunkRepetitions.push(chunkRepetitionLevels);
     if (dictionaryValues === undefined) {
-      values.push(...chunkValues);
+      appendValues(values, chunkValues);
     } else {
       for (const value of chunkValues) {
         if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 ||
@@ -7766,7 +7803,7 @@ function decodeFullZipPackedFixedSizeListValue(
   const itemCount = layout.dimensions.reduce((count, dimension) => count * dimension, 1);
   const items: LancePrimitiveValue[] = [];
   if (layout.encoding.leafKind === 'constant') {
-    items.push(...new Array<LancePrimitiveValue>(itemCount).fill(null));
+    for (let item = 0; item < itemCount; item += 1) items.push(null);
   } else if (layout.itemType === 'bool') {
     for (let item = 0; item < itemCount; item += 1) {
       items.push((encoded[offset + Math.floor(item / 8)]! & (1 << (item % 8))) !== 0);
@@ -8407,7 +8444,7 @@ function parseFullZipFixedPackedStructFields(
   for (const detail of readProtoFields(variant.value)) {
     if (detail.number === 1) {
       if (detail.wireType === 0) widths.push(asInteger(detail, 'PackedStruct field width'));
-      else if (detail.wireType === 2) widths.push(...readPackedVarints(asBytes(detail, 'PackedStruct field widths')));
+      else if (detail.wireType === 2) appendValues(widths, readPackedVarints(asBytes(detail, 'PackedStruct field widths')));
       else throw new LanceError('CORRUPT_FILE', 'PackedStruct field width has an invalid wire type');
     } else if (detail.number === 2) values = asBytes(detail, 'PackedStruct values');
   }
@@ -9287,7 +9324,7 @@ function parsePlanarPackedStructEncoding(
     for (const detail of readProtoFields(variant.value)) {
       if (detail.number === 1) {
         if (detail.wireType === 0) widths.push(asInteger(detail, 'PackedStruct field width'));
-        else if (detail.wireType === 2) widths.push(...readPackedVarints(asBytes(detail, 'PackedStruct field widths')));
+        else if (detail.wireType === 2) appendValues(widths, readPackedVarints(asBytes(detail, 'PackedStruct field widths')));
         else throw new LanceError('CORRUPT_FILE', 'PackedStruct field width has an invalid wire type');
       } else if (detail.number === 2) {
         values = asBytes(detail, 'PackedStruct values');
@@ -9710,6 +9747,66 @@ function validatePlanarPackedStructSparseStructure(
   }
 }
 
+async function decodePlanarChunkedPackedStructPage(
+  reader: LanceFileReader,
+  columnIndex: number,
+  pageIndex: number,
+  page: LancePageMetadata,
+  layout: PlanarPrimitiveLayout,
+  fields: readonly LancePackedStructField[],
+  nullableRoot: boolean,
+): Promise<readonly (LancePackedStructValue | null)[]> {
+  if (layout.structureKind !== 'dense' || layout.layers.length !== 1 ||
+      (layout.layers[0] !== 1 && layout.layers[0] !== 3)) {
+    throw new LanceError('UNSUPPORTED_FEATURE', 'Chunked PackedStruct requires a single dense Struct layer');
+  }
+  const chunkFields = readProtoFields(layout.valueEncoding);
+  const compressionFields = chunkFields.filter((field) => field.number === 1);
+  if (compressionFields.length !== 1) {
+    throw new LanceError('CORRUPT_FILE', 'Chunked PackedStruct must have one value encoding');
+  }
+  const compression = asBytes(compressionFields[0]!, 'Chunked PackedStruct compression');
+  const packed = parsePlanarPackedStructEncoding(compression, fields);
+  if (planarEncodingVariant(compression, 'Chunked PackedStruct compression').number !== 12 ||
+      packed.fixedBitsPerValue === 0 || packed.fields.some((field) => field.kind !== 'fixed')) {
+    throw new LanceError('UNSUPPORTED_FEATURE', 'Chunked PackedStruct requires fixed-width fields');
+  }
+  // PackedStruct mini-blocks store the concatenated fields as one flat value per row.
+  const flat = encodeProtoBytes(1, encodeProtoUint(1, BigInt(packed.fixedBitsPerValue)));
+  const flatLayout = concatBytes(chunkFields.map((field) =>
+    field.number === 1 ? encodeProtoBytes(1, flat) : field.encoded));
+  const byteType = `fixed_size_binary:${packed.fixedBitsPerValue / 8}`;
+  const chunked = parsePlanarChunkedValuesLayout(flatLayout, byteType, 'dense');
+  if (chunked.dictionary !== undefined || chunked.numItems !== page.numRows) {
+    throw new LanceError('CORRUPT_FILE', 'Chunked PackedStruct counts do not match its rows');
+  }
+  const buffers = await reader.readPageBuffers(columnIndex, pageIndex);
+  const decoded = await decodePlanarChunkedScalarValues(
+    reader, chunked, byteType, chunked.numItems, buffers, layout.layers, page.numRows,
+  );
+  if (decoded.values.length !== Number(page.numRows) ||
+      (decoded.definitions !== undefined && decoded.definitions.length !== decoded.values.length)) {
+    throw new LanceError('CORRUPT_FILE', 'Chunked PackedStruct levels do not match its rows');
+  }
+  const values: Array<LancePackedStructValue | null> = [];
+  for (let row = 0; row < decoded.values.length; row += 1) {
+    const definition = decoded.definitions?.[row] ?? 0;
+    if (definition !== 0) {
+      if (definition !== 1 || !nullableRoot || layout.layers[0] !== 3) {
+        throw new LanceError('CORRUPT_FILE', 'Chunked PackedStruct has an invalid null row');
+      }
+      values.push(null);
+      continue;
+    }
+    const encoded = decoded.values[row];
+    if (!(encoded instanceof Uint8Array)) {
+      throw new LanceError('CORRUPT_FILE', 'Chunked PackedStruct row is not a fixed-width value');
+    }
+    values.push(await decodePackedStructRow(reader, fields, packed.fields, encoded, 'planar', page.numRows));
+  }
+  return values;
+}
+
 async function decodePlanarPackedStructPage(
   reader: LanceFileReader,
   columnIndex: number,
@@ -9728,6 +9825,9 @@ async function decodePlanarPackedStructPage(
     throw new LanceError('UNSUPPORTED_FEATURE', 'Planar PackedStruct page has too many rows for this runtime');
   }
   const layout = parsePlanarPrimitiveLayout(page.encoding.layoutPayload);
+  if (layout.valueKind === 1) {
+    return decodePlanarChunkedPackedStructPage(reader, columnIndex, pageIndex, page, layout, fields, nullableRoot);
+  }
   if (layout.valueKind !== 2 ||
       (layout.structureKind === 'sparse' && layout.layers.length > 0) ||
       (layout.structureKind === 'dense' &&
@@ -10120,6 +10220,30 @@ async function decodeFullZipFixedSizeListPage(
     throw new LanceError('CORRUPT_FILE', 'Full-zip FixedSizeList buffer length does not match its row count');
   }
 
+  if (encoding.leafKind === 'flat' && encoding.layers.length === 1 &&
+      validityBytesPerRow === 0 && (schema.itemType === 'float' || schema.itemType === 'double')) {
+    const view = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+    const width = schema.itemType === 'float' ? 4 : 8;
+    const values = littleEndian && encoded.byteOffset % width === 0
+      ? width === 4
+        ? new Float32Array(encoded.buffer, encoded.byteOffset, rowCount * itemCountPerRow)
+        : new Float64Array(encoded.buffer, encoded.byteOffset, rowCount * itemCountPerRow)
+      : undefined;
+    const rows: number[][] = new Array(rowCount);
+    for (let row = 0; row < rowCount; row += 1) {
+      const rowValues = new Array<number>(itemCountPerRow);
+      const start = row * bytesPerRow;
+      for (let item = 0; item < itemCountPerRow; item += 1) {
+        const offset = start + item * width;
+        rowValues[item] = values
+          ? values[row * itemCountPerRow + item]!
+          : width === 4 ? view.getFloat32(offset, true) : view.getFloat64(offset, true);
+      }
+      rows[row] = rowValues;
+    }
+    return rows;
+  }
+
   const rows: LanceFixedSizeListValue[] = [];
   for (let row = 0; row < rowCount; row += 1) {
     const rowOffset = row * bytesPerRow;
@@ -10410,9 +10534,12 @@ async function decodeLegacyDictionaryEncoding(
     throw new LanceError('CORRUPT_FILE', 'Legacy dictionary item count exceeds its 32-bit field');
   }
   const itemCount = legacyRowCount(numDictionaryItems);
+  const explicitDictionary = logicalType.startsWith('dict:');
   const [indices, items] = await Promise.all([
     decodeLegacyArrayEncoding(
-      reader, columnIndex, pageIndex, indicesEncoding, 'uint8', numRows, depth + 1,
+      reader, columnIndex, pageIndex, indicesEncoding,
+      explicitDictionary ? primitiveDictionaryIndexType(logicalType) : 'uint8',
+      numRows, depth + 1,
     ),
     decodeLegacyArrayEncoding(
       reader, columnIndex, pageIndex, itemsEncoding, primitiveValueType(logicalType), numDictionaryItems, depth + 1,
@@ -10423,10 +10550,9 @@ async function decodeLegacyDictionaryEncoding(
   }
   return indices.map((index) => {
     if (index === null) return null;
-    if (typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index > 255) {
-      throw new LanceError('CORRUPT_FILE', 'Legacy dictionary indices must be unsigned 8-bit integers');
-    }
-    const item = items[index];
+    const code = dictionaryIndexAsNumber(index);
+    if (!explicitDictionary && code === 0) return null;
+    const item = items[explicitDictionary ? code : code - 1];
     if (item === undefined) {
       throw new LanceError('CORRUPT_FILE', 'Legacy dictionary index is outside the dictionary');
     }

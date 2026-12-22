@@ -1,9 +1,9 @@
+import { appendValues } from '../append-values.js';
 import { LanceError } from '../errors.js';
 import type { LanceFieldDescriptor, LanceSchemaDescriptor } from '../file/descriptor.js';
 import { FIXED_SIZE_LIST_ITEM_NULLABILITY_METADATA_KEY } from '../file/fixed-size-list.js';
 import { encodeFloat16 } from '../file/float16.js';
 import { writePrimitiveLanceFile, type LancePrimitiveColumnValue } from '../file/primitive-writer.js';
-import { writeLanceFile } from '../file/writer.js';
 import { concatBytes, encodePackedUint64, encodeProtoBytes, encodeProtoInt32, encodeProtoString, encodeProtoUint } from '../protobuf/writer.js';
 import type { LanceVectorMetric } from './vector-index-search.js';
 import { lanceCosineDistance, normalizeLanceVector } from './vector-math.js';
@@ -491,16 +491,16 @@ function vectorDistance(
   metric: LanceVectorMetric,
 ): number {
   if (metric === 'cosine') return lanceCosineDistance(left, right);
-  let dot = 0;
+  if (metric === 'dot') {
+    let dot = 0;
+    for (let index = 0; index < left.length; index += 1) dot += left[index]! * right[index]!;
+    return 1 - dot;
+  }
   let squaredDistance = 0;
   for (let index = 0; index < left.length; index += 1) {
-    const a = left[index]!;
-    const b = right[index]!;
-    dot += a * b;
-    const delta = a - b;
+    const delta = left[index]! - right[index]!;
     squaredDistance += delta * delta;
   }
-  if (metric === 'dot') return 1 - dot;
   return squaredDistance;
 }
 
@@ -536,6 +536,24 @@ function nearestCentroid(
   centroids: readonly (readonly number[])[],
   metric: LanceVectorMetric,
 ): number {
+  if (metric === 'l2') {
+    let bestIndex = 0;
+    let bestDistance = Infinity;
+    for (let index = 0; index < centroids.length; index += 1) {
+      const centroid = centroids[index]!;
+      let distance = 0;
+      for (let coordinate = 0; coordinate < vector.length; coordinate += 1) {
+        const delta = vector[coordinate]! - centroid[coordinate]!;
+        distance += delta * delta;
+        if (distance >= bestDistance) break;
+      }
+      if (distance < bestDistance) {
+        bestIndex = index;
+        bestDistance = distance;
+      }
+    }
+    return bestIndex;
+  }
   let bestIndex = 0;
   let bestDistance = vectorDistance(vector, centroids[0]!, metric);
   if (!Number.isFinite(bestDistance)) bestDistance = Infinity;
@@ -757,7 +775,7 @@ export function buildLanceIvfFlatIndexSegment(
   let indexFileContents: Uint8Array;
   if (input.hnsw === undefined) {
     const indexSchema: LanceSchemaDescriptor = {
-      fields: [],
+      fields: [metadataField(0, '__flat_marker', 'uint64', true)],
       metadata: new Map([
         ['lance:index', new TextEncoder().encode(JSON.stringify({
           type: 'IVF_FLAT',
@@ -777,10 +795,9 @@ export function buildLanceIvfFlatIndexSegment(
         vectorType.itemType === 'float64' || vectorType.itemType === 'double',
       )),
     ]);
-    indexFileContents = writeLanceFile({
+    indexFileContents = writePrimitiveLanceFile({
       schema: indexSchema,
-      numRows: 0n,
-      columns: [],
+      columns: [{ fieldId: 0, values: [] }],
       globalBuffers: [ivfBuffer],
       version: { major: 2, minor: 2 },
     });
@@ -794,15 +811,15 @@ export function buildLanceIvfFlatIndexSegment(
   const flatMetadata = floatFieldMetadata(input.field);
   const auxiliarySchema: LanceSchemaDescriptor = {
     fields: [
-      metadataField(0, '_rowaddr', 'uint64', true),
+      metadataField(0, '_rowid', 'uint64', true),
       metadataField(1, 'flat', input.field.logicalType, true, flatMetadata),
     ],
     metadata: new Map([
       ['distance_type', new TextEncoder().encode(input.metric)],
-      ['lance:ivf', new TextEncoder().encode(JSON.stringify({
-        offsets: auxiliaryOffsets.map(Number),
-        lengths: auxiliaryLengths.map(Number),
-      }))],
+      ['lance:ivf', new TextEncoder().encode('1')],
+      ['storage_metadata', new TextEncoder().encode(JSON.stringify([
+        JSON.stringify({ dim: vectorType.dimension }),
+      ]))],
     ]),
   };
   const rowAddresses = partitions.flatMap((partition) =>
@@ -815,6 +832,10 @@ export function buildLanceIvfFlatIndexSegment(
       { fieldId: 0, values: rowAddresses },
       { fieldId: 1, values: vectors },
     ],
+    globalBuffers: [concatBytes([
+      encodePackedUint64(2, auxiliaryOffsets),
+      encodePackedUint64(3, auxiliaryLengths),
+    ])],
     version: { major: 2, minor: 2 },
   });
 
@@ -834,15 +855,6 @@ export function buildLanceIvfFlatIndexSegment(
       auxiliaryFileSize: BigInt(auxiliaryFileContents.byteLength),
     }),
   };
-}
-
-function l2Distance(left: readonly number[], right: readonly number[]): number {
-  let squaredDistance = 0;
-  for (let index = 0; index < left.length; index += 1) {
-    const delta = left[index]! - right[index]!;
-    squaredDistance += delta * delta;
-  }
-  return squaredDistance;
 }
 
 interface LanceHnswCandidate {
@@ -1127,13 +1139,69 @@ function buildHnswPartitionGraph(
   return { entryPoint, levelOffsets, vectorIds, neighborRows, distanceRows };
 }
 
-function nearestPqCentroid(vector: readonly number[], centroids: readonly (readonly number[])[]): number {
+function nearestPqCentroid(
+  vector: readonly number[],
+  centroids: readonly (readonly number[])[],
+  offset = 0,
+): number {
+  // Four- and eight-coordinate subvectors are common in PQ indexes.
+  const dimension = centroids[0]!.length;
   let bestIndex = 0;
-  let bestDistance = l2Distance(vector, centroids[0]!);
-  if (!Number.isFinite(bestDistance)) bestDistance = Infinity;
-  for (let index = 1; index < centroids.length; index += 1) {
-    let distance = l2Distance(vector, centroids[index]!);
-    if (!Number.isFinite(distance)) distance = Infinity;
+  let bestDistance = Infinity;
+  if (dimension === 4) {
+    const v0 = vector[offset + 0]!;
+    const v1 = vector[offset + 1]!;
+    const v2 = vector[offset + 2]!;
+    const v3 = vector[offset + 3]!;
+    for (let index = 0; index < centroids.length; index += 1) {
+      const centroid = centroids[index]!;
+      const d0 = v0 - centroid[0]!;
+      const d1 = v1 - centroid[1]!;
+      const d2 = v2 - centroid[2]!;
+      const d3 = v3 - centroid[3]!;
+      const distance = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        bestIndex = index;
+      }
+    }
+    return bestIndex;
+  }
+  if (dimension === 8) {
+    const v0 = vector[offset + 0]!;
+    const v1 = vector[offset + 1]!;
+    const v2 = vector[offset + 2]!;
+    const v3 = vector[offset + 3]!;
+    const v4 = vector[offset + 4]!;
+    const v5 = vector[offset + 5]!;
+    const v6 = vector[offset + 6]!;
+    const v7 = vector[offset + 7]!;
+    for (let index = 0; index < centroids.length; index += 1) {
+      const centroid = centroids[index]!;
+      const d0 = v0 - centroid[0]!;
+      const d1 = v1 - centroid[1]!;
+      const d2 = v2 - centroid[2]!;
+      const d3 = v3 - centroid[3]!;
+      const d4 = v4 - centroid[4]!;
+      const d5 = v5 - centroid[5]!;
+      const d6 = v6 - centroid[6]!;
+      const d7 = v7 - centroid[7]!;
+      const distance = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 +
+        d4 * d4 + d5 * d5 + d6 * d6 + d7 * d7;
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        bestIndex = index;
+      }
+    }
+    return bestIndex;
+  }
+  for (let index = 0; index < centroids.length; index += 1) {
+    const centroid = centroids[index]!;
+    let distance = 0;
+    for (let coordinate = 0; coordinate < dimension; coordinate += 1) {
+      const delta = vector[offset + coordinate]! - centroid[coordinate]!;
+      distance += delta * delta;
+    }
     if (distance < bestDistance) {
       bestDistance = distance;
       bestIndex = index;
@@ -1154,6 +1222,8 @@ function quantizationVector(
 
 function trainPqSubVectorCentroids(input: {
   readonly vectors: readonly (readonly number[])[];
+  readonly start: number;
+  readonly width: number;
   readonly numCentroids: number;
   readonly maxIterations: number;
   readonly sampleRate: number;
@@ -1172,7 +1242,8 @@ function trainPqSubVectorCentroids(input: {
     }
     indices.length = sampleCount;
   }
-  const samples = indices.map((index) => input.vectors[index]!);
+  const samples = indices.map((index) =>
+    input.vectors[index]!.slice(input.start, input.start + input.width));
   for (let index = samples.length - 1; index > 0; index -= 1) {
     const swapIndex = Math.floor(random() * (index + 1));
     [samples[index], samples[swapIndex]] = [samples[swapIndex]!, samples[index]!];
@@ -1219,9 +1290,10 @@ function trainPqCodebook(input: BuildLanceIvfPqIndexSegmentInput, vectors: reado
   const codebook: number[] = [];
   for (let subVector = 0; subVector < input.numSubVectors; subVector += 1) {
     const start = subVector * subVectorDimension;
-    const samples = vectors.map((vector) => vector.slice(start, start + subVectorDimension));
     const centroids = trainPqSubVectorCentroids({
-      vectors: samples,
+      vectors,
+      start,
+      width: subVectorDimension,
       numCentroids,
       maxIterations: input.maxIterations,
       sampleRate: input.sampleRate,
@@ -1260,8 +1332,9 @@ function encodePqCodes(
   for (let subVector = 0; subVector < numSubVectors; subVector += 1) {
     const start = subVector * subDimension;
     codes.push(nearestPqCentroid(
-      vector.slice(start, start + subDimension),
+      vector,
       centroidsBySubVector[subVector]!,
+      start,
     ));
   }
   if (numBits === 8) return codes;
@@ -1270,6 +1343,10 @@ function encodePqCodes(
     packed.push(codes[index]! | (codes[index + 1]! << 4));
   }
   return packed;
+}
+
+function encodeAuxiliaryIvfBuffer(offsets: readonly bigint[], lengths: readonly bigint[]): Uint8Array {
+  return concatBytes([encodePackedUint64(2, offsets), encodePackedUint64(3, lengths)]);
 }
 
 function encodeIvfIndexFile(
@@ -1283,7 +1360,7 @@ function encodeIvfIndexFile(
 ): Uint8Array {
   const pcaPosition = pcaModel === undefined ? undefined : 2;
   const indexSchema: LanceSchemaDescriptor = {
-    fields: [],
+    fields: [metadataField(0, '__flat_marker', 'uint64', true)],
     metadata: new Map([
       ['lance:index', new TextEncoder().encode(JSON.stringify({ type: indexType, distance_type: metric }))],
       ['lance:ivf', new TextEncoder().encode('1')],
@@ -1300,10 +1377,9 @@ function encodeIvfIndexFile(
         (field.logicalType.includes('float64') || field.logicalType.includes('double')),
     )),
   ]);
-  return writeLanceFile({
+  return writePrimitiveLanceFile({
     schema: indexSchema,
-    numRows: 0n,
-    columns: [],
+    columns: [{ fieldId: 0, values: [] }],
     globalBuffers: [ivfBuffer, ...(pcaModel === undefined ? [] : [encodeLancePcaModel(pcaModel)])],
     version: { major: 2, minor: 2 },
   });
@@ -1347,9 +1423,9 @@ function encodeHnswIndexFile(
       },
       level_offsets: graph.levelOffsets,
     }));
-    graphVectorIds.push(...graph.vectorIds);
-    graphNeighbors.push(...graph.neighborRows.map((row) => [...row]));
-    graphDistances.push(...graph.distanceRows.map((row) => [...row]));
+    appendValues(graphVectorIds, graph.vectorIds);
+    for (const row of graph.neighborRows) graphNeighbors.push([...row]);
+    for (const row of graph.distanceRows) graphDistances.push([...row]);
   }
   const graphIvfBuffer = concatBytes([
     encodePackedUint64(2, offsets),
@@ -1509,22 +1585,20 @@ export function buildLanceIvfPqIndexSegment(
 
   const auxiliarySchema: LanceSchemaDescriptor = {
     fields: [
-      metadataField(0, '_rowaddr', 'uint64', true),
+      metadataField(0, '_rowid', 'uint64', true),
       metadataField(1, '__pq_code', `fixed_size_list:uint8:${codeBytesPerVector}`, true),
     ],
     metadata: new Map([
       ['distance_type', new TextEncoder().encode(input.metric)],
-      ['lance:ivf', new TextEncoder().encode(JSON.stringify({
-        offsets: offsets.map(Number),
-        lengths: lengths.map(Number),
-      }))],
-      ['storage_metadata', new TextEncoder().encode(JSON.stringify([JSON.stringify({ pq: {
-        codebook_position: 1,
+      ['lance:ivf', new TextEncoder().encode('1')],
+      ['storage_metadata', new TextEncoder().encode(JSON.stringify([JSON.stringify({
+        codebook_position: 2,
         nbits: input.numBits,
         num_sub_vectors: input.numSubVectors,
         dimension: vectorType.dimension,
+        codebook_tensor: [],
         transposed: true,
-      } })]))],
+      })]))],
     ]),
   };
   const auxiliaryFileContents = writePrimitiveLanceFile({
@@ -1533,7 +1607,7 @@ export function buildLanceIvfPqIndexSegment(
       { fieldId: 0, values: rowAddresses },
       { fieldId: 1, values: storedCodes as LancePrimitiveColumnValue[] },
     ],
-    globalBuffers: [pqCodebookTensor],
+    globalBuffers: [encodeAuxiliaryIvfBuffer(offsets, lengths), pqCodebookTensor],
     version: { major: 2, minor: 2 },
   });
 
@@ -1643,19 +1717,13 @@ export function buildLanceIvfSqIndexSegment(
   };
   const auxiliarySchema: LanceSchemaDescriptor = {
     fields: [
-      metadataField(0, '_rowaddr', 'uint64', true),
+      metadataField(0, '_rowid', 'uint64', true),
       metadataField(1, '__sq_code', `fixed_size_list:uint8:${vectorType.dimension}`, true),
     ],
     metadata: new Map([
       ['distance_type', new TextEncoder().encode(input.metric)],
-      ['lance:ivf', new TextEncoder().encode(JSON.stringify({
-        offsets: offsets.map(Number),
-        lengths: lengths.map(Number),
-      }))],
-      ['storage_metadata', new TextEncoder().encode(JSON.stringify([JSON.stringify({
-        ...sqMetadata,
-        sq: sqMetadata,
-      })]))],
+      ['lance:ivf', new TextEncoder().encode('1')],
+      ['storage_metadata', new TextEncoder().encode(JSON.stringify([JSON.stringify(sqMetadata)]))],
     ]),
   };
   const auxiliaryFileContents = writePrimitiveLanceFile({
@@ -1664,6 +1732,7 @@ export function buildLanceIvfSqIndexSegment(
       { fieldId: 0, values: rowAddresses },
       { fieldId: 1, values: storedCodes as LancePrimitiveColumnValue[] },
     ],
+    globalBuffers: [encodeAuxiliaryIvfBuffer(offsets, lengths)],
     version: { major: 2, minor: 2 },
   });
 
@@ -1861,7 +1930,7 @@ export function buildLanceIvfRqIndexSegment(
   }
 
   const fields = [
-    metadataField(0, '_rowaddr', 'uint64', true),
+    metadataField(0, '_rowid', 'uint64', true),
     metadataField(1, '_rabit_codes', `fixed_size_list:uint8:${codeBytes}`, true),
     metadataField(2, '__add_factors', 'float', true),
     metadataField(3, '__scale_factors', 'float', true),
@@ -1888,29 +1957,26 @@ export function buildLanceIvfRqIndexSegment(
   }
 
   const rabitMetadata = {
-    ...(rotation.type === 'matrix' ? { rotate_mat_position: 1 } : {}),
+    rotate_mat_position: rotation.type === 'matrix' ? 2 : null,
     ...(rotation.type === 'fast' ? { fast_rotation_signs: [...rotation.signs!] } : {}),
     rotation_type: rotation.type,
     code_dim: indexDimension,
     num_bits: input.numBits,
-    packed: true,
+    packed: false,
     query_estimator: 'raw_query',
   };
   const auxiliarySchema: LanceSchemaDescriptor = {
     fields,
     metadata: new Map([
       ['distance_type', new TextEncoder().encode(input.metric)],
-      ['lance:ivf', new TextEncoder().encode(JSON.stringify({
-        offsets: offsets.map(Number),
-        lengths: lengths.map(Number),
-      }))],
-      ['lance:rabit', new TextEncoder().encode(JSON.stringify(rabitMetadata))],
+      ['lance:ivf', new TextEncoder().encode('1')],
+      ['storage_metadata', new TextEncoder().encode(JSON.stringify([JSON.stringify(rabitMetadata)]))],
     ]),
   };
   const auxiliaryFileContents = writePrimitiveLanceFile({
     schema: auxiliarySchema,
     columns,
-    globalBuffers: rotationTensor === undefined ? [] : [rotationTensor],
+    globalBuffers: [encodeAuxiliaryIvfBuffer(offsets, lengths), ...(rotationTensor === undefined ? [] : [rotationTensor])],
     version: { major: 2, minor: 2 },
   });
 

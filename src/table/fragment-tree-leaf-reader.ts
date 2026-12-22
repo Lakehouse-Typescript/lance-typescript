@@ -288,12 +288,12 @@ async function readListLeafColumn(
       ? { ...page, layers: [page.layers[0]!, ...page.layers.slice(structDepth + 1)] }
       : page;
     const pageRows = decodeListPage(scalarPage, [listField], leafField);
-    rows.push(...pageRows.map((row) => {
+    for (const row of pageRows) {
       if (!Array.isArray(row)) {
         throw new LanceError('CORRUPT_FILE', 'Fragment-tree list column is not an array');
       }
-      return row;
-    }));
+      rows.push(row);
+    }
     rowCount += page.numRows;
   }
   if (rowCount !== reader.numRows) {

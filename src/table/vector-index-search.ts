@@ -1,3 +1,4 @@
+import { appendValues } from '../append-values.js';
 import { LanceError } from '../errors.js';
 import { rotateLanceRqVector, type LanceRqRotation } from './vector-index-writer.js';
 import { LanceFileReader } from '../file/reader.js';
@@ -16,6 +17,7 @@ import type { LanceManifest, LanceManifestBasePath } from './manifest.js';
 import type { LanceIndexMetadata } from './index-section.js';
 import { projectLancePcaVector, type LancePcaModel } from './vector-pca.js';
 import { lanceCosineDistance, normalizeLanceVector } from './vector-math.js';
+import { canSkipPqDistance, createPqDistanceLookup } from './vector-pq-lookup.js';
 
 export type LanceVectorMetric = 'l2' | 'cosine' | 'dot';
 
@@ -23,6 +25,7 @@ export interface LanceVectorSearchOptions {
   readonly k?: number;
   readonly nprobes?: number;
   readonly ef?: number;
+  readonly refineFactor?: number;
   readonly metric?: LanceVectorMetric;
   readonly fieldIds?: readonly number[];
   readonly signal?: AbortSignal;
@@ -119,7 +122,7 @@ function repeatedUnsigned(fields: ReturnType<typeof readProtoFields>, number: nu
   for (const field of fields) {
     if (field.number !== number) continue;
     if (field.wireType === 0) values.push(asInteger(field, label));
-    else if (field.wireType === 2) values.push(...readPackedVarints(asBytes(field, label)));
+    else if (field.wireType === 2) appendValues(values, readPackedVarints(asBytes(field, label)));
     else throw new LanceError('CORRUPT_FILE', `IVF ${label} has an invalid wire type`);
   }
   return values;
@@ -140,7 +143,7 @@ function readPackedFloats(fields: ReturnType<typeof readProtoFields>, number: nu
     if (field.wireType === 5 && field.bytes !== undefined) {
       values.push(new DataView(field.bytes.buffer, field.bytes.byteOffset, 4).getFloat32(0, true));
     } else if (field.wireType === 2 && field.bytes !== undefined) {
-      values.push(...readFloat32Values(field.bytes, label));
+      appendValues(values, readFloat32Values(field.bytes, label));
     } else {
       throw new LanceError('CORRUPT_FILE', `IVF ${label} has an invalid wire type`);
     }
@@ -173,7 +176,7 @@ function readTensor(bytes: Uint8Array, label: string): {
   const shape: bigint[] = [];
   for (const field of readProtoFields(bytes)) {
     if (field.number === 1) dataType = asInteger(field, `${label} data type`);
-    else if (field.number === 2) shape.push(...repeatedUnsigned([field], 2, `${label} shape`));
+    else if (field.number === 2) appendValues(shape, repeatedUnsigned([field], 2, `${label} shape`));
     else if (field.number === 3) data = asBytes(field, `${label} data`);
   }
   if (dataType === undefined || data === undefined || shape.length === 0) {
@@ -363,16 +366,16 @@ export function lanceVectorDistance(
 ): number {
   if (query.length !== vector.length) throw new LanceError('CORRUPT_FILE', 'Vector dimension does not match its IVF index');
   if (metric === 'cosine') return Math.fround(lanceCosineDistance(query, vector));
-  let dot = 0;
+  if (metric === 'dot') {
+    let dot = 0;
+    for (let index = 0; index < query.length; index += 1) dot += query[index]! * vector[index]!;
+    return Math.fround(1 - dot);
+  }
   let l2 = 0;
   for (let index = 0; index < query.length; index += 1) {
-    const left = query[index]!;
-    const right = vector[index]!;
-    dot += left * right;
-    const delta = left - right;
+    const delta = query[index]! - vector[index]!;
     l2 += delta * delta;
   }
-  if (metric === 'dot') return Math.fround(1 - dot);
   return Math.fround(l2);
 }
 
@@ -403,6 +406,11 @@ export class LanceVectorTopK {
 
   values(): readonly LanceVectorCandidate[] {
     return [...this.heap].sort(compareCandidates);
+  }
+
+  distanceLimit(): number | undefined {
+    return this.k > 0 && this.heap.length === this.k
+      ? this.heap[0]!.distance : undefined;
   }
 
   private siftUp(index: number): void {
@@ -693,11 +701,11 @@ function parsePqStorageMetadata(metadata: ReadonlyMap<string, Uint8Array>): PqSt
       throw new LanceError('CORRUPT_FILE', 'IVF_PQ quantizer metadata is not valid JSON', { cause: error });
     }
   }
-  if (typeof value !== 'object' || value === null ||
-      typeof (value as { pq?: unknown }).pq !== 'object' || (value as { pq?: unknown }).pq === null) {
-    throw new LanceError('CORRUPT_FILE', 'IVF_PQ quantizer metadata has no pq object');
+  if (typeof value !== 'object' || value === null) {
+    throw new LanceError('CORRUPT_FILE', 'IVF_PQ quantizer metadata must be an object');
   }
-  const pq = (value as { pq: Record<string, unknown> }).pq;
+  const root = value as Record<string, unknown>;
+  const pq = typeof root.pq === 'object' && root.pq !== null ? root.pq as Record<string, unknown> : root;
   const codebookPosition = pq.codebook_position;
   const numBits = pq.nbits;
   const numSubVectors = pq.num_sub_vectors;
@@ -779,15 +787,23 @@ function parseRqStorageMetadata(metadata: ReadonlyMap<string, Uint8Array>): {
   readonly numBits: number;
   readonly codeDim: number;
   readonly rotationType: 'fast' | 'matrix';
+  readonly packed: boolean;
   readonly queryEstimator: 'raw_query' | 'residual_query';
   readonly rotationPosition?: number;
   readonly fastRotationSigns?: Uint8Array;
 } | undefined {
-  const metadataText = fieldText(metadata, 'lance:rabit');
+  const legacyText = fieldText(metadata, 'lance:rabit');
+  const metadataText = legacyText ?? fieldText(metadata, 'storage_metadata');
   if (metadataText === undefined) return undefined;
   let value: unknown;
   try {
     value = JSON.parse(metadataText);
+    if (legacyText === undefined) {
+      if (!Array.isArray(value) || value.length !== 1) {
+        throw new LanceError('CORRUPT_FILE', 'IVF_RQ storage metadata must contain one quantizer entry');
+      }
+      value = typeof value[0] === 'string' ? JSON.parse(value[0]) : value[0];
+    }
   } catch (error) {
     throw new LanceError('CORRUPT_FILE', 'IVF_RQ metadata is not valid JSON', { cause: error });
   }
@@ -799,7 +815,7 @@ function parseRqStorageMetadata(metadata: ReadonlyMap<string, Uint8Array>): {
   const codeDim = object.code_dim;
   const rotationType = object.rotation_type ?? 'matrix';
   const queryEstimator = object.query_estimator ?? 'residual_query';
-  const rotationPosition = object.rotate_mat_position;
+  const rotationPosition = object.rotate_mat_position ?? undefined;
   if (!Number.isSafeInteger(numBits) || (numBits as number) < 1 || (numBits as number) > 9 ||
       !Number.isSafeInteger(codeDim) || (codeDim as number) < 1 ||
       (rotationType !== 'fast' && rotationType !== 'matrix') ||
@@ -823,10 +839,39 @@ function parseRqStorageMetadata(metadata: ReadonlyMap<string, Uint8Array>): {
     numBits: numBits as number,
     codeDim: codeDim as number,
     rotationType,
+    packed: legacyText === undefined && object.packed === true,
     queryEstimator,
     ...(rotationPosition === undefined ? {} : { rotationPosition: rotationPosition as number }),
     ...(fastRotationSigns === undefined ? {} : { fastRotationSigns }),
   };
+}
+
+export function unpackLanceRqSignBlock(bytes: Uint8Array, count: number, codeBytes: number): number[][] {
+  if (!Number.isSafeInteger(count) || count < 1 || count > 32 ||
+      !Number.isSafeInteger(codeBytes) || codeBytes < 1 || bytes.length !== count * codeBytes) {
+    throw new LanceError('CORRUPT_FILE', 'IVF_RQ packed binary block has an invalid shape');
+  }
+  const rows = Array.from({ length: count }, () => new Array<number>(codeBytes));
+  if (count < 32) {
+    for (let row = 0; row < count; row += 1) {
+      for (let column = 0; column < codeBytes; column += 1) {
+        rows[row]![column] = bytes[column * count + row]!;
+      }
+    }
+    return rows;
+  }
+  const permutation = [0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15];
+  for (let column = 0; column < codeBytes; column += 1) {
+    const start = column * 32;
+    for (let index = 0; index < 16; index += 1) {
+      const first = bytes[start + index]!;
+      const second = bytes[start + index + 16]!;
+      const row = permutation[index]!;
+      rows[row]![column] = (first & 15) | ((second & 15) << 4);
+      rows[row + 16]![column] = (first >>> 4) | ((second >>> 4) << 4);
+    }
+  }
+  return rows;
 }
 
 function unpackBlockedRqExCodes(bytes: readonly number[], dimension: number, exBits: number): number[] {
@@ -967,6 +1012,43 @@ function parseAuxiliaryIvfPartitions(
   return { offsets, lengths };
 }
 
+async function readAuxiliaryPartitions(
+  reader: LanceFileReader,
+  indexType = 'IVF_FLAT',
+): Promise<AuxiliaryIvfPartitions | undefined> {
+  const reference = fieldText(reader.schema.metadata, 'lance:ivf');
+  if (reference === undefined) return undefined;
+  if (!/^[0-9]+$/u.test(reference)) return parseAuxiliaryIvfPartitions(reader.schema.metadata, indexType);
+  const index = Number(reference);
+  if (!Number.isSafeInteger(index) || index < 1 || index >= reader.footer.numGlobalBuffers) {
+    throw new LanceError('CORRUPT_FILE', `${indexType} auxiliary global buffer reference is out of range`);
+  }
+  const fields = readProtoFields(await reader.readGlobalBuffer(index));
+  const offsets = repeatedUnsigned(fields, 2, 'partition offsets');
+  const lengths = repeatedUnsigned(fields, 3, 'partition lengths');
+  if (offsets.length !== lengths.length || lengths.length === 0 || lengths.some((length) => length > UINT32_MAX)) {
+    throw new LanceError('CORRUPT_FILE', `${indexType} auxiliary partition metadata is invalid`);
+  }
+  return { offsets, lengths };
+}
+
+function withAuxiliaryPartitions(
+  model: IvfModel,
+  auxiliary: AuxiliaryIvfPartitions | undefined,
+  indexType: string,
+): IvfModel {
+  if (auxiliary === undefined) return model;
+  const hasIndexRanges = model.offsets.some((value) => value !== 0n) ||
+    model.lengths.some((value) => value !== 0n);
+  if (auxiliary.offsets.length !== model.centroids.length ||
+      auxiliary.lengths.length !== model.centroids.length ||
+      (hasIndexRanges && model.offsets.some((offset, index) =>
+        offset !== auxiliary.offsets[index] || model.lengths[index] !== auxiliary.lengths[index]))) {
+    throw new LanceError('CORRUPT_FILE', `${indexType} auxiliary partition metadata does not match the IVF model`);
+  }
+  return { ...model, ...auxiliary };
+}
+
 function parseHnswPartitionMetadata(
   metadata: ReadonlyMap<string, Uint8Array>,
   expectedPartitions: number,
@@ -1092,14 +1174,15 @@ async function readLanceIvfPqCandidates(input: {
   if (vectorType === undefined || vectorType.dimension !== query.length || pq.dimension !== query.length ||
       pq.numSubVectors > pq.dimension || pq.dimension % pq.numSubVectors !== 0) return undefined;
   const codeBytesPerVector = pq.numSubVectors * pq.numBits / 8;
-  const rowAddressField = auxiliaryReader.schema.fields.find((field) => field.parentId === -1 && field.name === '_rowaddr');
+  const rowAddressField = auxiliaryReader.schema.fields.find((field) =>
+    field.parentId === -1 && (field.name === '_rowaddr' || field.name === '_rowid'));
   const codeField = auxiliaryReader.schema.fields.find((field) => field.parentId === -1 && field.name === '__pq_code');
   const codeType = codeField === undefined ? undefined : fixedSizeListType(codeField.logicalType);
   if (rowAddressField?.kind !== 'leaf' || rowAddressField.logicalType !== 'uint64' ||
       codeField?.kind !== 'leaf' || codeType?.itemType !== 'uint8' || codeType.dimension !== codeBytesPerVector) {
     return undefined;
   }
-  const auxiliaryPartitions = parseAuxiliaryIvfPartitions(auxiliaryReader.schema.metadata);
+  const auxiliaryPartitions = await readAuxiliaryPartitions(auxiliaryReader, 'IVF_PQ');
   if (pq.codebookPosition >= auxiliaryReader.footer.numGlobalBuffers) {
     throw new LanceError('CORRUPT_FILE', 'IVF_PQ codebook global buffer reference is out of range');
   }
@@ -1129,21 +1212,13 @@ async function readLanceIvfPqCandidates(input: {
       indexBufferPosition >= indexReader.footer.numGlobalBuffers) {
     throw new LanceError('CORRUPT_FILE', 'IVF global buffer reference is out of range');
   }
-  const ivfModel = readIvfModel(await indexReader.readGlobalBuffer(indexBufferPosition), query.length);
+  const ivfModel = withAuxiliaryPartitions(
+    readIvfModel(await indexReader.readGlobalBuffer(indexBufferPosition), query.length),
+    auxiliaryPartitions,
+    'IVF_PQ',
+  );
   if (ivfModel.offsets.length !== ivfModel.lengths.length || ivfModel.offsets.length !== ivfModel.centroids.length) {
     throw new LanceError('CORRUPT_FILE', 'IVF partition metadata is inconsistent');
-  }
-  if (auxiliaryPartitions !== undefined) {
-    if (auxiliaryPartitions.offsets.length !== ivfModel.offsets.length ||
-        auxiliaryPartitions.lengths.length !== ivfModel.lengths.length) {
-      throw new LanceError('CORRUPT_FILE', 'IVF_PQ auxiliary partition metadata does not match the IVF model');
-    }
-    for (let index = 0; index < ivfModel.offsets.length; index += 1) {
-      if (auxiliaryPartitions.offsets[index] !== ivfModel.offsets[index] ||
-          auxiliaryPartitions.lengths[index] !== ivfModel.lengths[index]) {
-        throw new LanceError('CORRUPT_FILE', 'IVF_PQ auxiliary partition metadata does not match the IVF model');
-      }
-    }
   }
   for (let index = 0; index < ivfModel.offsets.length; index += 1) {
     const end = ivfModel.offsets[index]! + ivfModel.lengths[index]!;
@@ -1226,23 +1301,32 @@ async function readLanceIvfPqCandidates(input: {
       throw new LanceError('CORRUPT_FILE', 'IVF_PQ partition rows do not match its metadata');
     }
     const transposedBytes = pq.transposed ? codes.flatMap((code) => code ?? []) : undefined;
+    if (pq.transposed && transposedBytes?.length !== partitionLength * codeBytesPerVector) {
+      throw new LanceError('CORRUPT_FILE', 'IVF_PQ transposed code rows have an invalid byte count');
+    }
+    const lookup = metric !== 'dot' && partitionLength >= numCentroids * 2
+      ? createPqDistanceLookup(query, ivfModel.centroids[partition]!, metric,
+        codebookTensor.values, pq.numBits, pq.numSubVectors)
+      : undefined;
     for (let rowIndex = 0; rowIndex < partitionLength; rowIndex += 1) {
       const storedRowAddress = rowAddresses[rowIndex];
       const rowAddress = storedRowAddress === undefined
         ? undefined
         : resolveCandidateRowAddress(storedRowAddress, input.resolveRowAddress, input.includeRowAddress);
       if (rowAddress === undefined) continue;
-      let code: number[];
+      const rowCode = codes[rowIndex];
+      if (!pq.transposed && rowCode === undefined) continue;
+      const lookupBytes = pq.transposed ? transposedBytes : rowCode;
+      if (lookup && lookupBytes && canSkipPqDistance(
+        lookup, lookupBytes, pq.transposed ? rowIndex : 0,
+        pq.transposed ? partitionLength : 1, input.topK.distanceLimit(),
+      )) continue;
+      let code: readonly number[];
       if (pq.transposed) {
-        if (transposedBytes === undefined || transposedBytes.length !== partitionLength * codeBytesPerVector) {
-          throw new LanceError('CORRUPT_FILE', 'IVF_PQ transposed code rows have an invalid byte count');
-        }
         code = Array.from({ length: codeBytesPerVector }, (_, byte) =>
-          transposedBytes[byte * partitionLength + rowIndex]!);
+          transposedBytes![byte * partitionLength + rowIndex]!);
       } else {
-        const rowCode = codes[rowIndex];
-        if (rowCode === undefined) continue;
-        code = [...rowCode];
+        code = rowCode!;
       }
       input.topK.add({
         rowAddress,
@@ -1317,7 +1401,8 @@ async function readLanceIvfSqCandidates(input: {
       !['lance.bfloat16', 'float16', 'float32', 'float64', 'halffloat', 'float', 'double'].includes(vectorType.itemType) ||
       sq.dimension !== query.length) return undefined;
 
-  const rowAddressField = auxiliaryReader.schema.fields.find((field) => field.parentId === -1 && field.name === '_rowaddr');
+  const rowAddressField = auxiliaryReader.schema.fields.find((field) =>
+    field.parentId === -1 && (field.name === '_rowaddr' || field.name === '_rowid'));
   const codeField = auxiliaryReader.schema.fields.find((field) => field.parentId === -1 && field.name === '__sq_code');
   const codeType = codeField === undefined ? undefined : fixedSizeListType(codeField.logicalType);
   if (rowAddressField?.kind !== 'leaf' || rowAddressField.logicalType !== 'uint64' ||
@@ -1325,7 +1410,7 @@ async function readLanceIvfSqCandidates(input: {
     return undefined;
   }
 
-  const auxiliaryPartitions = parseAuxiliaryIvfPartitions(auxiliaryReader.schema.metadata, 'IVF_SQ');
+  const auxiliaryPartitions = await readAuxiliaryPartitions(auxiliaryReader, 'IVF_SQ');
   const indexMetadata = fieldText(indexReader.schema.metadata, 'lance:ivf');
   if (indexMetadata === undefined) return undefined;
   const indexBufferPosition = Number(indexMetadata);
@@ -1333,21 +1418,13 @@ async function readLanceIvfSqCandidates(input: {
       indexBufferPosition >= indexReader.footer.numGlobalBuffers) {
     throw new LanceError('CORRUPT_FILE', 'IVF global buffer reference is out of range');
   }
-  const ivfModel = readIvfModel(await indexReader.readGlobalBuffer(indexBufferPosition), query.length);
+  const ivfModel = withAuxiliaryPartitions(
+    readIvfModel(await indexReader.readGlobalBuffer(indexBufferPosition), query.length),
+    auxiliaryPartitions,
+    'IVF_SQ',
+  );
   if (ivfModel.offsets.length !== ivfModel.lengths.length || ivfModel.offsets.length !== ivfModel.centroids.length) {
     throw new LanceError('CORRUPT_FILE', 'IVF partition metadata is inconsistent');
-  }
-  if (auxiliaryPartitions !== undefined) {
-    if (auxiliaryPartitions.offsets.length !== ivfModel.offsets.length ||
-        auxiliaryPartitions.lengths.length !== ivfModel.lengths.length) {
-      throw new LanceError('CORRUPT_FILE', 'IVF_SQ auxiliary partition metadata does not match the IVF model');
-    }
-    for (let index = 0; index < ivfModel.offsets.length; index += 1) {
-      if (auxiliaryPartitions.offsets[index] !== ivfModel.offsets[index] ||
-          auxiliaryPartitions.lengths[index] !== ivfModel.lengths[index]) {
-        throw new LanceError('CORRUPT_FILE', 'IVF_SQ auxiliary partition metadata does not match the IVF model');
-      }
-    }
   }
   for (let index = 0; index < ivfModel.offsets.length; index += 1) {
     const end = ivfModel.offsets[index]! + ivfModel.lengths[index]!;
@@ -1558,22 +1635,14 @@ async function readLanceIvfRqCandidates(input: {
       indexBufferPosition >= indexReader.footer.numGlobalBuffers) {
     throw new LanceError('CORRUPT_FILE', 'IVF global buffer reference is out of range');
   }
-  const ivfModel = readIvfModel(await indexReader.readGlobalBuffer(indexBufferPosition), indexedQuery.length);
+  const auxiliaryPartitions = await readAuxiliaryPartitions(auxiliaryReader, 'IVF_RQ');
+  const ivfModel = withAuxiliaryPartitions(
+    readIvfModel(await indexReader.readGlobalBuffer(indexBufferPosition), indexedQuery.length),
+    auxiliaryPartitions,
+    'IVF_RQ',
+  );
   if (ivfModel.offsets.length !== ivfModel.lengths.length || ivfModel.offsets.length !== ivfModel.centroids.length) {
     throw new LanceError('CORRUPT_FILE', 'IVF partition metadata is inconsistent');
-  }
-  const auxiliaryPartitions = parseAuxiliaryIvfPartitions(auxiliaryReader.schema.metadata, 'IVF_RQ');
-  if (auxiliaryPartitions !== undefined) {
-    if (auxiliaryPartitions.offsets.length !== ivfModel.offsets.length ||
-        auxiliaryPartitions.lengths.length !== ivfModel.lengths.length) {
-      throw new LanceError('CORRUPT_FILE', 'IVF_RQ auxiliary partition metadata does not match the IVF model');
-    }
-    for (let index = 0; index < ivfModel.offsets.length; index += 1) {
-      if (auxiliaryPartitions.offsets[index] !== ivfModel.offsets[index] ||
-          auxiliaryPartitions.lengths[index] !== ivfModel.lengths[index]) {
-        throw new LanceError('CORRUPT_FILE', 'IVF_RQ auxiliary partition metadata does not match the IVF model');
-      }
-    }
   }
   for (let index = 0; index < ivfModel.offsets.length; index += 1) {
     const end = ivfModel.offsets[index]! + ivfModel.lengths[index]!;
@@ -1664,12 +1733,31 @@ async function readLanceIvfRqCandidates(input: {
     const addFactorOffset = metric === 'dot' ? 1 : 0;
     const start = ivfModel.offsets[partition]!;
     const end = start + ivfModel.lengths[partition]!;
+    let signBlock: number[][] | undefined;
     for (let row = start; row < end; row += 1n) {
       input.signal?.throwIfAborted();
       const rowAddress = uint64(await valueAt(rowAddressField.name, row), 'IVF_RQ row-address column');
-      const binaryCode = numericByteVector(
-        await valueAt(binaryCodeField.name, row), binaryCodeBytes, 'IVF_RQ binary code',
-      );
+      let binaryCode: readonly number[] | undefined;
+      if (rq.packed) {
+        const blockOffset = Number((row - start) % 32n);
+        if (blockOffset === 0) {
+          const count = Number(end - row < 32n ? end - row : 32n);
+          const bytes = new Uint8Array(count * binaryCodeBytes);
+          for (let index = 0; index < count; index += 1) {
+            const stored = numericByteVector(
+              await valueAt(binaryCodeField.name, row + BigInt(index)), binaryCodeBytes, 'IVF_RQ binary code',
+            );
+            if (stored === undefined) throw new LanceError('CORRUPT_FILE', 'IVF_RQ packed binary code is null');
+            bytes.set(stored, index * binaryCodeBytes);
+          }
+          signBlock = unpackLanceRqSignBlock(bytes, count, binaryCodeBytes);
+        }
+        binaryCode = signBlock?.[blockOffset];
+      } else {
+        binaryCode = numericByteVector(
+          await valueAt(binaryCodeField.name, row), binaryCodeBytes, 'IVF_RQ binary code',
+        );
+      }
       const addFactor = rqScalarFactor(await valueAt(addField.name, row), addField.name);
       const scaleFactor = rqScalarFactor(await valueAt(scaleField.name, row), scaleField.name);
       if (rowAddress === undefined || binaryCode === undefined || addFactor === undefined || scaleFactor === undefined) continue;
@@ -1747,10 +1835,7 @@ async function readLanceIvfHnswCandidates(input: {
   ].includes(vectorType.itemType)) return undefined;
 
   const indexIvfText = fieldText(indexReader.schema.metadata, 'lance:ivf');
-  const auxiliaryPartitions = parseAuxiliaryIvfPartitions(
-    auxiliaryReader.schema.metadata,
-    indexType,
-  );
+  const auxiliaryPartitions = await readAuxiliaryPartitions(auxiliaryReader, indexType);
   if (indexIvfText === undefined || auxiliaryPartitions === undefined) {
     throw new LanceError('CORRUPT_FILE', `${indexType} files are missing partition metadata`);
   }
@@ -1796,7 +1881,7 @@ async function readLanceIvfHnswCandidates(input: {
   }
 
   const rowAddressField = auxiliaryReader.schema.fields.find((field) =>
-    field.parentId === -1 && field.name === '_rowaddr');
+    field.parentId === -1 && (field.name === '_rowaddr' || field.name === '_rowid'));
   const valueFieldName = indexType === 'IVF_HNSW_FLAT'
     ? 'flat'
     : indexType === 'IVF_HNSW_PQ' ? '__pq_code' : '__sq_code';
@@ -2097,7 +2182,7 @@ export async function readLanceIvfFlatCandidates(
     readonly ef?: number;
   } = {},
 ): Promise<LanceIvfFlatSearch | undefined> {
-  if ((metadata.indexVersion !== 3 && metadata.indexVersion !== 4) || metadata.indexFeatureFlags !== 0n ||
+  if ((metadata.indexVersion !== 1 && metadata.indexVersion !== 2 && metadata.indexVersion !== 3 && metadata.indexVersion !== 4) || metadata.indexFeatureFlags !== 0n ||
       !metadata.fields.includes(fieldId) || metadata.fragmentBitmap.byteLength === 0) return undefined;
   const indexFileEntry = metadata.files.find((file) => file.path.endsWith('index.idx'));
   const auxiliaryFileEntry = metadata.files.find((file) => file.path.endsWith('auxiliary.idx'));
@@ -2139,6 +2224,7 @@ export async function readLanceIvfFlatCandidates(
       throw new LanceError('CORRUPT_FILE', 'IVF index configuration must be a JSON object');
     }
     const config = indexConfiguration as { type?: unknown; distance_type?: unknown };
+    if (metadata.indexVersion === 2 && config.type !== 'IVF_RQ') return undefined;
     if (metadata.indexVersion === 4 && config.type !== 'IVF_RQ') {
       throw new LanceError('CORRUPT_FILE', 'Index metadata version 4 requires a physical IVF_RQ index');
     }
@@ -2258,7 +2344,8 @@ export async function readLanceIvfFlatCandidates(
       });
     }
 
-    const rowAddressField = auxiliaryReader.schema.fields.find((field) => field.parentId === -1 && field.name === '_rowaddr');
+    const rowAddressField = auxiliaryReader.schema.fields.find((field) =>
+      field.parentId === -1 && (field.name === '_rowid' || field.name === '_rowaddr'));
     const flatField = auxiliaryReader.schema.fields.find((field) => field.parentId === -1 && field.name === 'flat');
     const flatType = flatField === undefined ? undefined : fixedSizeListType(flatField.logicalType);
     if (rowAddressField?.kind !== 'leaf' || rowAddressField.logicalType !== 'uint64' ||
@@ -2273,7 +2360,9 @@ export async function readLanceIvfFlatCandidates(
     const rowAddressColumn = physicalFields.findIndex((field) => field.id === rowAddressField.id);
     const flatColumn = physicalFields.findIndex((field) => field.id === flatField.id);
     if (rowAddressColumn < 0 || flatColumn < 0) return undefined;
-    const ivfModel = readIvfModel(await indexReader.readGlobalBuffer(bufferIndex), query.length);
+    const indexModel = readIvfModel(await indexReader.readGlobalBuffer(bufferIndex), query.length);
+    const partitions = await readAuxiliaryPartitions(auxiliaryReader);
+    const ivfModel = partitions === undefined ? indexModel : { ...indexModel, ...partitions };
     if (ivfModel.offsets.length !== ivfModel.lengths.length || ivfModel.offsets.length !== ivfModel.centroids.length) {
       throw new LanceError('CORRUPT_FILE', 'IVF partition metadata is inconsistent');
     }

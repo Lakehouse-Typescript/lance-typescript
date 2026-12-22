@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto';
 import { LanceError } from '../errors.js';
+import { uuidV4 } from '../uuid.js';
 import { readExact } from '../io/random-access-file.js';
 import type { LanceWritableStorage } from '../io/storage.js';
 import { asBytes, asInteger, asString, readProtoFields } from '../protobuf/wire.js';
@@ -502,7 +502,7 @@ export async function completeLanceBranch(
     baseIds.sourceRoot,
     baseIds.targetRoot,
   );
-  const transactionUuid = randomUUID();
+  const transactionUuid = uuidV4().text;
   const transactionFile = `0-${transactionUuid}.txn`;
   const transaction = encodeCloneTransaction(
     sourceBranch,

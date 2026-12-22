@@ -1,3 +1,4 @@
+import { appendValues } from '../append-values.js';
 import { LanceError } from '../errors.js';
 import {
   asBytes,
@@ -56,7 +57,7 @@ function readRepeatedUint64(fields: readonly ProtoField[], number: number): bigi
     if (field.wireType === 0) {
       values.push(asInteger(field, 'repeated uint64'));
     } else if (field.wireType === 2) {
-      values.push(...readPackedVarints(asBytes(field, 'packed uint64 values')));
+      appendValues(values, readPackedVarints(asBytes(field, 'packed uint64 values')));
     } else {
       throw new LanceError('CORRUPT_FILE', 'Repeated uint64 field has an invalid wire type');
     }

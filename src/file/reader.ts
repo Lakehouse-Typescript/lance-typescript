@@ -101,6 +101,7 @@ export class LanceFileReader {
   readonly maxDecompressedBufferBytes: number;
   private readonly signal: AbortSignal | undefined;
   private readonly compressionCodecs: LanceCompressionCodecs | undefined;
+  private readonly columnCache = new Map<number, Promise<LanceColumnMetadata>>();
 
   private constructor(
     file: RandomAccessFile,
@@ -253,6 +254,18 @@ export class LanceFileReader {
     return parseLanceColumnMetadata(await this.readColumnMetadata(index));
   }
 
+  private readCachedColumn(index: number): Promise<LanceColumnMetadata> {
+    this.signal?.throwIfAborted();
+    const cached = this.columnCache.get(index);
+    if (cached !== undefined) return cached;
+    const pending = this.readColumn(index);
+    this.columnCache.set(index, pending);
+    void pending.catch(() => {
+      if (this.columnCache.get(index) === pending) this.columnCache.delete(index);
+    });
+    return pending;
+  }
+
   decodePrimitivePage(
     columnIndex: number,
     pageIndex: number,
@@ -316,7 +329,7 @@ export class LanceFileReader {
     columnIndex: number,
     pageIndex: number,
   ): Promise<readonly Uint8Array[]> {
-    const column = await this.readColumn(columnIndex);
+    const column = await this.readCachedColumn(columnIndex);
     const page = column.pages[pageIndex];
     if (page === undefined) {
       throw new LanceError('INVALID_ARGUMENT', 'Page index is out of range');
@@ -336,7 +349,7 @@ export class LanceFileReader {
   }
 
   async readColumnBuffers(columnIndex: number): Promise<readonly Uint8Array[]> {
-    const column = await this.readColumn(columnIndex);
+    const column = await this.readCachedColumn(columnIndex);
     return Promise.all(column.buffers.map((range) => {
       if (range.offset + range.length > this.footer.columnMetadataStart) {
         throw new LanceError('CORRUPT_FILE', 'Column buffer extends into file metadata');

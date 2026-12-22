@@ -1,3 +1,4 @@
+import { appendValues } from '../append-values.js';
 import { LanceError } from '../errors.js';
 import { LanceFileReader } from '../file/reader.js';
 import { LanceV1FileReader } from '../file/v1-reader.js';
@@ -456,7 +457,7 @@ async function readChildContents(
     );
     validateSequences(node.buffer, 1n, rootNextActionSequence, state.seenSequences);
     validateMutationTargets(node.buffer, ranges, manifest.maxFragmentId, true);
-    state.internalMutations.push(...node.buffer);
+    appendValues(state.internalMutations, node.buffer);
     const childStats: FragmentStats[] = [];
     for (const nestedRange of ranges) {
       childStats.push(await readChildContents(

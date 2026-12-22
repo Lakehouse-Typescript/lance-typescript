@@ -1,8 +1,12 @@
 import {
   Bool,
+  FixedSizeList,
   Field as ArrowField,
   Float64,
   Int64,
+  LargeList,
+  List,
+  Map_,
   Null,
   RecordBatch,
   Schema as ArrowSchema,
@@ -11,7 +15,7 @@ import {
   Uint64,
   Utf8,
   type DataType as ArrowDataType,
-  type Vector as ArrowVector,
+  Vector as ArrowVector,
   makeData,
   vectorFromArray,
 } from 'apache-arrow';
@@ -1920,6 +1924,28 @@ function sqlPredicateLogicalValue(value: SqlRuntimeValue, logicalType: string): 
   return value;
 }
 
+function sqlArrowOutputValue(value: unknown, type: ArrowDataType): unknown {
+  if (value === null || value === undefined) return null;
+  if (type instanceof List || type instanceof LargeList || type instanceof FixedSizeList) {
+    if (ArrowVector.isVector(value) || Array.isArray(value)) {
+      return Array.from(value as Iterable<unknown>, (item) => sqlArrowOutputValue(item, type.valueType));
+    }
+  } else if (type instanceof Struct) {
+    const row = value as Readonly<Record<string, unknown>>;
+    return Object.fromEntries(type.children.map((field) =>
+      [field.name, sqlArrowOutputValue(row[field.name], field.type)]));
+  } else if (type instanceof Map_) {
+    const entry = type.children[0]?.type;
+    if (entry instanceof Struct && entry.children.length === 2) {
+      const [key, item] = entry.children;
+      return new Map(Array.from(value as Iterable<readonly [unknown, unknown]>, ([k, v]) => [
+        sqlArrowOutputValue(k, key!.type), sqlArrowOutputValue(v, item!.type),
+      ]));
+    }
+  }
+  return value;
+}
+
 function sqlOutputVector(
   values: readonly unknown[],
   type: ArrowDataType,
@@ -1931,7 +1957,7 @@ function sqlOutputVector(
       sqlPredicateLogicalValue(value as SqlRuntimeValue, logicalType) as LancePrimitiveValue);
     return makeArrowPrimitiveVector(logicalValues, logicalType);
   }
-  return vectorFromArray(values, type) as ArrowVector<ArrowDataType>;
+  return vectorFromArray(values.map((value) => sqlArrowOutputValue(value, type)), type) as ArrowVector<ArrowDataType>;
 }
 
 interface SqlMaterializedRelation {

@@ -125,6 +125,7 @@ import {
 import {
   assertScalarPredicate,
   lanceScalarPredicateExpressionLeaves,
+  matchesLanceScalarPredicate,
   matchesLanceScalarPredicateExpression,
   type LanceScalarPredicateExpression,
   type LanceScalarPredicate,
@@ -302,6 +303,15 @@ function fixedSizeListType(logicalType: string): { readonly itemType: string; re
     throw new LanceError('CORRUPT_FILE', 'FixedSizeList dimension must be a positive safe integer');
   }
   return { itemType: match[1]!, dimension };
+}
+
+function vectorCandidateLimit(k: number, factor: number | undefined): number {
+  if (factor === undefined) return k;
+  const limit = k * factor;
+  if (!Number.isSafeInteger(factor) || factor < 1 || !Number.isSafeInteger(limit) || limit > 1_000_000) {
+    throw new LanceError('INVALID_ARGUMENT', 'Vector search refineFactor must be a positive integer with k * refineFactor at most 1000000');
+  }
+  return limit;
 }
 
 function isSupportedRecursiveMapValueLeafType(logicalType: string): boolean {
@@ -2940,7 +2950,7 @@ function arrowPrimitiveType(logicalType: string): ArrowDataType {
   if (logicalType === 'duration:ns') return new DurationNanosecond();
   const timestamp = /^timestamp:(s|ms|us|ns)(?::(.*))?$/u.exec(logicalType);
   if (timestamp !== null) {
-    const timezone = timestamp[2] || undefined;
+    const timezone = timestamp[2] === '-' ? undefined : timestamp[2] || undefined;
     if (timestamp[1] === 's') return new TimestampSecond(timezone);
     if (timestamp[1] === 'ms') return new TimestampMillisecond(timezone);
     if (timestamp[1] === 'us') return new TimestampMicrosecond(timezone);
@@ -3255,7 +3265,7 @@ function makeArrowFieldVector(
         if (!Array.isArray(row)) {
           throw new LanceError('CORRUPT_FILE', 'Map scan row is not an entry array');
         }
-        entryValues.push(...row as readonly LanceScanValue[]);
+        for (const entry of row as readonly LanceScanValue[]) entryValues.push(entry);
       }
       if (entryValues.length > 0x7fff_ffff) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Arrow Map entries exceed the 32-bit offset range');
@@ -3284,7 +3294,9 @@ function makeArrowFieldVector(
   const childValues: LanceScanValue[] = [];
   for (let index = 0; index < values.length; index += 1) {
     const row = values[index];
-    if (Array.isArray(row)) childValues.push(...row as readonly LanceScanValue[]);
+    if (Array.isArray(row)) {
+      for (const child of row as readonly LanceScanValue[]) childValues.push(child);
+    }
     if (listOffsets instanceof BigInt64Array) listOffsets[index + 1] = BigInt(childValues.length);
     else {
       if (childValues.length > 0x7fff_ffff) {
@@ -3327,7 +3339,7 @@ function makeArrowFixedSizeListVector(
     if (!Array.isArray(value) || value.length !== fixedSizeList.dimension) {
       throw new LanceError('CORRUPT_FILE', 'FixedSizeList row does not match its declared dimension');
     }
-    childValues.push(...value as readonly LanceScanValue[]);
+    for (const child of value as readonly LanceScanValue[]) childValues.push(child);
   }
   const childVector = fixedSizeListType(fixedSizeList.itemType) === undefined
     ? makeArrowPrimitiveVector(childValues as readonly LancePrimitiveValue[], fixedSizeList.itemType)
@@ -6468,9 +6480,11 @@ export class LanceDataset {
     yield* this.scanBlobFieldValues(field, true, options);
   }
 
-  private async *scanFixedSizeListColumn(
+  /** @internal */
+  async *scanFixedSizeListColumn(
     fieldId: number,
     options: ScanPrimitiveColumnOptions,
+    fragments: readonly LanceManifestFragment[] = this.manifest.fragments,
   ): AsyncIterable<LanceScanValue> {
     const field = this.manifest.fields.find((candidate) => candidate.id === fieldId);
     if (field === undefined || field.kind !== 'leaf') {
@@ -6479,7 +6493,7 @@ export class LanceDataset {
     if (fixedSizeListType(field.logicalType) === undefined) {
       throw new LanceError('INVALID_ARGUMENT', `Lance field ${fieldId} is not a FixedSizeList`);
     }
-    for (const fragment of this.manifest.fragments) {
+    for (const fragment of fragments) {
       options.signal?.throwIfAborted();
       const deletedRows = await this.readDeletionVector(fragment, options.signal);
       const overlayValues = await this.readOverlayValues(fragment, field, options.signal);
@@ -8346,6 +8360,34 @@ export class LanceDataset {
     }[] = [];
     const outputFieldIndices = fieldIds.map((id) => readFieldIds.indexOf(id));
 
+    const makeOutputBatches = (
+      outputColumns: readonly LanceScanValue[][],
+      outputRowIndices: readonly bigint[],
+    ): LanceScanBatchWithRowIndices[] => {
+      const outputCount = outputColumns[0]?.length ?? 0;
+      if (outputCount === 0) return [];
+      const batches: LanceScanBatchWithRowIndices[] = [];
+      for (const range of estimateArrowBatchRanges(
+        outputColumns, fields, this.manifest.fields, jsonOutput, options.batchSizeBytes,
+      )) {
+        const numRows = range.end - range.start;
+        const vectors = outputColumns.map((values, index) => {
+          const segmentValues = range.start === 0 && range.end === values.length
+            ? values
+            : values.slice(range.start, range.end);
+          return makeArrowFieldVector(segmentValues, fields[index]!, this.manifest.fields, jsonOutput);
+        });
+        let rowOffset = 0;
+        for (const batch of makeArrowRecordBatches(schema, arrowFields, vectors, numRows)) {
+          const start = range.start + rowOffset;
+          const rowIndices = includeRowIndices ? outputRowIndices.slice(start, start + batch.numRows) : [];
+          batches.push({ batch, rowIndices });
+          rowOffset += batch.numRows;
+        }
+      }
+      return batches;
+    };
+
     const flushCandidates = async (): Promise<readonly LanceScanBatchWithRowIndices[]> => {
       if (candidateRows.length === 0) return [];
       const selectedRows = readFields.map(() => new Array<LanceScanValue>(candidateRows.length));
@@ -8385,35 +8427,118 @@ export class LanceDataset {
         if (includeRowIndices) outputRowIndices.push(candidateRows[row]!.rowIndex);
       }
       candidateRows.length = 0;
-      const outputCount = outputColumns[0]?.length ?? 0;
-      if (outputCount === 0) return [];
-      const batches: LanceScanBatchWithRowIndices[] = [];
-      for (const range of estimateArrowBatchRanges(
-        outputColumns,
-        fields,
-        this.manifest.fields,
-        jsonOutput,
-        options.batchSizeBytes,
-      )) {
-        const numRows = range.end - range.start;
-        const vectors = outputColumns.map((values, index) => {
-          const segmentValues = range.start === 0 && range.end === values.length
-            ? values
-            : values.slice(range.start, range.end);
-          return makeArrowFieldVector(segmentValues, fields[index]!, this.manifest.fields, jsonOutput);
-        });
-        let rowOffset = 0;
-        for (const batch of makeArrowRecordBatches(schema, arrowFields, vectors, numRows)) {
-          const start = range.start + rowOffset;
-          const rowIndices = includeRowIndices
-            ? outputRowIndices.slice(start, start + batch.numRows)
-            : [];
-          batches.push({ batch, rowIndices });
-          rowOffset += batch.numRows;
-        }
-      }
-      return batches;
+      return makeOutputBatches(outputColumns, outputRowIndices);
     };
+
+    // A single primitive column can be evaluated directly from each decoded page.
+    // Other scans retain the general path for overlays, deletions and projections.
+    const fragment = this.manifest.fragments.length === 1 ? this.manifest.fragments[0] : undefined;
+    const directField = readFields.length === 1 ? readFields[0] : undefined;
+    const directFile = fragment === undefined || directField === undefined ||
+      fragment.deletionFile !== undefined || fragment.overlays.length !== 0
+      ? undefined : dataFileForField(fragment, directField, this.manifest.fields);
+    const directColumn = directFile === undefined || directField === undefined
+      ? undefined : fieldColumnIndex(directFile, directField, this.manifest.fields);
+    if (candidateIntervals.size === 0 && fragment !== undefined && directField !== undefined &&
+        directFile?.fileMajorVersion === 2 && directFile.fileMinorVersion >= 1 &&
+        directColumn !== undefined && directColumn >= 0) {
+      const file = await this.openDataFile(directFile);
+      try {
+        const reader = await this.openDataFileReader(file, options.signal);
+        const storedField = reader.schema.fields.find((field) => field.id === directField.id);
+        if (reader.numRows !== fragment.physicalRows || storedField === undefined ||
+            storedField.kind !== directField.kind || storedField.parentId !== directField.parentId ||
+            storedField.logicalType !== directField.logicalType || storedField.nullable !== directField.nullable) {
+          throw new LanceError('CORRUPT_FILE', 'Data file schema or row count does not match its fragment');
+        }
+        const column = await reader.readColumn(directColumn);
+        if (column.pages.every((page) => (page.encoding.layout === 'mini-block' ||
+            page.encoding.layout === 'planar') && page.numRows <= BigInt(reader.maxMaterializedPageRows))) {
+          const matches = filter.kind === 'predicate'
+            ? (value: LancePrimitiveValue) => matchesLanceScalarPredicate(value, filter.predicate, directField.logicalType)
+            : (value: LancePrimitiveValue) => matchesLanceScalarPredicateExpression(
+              filter, () => value, () => directField.logicalType,
+            );
+          let rowIndex = 0n;
+          let values: LanceScanValue[] = [];
+          let indices: bigint[] = [];
+          for (let pageIndex = 0; pageIndex < column.pages.length; pageIndex += 1) {
+            options.signal?.throwIfAborted();
+            const page = column.pages[pageIndex]!;
+            const decoded = await reader.decodePrimitiveColumnLevelsPage(directColumn, pageIndex, page, directField.logicalType);
+            if (decoded.layers.some((layer) => layer === 2 || layer === 4 || layer === 5 || layer === 6) ||
+                BigInt(decoded.items.length) !== page.numRows) {
+              throw new LanceError('CORRUPT_FILE', 'Primitive page levels do not match its row count');
+            }
+            for (const item of decoded.items) {
+              options.signal?.throwIfAborted();
+              if (item.repetitionLevel !== 0 || Array.isArray(item.value) ||
+                  (item.value !== null && typeof item.value === 'object' && !(item.value instanceof Uint8Array))) {
+                throw new LanceError('CORRUPT_FILE', 'Primitive page contains a nested value');
+              }
+              if (item.value === undefined && page.encoding.layout !== 'planar') {
+                throw new LanceError('CORRUPT_FILE', 'Primitive page has an invisible item without a list layer');
+              }
+              const value = item.value ?? null;
+              if (matches(value as LancePrimitiveValue)) {
+                values.push(value as LancePrimitiveValue);
+                if (includeRowIndices) indices.push(rowIndex);
+                if (values.length >= batchSize) {
+                  yield* makeOutputBatches([values], indices);
+                  values = [];
+                  indices = [];
+                }
+              }
+              rowIndex += 1n;
+            }
+          }
+          if (rowIndex !== fragment.physicalRows) {
+            throw new LanceError('CORRUPT_FILE', 'Data file scan row count does not match its fragment');
+          }
+          yield* makeOutputBatches([values], indices);
+          return;
+        }
+      } finally {
+        await file.close?.();
+      }
+    }
+
+    if (candidateIntervals.size === 0) {
+      const iterators = readFields.map((field) => this.scanFieldValues(field, options)[Symbol.asyncIterator]());
+      let rowIndex = 0n;
+      let outputColumns: LanceScanValue[][] = fields.map(() => []);
+      let outputRowIndices: bigint[] = [];
+      try {
+        while (true) {
+          options.signal?.throwIfAborted();
+          const next = await Promise.all(iterators.map((iterator) => iterator.next()));
+          if (next.every((result) => result.done)) break;
+          if (next.some((result) => result.done)) {
+            throw new LanceError('CORRUPT_FILE', 'Selected Lance columns have different row counts');
+          }
+          if (matchesLanceScalarPredicateExpression(
+            filter,
+            (fieldId) => next[readColumnByFieldId.get(fieldId)!]!.value as LancePrimitiveValue,
+            (fieldId) => predicateFields.get(fieldId)!.logicalType,
+          )) {
+            for (let column = 0; column < outputColumns.length; column += 1) {
+              outputColumns[column]!.push(next[outputFieldIndices[column]!]!.value as LanceScanValue);
+            }
+            if (includeRowIndices) outputRowIndices.push(rowIndex);
+            if (outputColumns[0]!.length >= batchSize) {
+              yield* makeOutputBatches(outputColumns, outputRowIndices);
+              outputColumns = fields.map(() => []);
+              outputRowIndices = [];
+            }
+          }
+          rowIndex += 1n;
+        }
+        yield* makeOutputBatches(outputColumns, outputRowIndices);
+      } finally {
+        await Promise.all(iterators.map(async (iterator) => { await iterator.return?.(); }));
+      }
+      return;
+    }
 
     let visibleBase = 0n;
     for (let fragmentIndex = 0; fragmentIndex < this.manifest.fragments.length; fragmentIndex += 1) {
@@ -10735,12 +10860,13 @@ export class LanceDataset {
     if (!Number.isSafeInteger(k) || k < 1 || k > 1_000_000) {
       throw new LanceError('INVALID_ARGUMENT', 'Vector search k must be a positive integer no greater than 1000000');
     }
+    const candidateLimit = vectorCandidateLimit(k, options.refineFactor);
     if (!Number.isSafeInteger(requestedNprobes) || requestedNprobes < 1) {
       throw new LanceError('INVALID_ARGUMENT', 'Vector search nprobes must be a positive safe integer');
     }
     if (options.ef !== undefined && (!Number.isSafeInteger(options.ef) ||
-        options.ef < k || options.ef > 1_000_000)) {
-      throw new LanceError('INVALID_ARGUMENT', 'Vector search ef must be an integer from k through 1000000');
+        options.ef < candidateLimit || options.ef > 1_000_000)) {
+      throw new LanceError('INVALID_ARGUMENT', 'Vector search ef must be an integer from the candidate limit through 1000000');
     }
     if (options.metric !== undefined && options.metric !== 'l2' && options.metric !== 'cosine' && options.metric !== 'dot') {
       throw new LanceError('INVALID_ARGUMENT', 'Vector search metric must be l2, cosine, or dot');
@@ -10754,16 +10880,17 @@ export class LanceDataset {
       throw new LanceError('INVALID_ARGUMENT', 'Vector search output cannot include a field named _distance');
     }
 
-    const topK = new LanceVectorTopK(k);
+    const topK = new LanceVectorTopK(candidateLimit);
     const fragmentsById = new Map(this.manifest.fragments.map((fragment) => [fragment.id, fragment]));
     const deletionVectors = new Map<bigint, LanceDeletionVector>();
     const deletionOffsets = new Map<bigint, readonly bigint[]>();
     let indexedMetric: LanceVectorMetric | undefined;
     let recheckCosine = false;
+    let refineQuantized = false;
     let coveredFragments = new Set<bigint>();
 
     const indexCandidates = (useIndex ? [...this.indices] : [])
-      .filter((metadata) => (metadata.indexVersion === 3 || metadata.indexVersion === 4) &&
+      .filter((metadata) => metadata.indexVersion >= 1 && metadata.indexVersion <= 4 &&
         metadata.datasetVersion <= this.version &&
         metadata.indexFeatureFlags === 0n && metadata.fields.includes(fieldId))
       .sort((left, right) => left.datasetVersion > right.datasetVersion ? -1 :
@@ -10801,7 +10928,7 @@ export class LanceDataset {
         deletionVectors.set(fragmentId, await this.getFragmentDeletionVector(fragmentId, options));
       }
       let indexedSearch: Awaited<ReturnType<typeof readLanceIvfFlatCandidates>>;
-      const indexTopK = new LanceVectorTopK(k);
+      const indexTopK = new LanceVectorTopK(candidateLimit);
       try {
         indexedSearch = await readLanceIvfFlatCandidates(
           this.storage,
@@ -10832,6 +10959,7 @@ export class LanceDataset {
       }
       indexedMetric = indexedSearch.metric;
       recheckCosine = indexedSearch.quantized && indexedMetric === 'cosine';
+      refineQuantized = indexedSearch.quantized && options.refineFactor !== undefined;
       for (const candidate of indexedSearch.candidates) topK.add(candidate);
       coveredFragments = new Set([...indexedSearch.coveredFragments].filter((id) => fragmentsById.has(id)));
       break;
@@ -10849,6 +10977,20 @@ export class LanceDataset {
         vector.push(value);
       }
       return vector;
+    };
+    const scannedVector = (value: LanceScanValue): readonly number[] | undefined => {
+      if (!Array.isArray(value) || value.length !== vectorType.dimension) return undefined;
+      if (vectorType.itemType === 'lance.bfloat16') {
+        const vector: number[] = [];
+        for (const item of value) {
+          const number = bfloat16BytesToNumber(item);
+          if (number === undefined) return undefined;
+          vector.push(number);
+        }
+        return vector;
+      }
+      for (const item of value) if (typeof item !== 'number') return undefined;
+      return value as readonly number[];
     };
     const readMissingRows = async (
       rowIndices: bigint[],
@@ -10887,14 +11029,22 @@ export class LanceDataset {
           if (fragment.id > 0xffff_ffffn || fragment.physicalRows > 0x1_0000_0000n) {
             throw new LanceError('CORRUPT_FILE', 'Lance row address exceeds its fragment or offset range');
           }
-          let visibleOffset = 0n;
-          for (let rowOffset = 0n; rowOffset < fragment.physicalRows; rowOffset += 1n) {
-            if (deletion.has(rowOffset)) continue;
-            pendingRows.push(visibleStart + visibleOffset);
-            pendingAddresses.push((fragment.id << 32n) | rowOffset);
-            visibleOffset += 1n;
-            if (pendingRows.length === 512) await readMissingRows(pendingRows, pendingAddresses);
+          let rowOffset = 0n;
+          const scanOptions = options.signal === undefined ? {} : { signal: options.signal };
+          for await (const value of this.scanFixedSizeListColumn(fieldId, scanOptions, [fragment])) {
+            while (rowOffset < fragment.physicalRows && deletion.has(rowOffset)) rowOffset += 1n;
+            if (rowOffset >= fragment.physicalRows) {
+              throw new LanceError('CORRUPT_FILE', 'Vector scan returned too many rows');
+            }
+            const vector = scannedVector(value);
+            if (vector !== undefined) topK.add({
+              rowAddress: (fragment.id << 32n) | rowOffset,
+              distance: lanceVectorDistance(query, vector, metric),
+            });
+            rowOffset += 1n;
           }
+          while (rowOffset < fragment.physicalRows && deletion.has(rowOffset)) rowOffset += 1n;
+          if (rowOffset !== fragment.physicalRows) throw new LanceError('CORRUPT_FILE', 'Vector scan returned too few rows');
         } else {
           const overlayRows = overlayRowsByFragment.get(fragment.id);
           if (overlayRows !== undefined && overlayRows.size > 0) {
@@ -10925,7 +11075,7 @@ export class LanceDataset {
       await readMissingRows(pendingRows, pendingAddresses);
     }
 
-    const candidates = topK.values();
+    let candidates = refineQuantized ? topK.values() : topK.values().slice(0, k);
     const addressesByFragment = new Map<bigint, { readonly rowOffset: bigint; readonly candidate: LanceVectorCandidate }[]>();
     for (const candidate of candidates) {
       const fragmentId = candidate.rowAddress >> 32n;
@@ -10960,12 +11110,32 @@ export class LanceDataset {
       deletionVectors.set(fragment.id, deletion);
       visibleStart += fragment.physicalRows - deletion.cardinality;
     }
-    const selectedIndices = candidates.map((candidate) => {
+    let selectedIndices = candidates.map((candidate) => {
       const rowIndex = tableIndices.get(candidate.rowAddress);
       if (rowIndex === undefined) throw new LanceError('CORRUPT_FILE', 'Vector result row address is not visible in the dataset');
       return rowIndex;
     });
-    if (recheckCosine) {
+    if (refineQuantized) {
+      const refined = new LanceVectorTopK(k);
+      for (let start = 0; start < selectedIndices.length; start += 512) {
+        options.signal?.throwIfAborted();
+        const batch = await this.take(selectedIndices.slice(start, start + 512), [fieldId],
+          options.signal === undefined ? {} : { signal: options.signal });
+        const column = batch.getChildAt(0);
+        if (column === null) throw new LanceError('INTERNAL_ERROR', 'Vector row selection returned no vector column');
+        for (let index = 0; index < batch.numRows; index += 1) {
+          const vector = vectorAt(column, index);
+          const distance = vector === undefined ? NaN : lanceVectorDistance(query, vector, metric);
+          if (!Number.isFinite(distance)) {
+            if (recheckCosine) return this.searchVectorInternal(fieldId, query, { ...options, metric: 'cosine' }, false);
+            continue;
+          }
+          refined.add({ rowAddress: candidates[start + index]!.rowAddress, distance });
+        }
+      }
+      candidates = refined.values();
+      selectedIndices = candidates.map((candidate) => tableIndices.get(candidate.rowAddress)!);
+    } else if (recheckCosine) {
       for (let start = 0; start < selectedIndices.length; start += 512) {
         const batch = await this.take(selectedIndices.slice(start, start + 512), [fieldId],
           options.signal === undefined ? {} : { signal: options.signal });
@@ -11029,12 +11199,13 @@ export class LanceDataset {
     if (!Number.isSafeInteger(k) || k < 1 || k > 1_000_000) {
       throw new LanceError('INVALID_ARGUMENT', 'Vector search k must be a positive integer no greater than 1000000');
     }
+    const candidateLimit = vectorCandidateLimit(k, options.refineFactor);
     if (!Number.isSafeInteger(requestedNprobes) || requestedNprobes < 1) {
       throw new LanceError('INVALID_ARGUMENT', 'Vector search nprobes must be a positive safe integer');
     }
     if (options.ef !== undefined && (!Number.isSafeInteger(options.ef) ||
-        options.ef < k || options.ef > 1_000_000)) {
-      throw new LanceError('INVALID_ARGUMENT', 'Vector search ef must be an integer from k through 1000000');
+        options.ef < candidateLimit || options.ef > 1_000_000)) {
+      throw new LanceError('INVALID_ARGUMENT', 'Vector search ef must be an integer from the candidate limit through 1000000');
     }
     if (options.metric !== undefined && options.metric !== 'l2' && options.metric !== 'cosine' && options.metric !== 'dot') {
       throw new LanceError('INVALID_ARGUMENT', 'Vector search metric must be l2, cosine, or dot');

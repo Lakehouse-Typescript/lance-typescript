@@ -84,6 +84,32 @@ function zstdFrame(bytes: Uint8Array): boolean {
   return (bytes[4]! & 0x10) === 0;
 }
 
+let nodeZlib: Promise<typeof import('node:zlib')> | undefined;
+
+async function nativeZstd(
+  input: Uint8Array,
+  _expected: number | undefined,
+  maxOutputLength: number,
+): Promise<Uint8Array> {
+  if (typeof process === 'undefined' || !process.versions?.node) {
+    throw new LanceError('UNSUPPORTED_FEATURE', 'A zstd decompressor must be supplied in this runtime');
+  }
+  // Keep the Node built-in out of browser bundles.
+  const moduleName = 'node:zlib';
+  const zlib = await (nodeZlib ??= import(moduleName));
+  if (typeof zlib.zstdDecompressSync !== 'function') {
+    throw new LanceError('UNSUPPORTED_FEATURE', 'This Node.js version does not provide Zstandard decompression');
+  }
+  try {
+    return zlib.zstdDecompressSync(input, { maxOutputLength });
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ERR_BUFFER_TOO_LARGE') {
+      throw new LanceError('UNSUPPORTED_FEATURE', 'Zstandard output exceeds the configured decompression limit', { cause: error });
+    }
+    throw error;
+  }
+}
+
 export async function runLanceDecompressor(
   scheme: LanceBufferCompression | 'lz4 frame',
   decode: () => Uint8Array | Promise<Uint8Array>,
@@ -94,6 +120,57 @@ export async function runLanceDecompressor(
     if (error instanceof LanceError) throw error;
     throw new LanceError('CORRUPT_FILE', `Unable to decompress ${scheme} buffer`, { cause: error });
   }
+}
+
+/** Decode an LZ4 block into the size declared by the Lance page. */
+export function decompressLz4Block(input: Uint8Array, expectedLength: number): Uint8Array {
+  if (!Number.isSafeInteger(expectedLength) || expectedLength < 0) {
+    throw new LanceError('INVALID_ARGUMENT', 'LZ4 output length must be a non-negative safe integer');
+  }
+  const output = new Uint8Array(expectedLength);
+  let source = 0;
+  let destination = 0;
+  const readLength = (initial: number): number => {
+    let length = initial;
+    if (initial === 15) {
+      let next: number;
+      do {
+        if (source >= input.length) throw new LanceError('CORRUPT_FILE', 'Truncated LZ4 length');
+        next = input[source++]!;
+        length += next;
+        if (length > expectedLength) throw new LanceError('CORRUPT_FILE', 'LZ4 length exceeds the output size');
+      } while (next === 255);
+    }
+    return length;
+  };
+  while (source < input.length) {
+    const token = input[source++]!;
+    const literals = readLength(token >>> 4);
+    if (literals > input.length - source || literals > expectedLength - destination) {
+      throw new LanceError('CORRUPT_FILE', 'LZ4 literals exceed the input or output size');
+    }
+    output.set(input.subarray(source, source + literals), destination);
+    source += literals;
+    destination += literals;
+    if (source === input.length) break;
+    if (source + 2 > input.length) throw new LanceError('CORRUPT_FILE', 'Truncated LZ4 match offset');
+    const offset = input[source]! | (input[source + 1]! << 8);
+    source += 2;
+    if (offset === 0 || offset > destination) throw new LanceError('CORRUPT_FILE', 'Invalid LZ4 match offset');
+    const match = readLength(token & 15) + 4;
+    if (match > expectedLength - destination) throw new LanceError('CORRUPT_FILE', 'LZ4 match exceeds the output size');
+    const first = Math.min(offset, match);
+    output.set(output.subarray(destination - offset, destination - offset + first), destination);
+    let copied = first;
+    while (copied < match) {
+      const count = Math.min(copied, match - copied);
+      output.copyWithin(destination + copied, destination, destination + count);
+      copied += count;
+    }
+    destination += match;
+  }
+  if (destination !== expectedLength) throw new LanceError('CORRUPT_FILE', 'LZ4 output has an unexpected length');
+  return output;
 }
 
 export async function decompressLanceBuffer(
@@ -150,16 +227,10 @@ export async function decompressLanceBuffer(
   }
   let decoded: Uint8Array;
   if (scheme === 'lz4') {
-    const decode = codecs?.lz4;
-    if (decode === undefined) {
-      throw new LanceError('UNSUPPORTED_FEATURE', 'An lz4 decompressor must be supplied to read this Lance page');
-    }
+    const decode = codecs?.lz4 ?? decompressLz4Block;
     decoded = await runLanceDecompressor(scheme, () => decode(payload.slice(), declaredLength!, maxOutputLength));
   } else {
-    const decode = codecs?.zstd;
-    if (decode === undefined) {
-      throw new LanceError('UNSUPPORTED_FEATURE', 'A zstd decompressor must be supplied to read this Lance page');
-    }
+    const decode = codecs?.zstd ?? nativeZstd;
     decoded = await runLanceDecompressor(scheme, () => decode(payload.slice(), declaredLength, maxOutputLength));
   }
   if (!(decoded instanceof Uint8Array)) {

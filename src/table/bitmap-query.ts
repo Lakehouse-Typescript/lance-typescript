@@ -1,3 +1,4 @@
+import { appendValues } from '../append-values.js';
 import { LanceError } from '../errors.js';
 import { LanceFileReader } from '../file/reader.js';
 import { primitivePhysicalColumnFields } from '../file/primitive-writer.js';
@@ -159,7 +160,7 @@ async function readBitmapSegmentCandidateIntervals(
       );
       for (const [fragmentId, intervals] of rowIntervals) {
         const target = intervalsByFragment.get(fragmentId) ?? [];
-        target.push(...intervals);
+        appendValues(target, intervals);
         intervalsByFragment.set(fragmentId, target);
       }
     }

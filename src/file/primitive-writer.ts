@@ -1,3 +1,4 @@
+import { appendValues } from '../append-values.js';
 import { LanceError } from '../errors.js';
 import { parseLanceDecimalType } from './decimal.js';
 import { encodeFloat16 } from './float16.js';
@@ -989,6 +990,12 @@ function assertSchema(
   for (const field of schema.fields) {
     if (field.parentId !== -1 && !fieldIds.has(field.parentId)) {
       throw new LanceError('INVALID_ARGUMENT', `Field ${field.id} references missing parent ${field.parentId}`);
+    }
+    if (field.metadata.has(PLANAR_CODECS_METADATA_KEY)) {
+      if (version.major !== 2 || version.minor !== 3 || field.kind !== 'leaf') {
+        throw new LanceError('UNSUPPORTED_VERSION', 'Planar codec selection requires a Lance 2.3 leaf field');
+      }
+      planarUsesCurrentCodecs(field);
     }
     const compressionMode = fieldMetadataText(field, PLANAR_GENERAL_COMPRESSION_METADATA_KEY);
     if (compressionMode === 'fsst') {
@@ -6159,6 +6166,9 @@ function makeFixedSizeListFullZipPage(
   }
 
   const output = new Uint8Array(bufferLength);
+  const floatView = data.itemType === 'float' || data.itemType === 'double'
+    ? new DataView(output.buffer)
+    : undefined;
   for (let row = 0; row < data.rowCount; row += 1) {
     const rowOffset = row * bytesPerRow;
     let validityOffset = 0;
@@ -6180,6 +6190,15 @@ function makeFixedSizeListFullZipPage(
     for (let item = 0; item < itemsPerRow; item += 1) {
       const value = data.values[itemOffset + item]!;
       if (value === null) continue;
+      if (floatView !== undefined) {
+        if (typeof value !== 'number') {
+          throw new LanceError('INVALID_ARGUMENT', `${data.itemType} fields require number values`);
+        }
+        const offset = valueOffset + item * width;
+        if (data.itemType === 'float') floatView.setFloat32(offset, value, true);
+        else floatView.setFloat64(offset, value, true);
+        continue;
+      }
       const encoded = encodeScalar(value, data.itemType);
       if (bitsPerItem === 1) {
         if (encoded[0] === 1) output[valueOffset + Math.floor(item / 8)]! |= 1 << (item % 8);
@@ -7549,6 +7568,7 @@ interface PlanarDictionaryItemCandidate {
 const PLANAR_ALP_MODE_METADATA_KEY = 'lance-encoding:alp';
 const PLANAR_BYTE_STREAM_SPLIT_MODE_METADATA_KEY = 'lance-encoding:bss';
 const PLANAR_AXIS_DELTA_MODE_METADATA_KEY = 'lance-encoding:axis-delta';
+const PLANAR_CODECS_METADATA_KEY = 'lance-encoding:planar-codecs';
 const PLANAR_GENERAL_COMPRESSION_METADATA_KEY = 'lance-encoding:compression';
 const PLANAR_GENERAL_COMPRESSION_LEVEL_METADATA_KEY = 'lance-encoding:compression-level';
 const PLANAR_DICTIONARY_VALUES_COMPRESSION_METADATA_KEY = 'lance-encoding:dict-values-compression';
@@ -7680,6 +7700,15 @@ function fieldMetadataText(field: LanceFieldDescriptor, key: string): string | u
   } catch {
     throw new LanceError('INVALID_ARGUMENT', `Field metadata ${key} must be valid UTF-8`);
   }
+}
+
+function planarUsesCurrentCodecs(field: LanceFieldDescriptor): boolean {
+  const mode = fieldMetadataText(field, PLANAR_CODECS_METADATA_KEY) ?? 'pylance-15';
+  if (mode !== 'pylance-15' && mode !== 'current') {
+    throw new LanceError('INVALID_ARGUMENT',
+      `Field metadata ${PLANAR_CODECS_METADATA_KEY} must be pylance-15 or current`);
+  }
+  return mode === 'current';
 }
 
 function lanceDictionarySettings(field: LanceFieldDescriptor): LanceDictionarySettings {
@@ -8432,7 +8461,8 @@ function makePlanarChunkedIntegerBitpackingPage(
   values: readonly (Uint8Array | null)[],
   sparseStructure?: Uint8Array,
 ): ReturnType<typeof makeConstantPage> | undefined {
-  if (values.length === 0 || !isPlanarIntegerBitpackingType(field.logicalType)) return undefined;
+  if (!planarUsesCurrentCodecs(field) || values.length === 0 ||
+      !isPlanarIntegerBitpackingType(field.logicalType)) return undefined;
   const widthBits = primitiveBitWidth(field.logicalType);
   if (![8, 16, 32, 64].includes(widthBits)) return undefined;
   const typedWidth = widthBits as 8 | 16 | 32 | 64;
@@ -8514,90 +8544,6 @@ function makePlanarChunkedIntegerBitpackingPage(
   };
 }
 
-function makePlanarChunkedMonotonicDeltaDictionaryCandidates(
-  values: readonly bigint[],
-  widthBits: 32 | 64,
-): Array<{ readonly compression: Uint8Array; readonly buffer: Uint8Array }> {
-  if (values.length < 2) return [];
-  for (let index = 1; index < values.length; index += 1) {
-    if (values[index]! < values[index - 1]!) return [];
-  }
-
-  const widthBytes = widthBits / 8;
-  const deltas = values.slice(1).map((value, index) => value - values[index]!);
-  const deltaValues = deltas.map((delta) => {
-    const bytes = new Uint8Array(widthBytes);
-    writePlanarLittleEndianWord(bytes, 0, widthBytes, delta);
-    return bytes;
-  });
-  const childCandidates: Array<{ readonly compression: Uint8Array; readonly buffer: Uint8Array }> = [
-    {
-      compression: encodeProtoBytes(1, encodeProtoUint(1, BigInt(widthBits))),
-      buffer: concatBytes(deltaValues),
-    },
-  ];
-
-  if (deltas.every((delta) => delta === deltas[0])) {
-    const scalar = new Uint8Array(widthBytes);
-    writePlanarLittleEndianWord(scalar, 0, widthBytes, deltas[0]!);
-    childCandidates.push({
-      compression: encodeProtoBytes(3, encodeProtoBytes(1, scalar)),
-      buffer: new Uint8Array(0),
-    });
-  }
-
-  if (deltas.length >= 2) {
-    const start = deltas[0]!;
-    const step = deltas[1]! - start;
-    const maxValue = (1n << BigInt(widthBits)) - 1n;
-    if (start > 0n && step > 0n &&
-        deltas.every((delta, index) => delta === start + step * BigInt(index)) &&
-        start + step * BigInt(deltas.length - 1) <= maxValue) {
-      const range = concatBytes([
-        encodeProtoUint(1, BigInt(widthBits)),
-        encodeProtoUint(2, start),
-        encodeProtoUint(3, step),
-      ]);
-      childCandidates.push({
-        compression: encodeProtoBytes(14, range),
-        buffer: new Uint8Array(0),
-      });
-    }
-  }
-
-  const packedBits = planarChunkedPackedBitWidth(deltaValues, widthBits);
-  if (packedBits !== undefined && packedBits > 0 && packedBits < widthBits) {
-    childCandidates.push({
-      compression: encodeProtoBytes(5, encodeProtoUint(1, BigInt(widthBits))),
-      buffer: encodePlanarDictionaryInlineBitpackingBuffer(deltaValues, widthBits, packedBits),
-    });
-    const outOfLine = concatBytes([
-      encodeProtoUint(1, BigInt(widthBits)),
-      encodeProtoBytes(3, encodeProtoBytes(1, encodeProtoUint(1, BigInt(packedBits)))),
-    ]);
-    childCandidates.push({
-      compression: encodeProtoBytes(4, outOfLine),
-      buffer: encodePlanarChunkedOutOfLineBuffer(
-        concatBytes(deltaValues),
-        deltaValues.length,
-        widthBits,
-        packedBits,
-      ),
-    });
-  }
-
-  return childCandidates.map((child) => ({
-    compression: encodeProtoBytes(15, concatBytes([
-      encodeProtoUint(1, BigInt(widthBits)),
-      encodeProtoUint(2, values[0]!),
-      encodeProtoBytes(3, child.compression),
-    ])),
-    buffer: child.buffer,
-  }));
-}
-
-
-
 interface PlanarVariableDictionaryOffsetCandidate {
   readonly compression: Uint8Array;
   readonly buffer: Uint8Array;
@@ -8607,105 +8553,21 @@ function makePlanarVariableDictionaryOffsetCandidates(
   values: readonly Uint8Array[],
   offsetBits: 32 | 64,
 ): PlanarVariableDictionaryOffsetCandidate[] {
-  const offsetWidth = offsetBits / 8;
-  const maxOffset = offsetBits === 32 ? 0x7fff_ffffn : 0x7fff_ffff_ffff_ffffn;
-  const offsets = [0n];
-  let totalBytes = 0n;
-  for (const value of values) {
-    totalBytes += BigInt(value.byteLength);
-    if (totalBytes > maxOffset) return [];
-    offsets.push(totalBytes);
+  const width = offsetBits / 8;
+  const byteLength = (values.length + 1) * width;
+  if (!Number.isSafeInteger(byteLength) || byteLength > 0xffff_ffff) return [];
+  const offsets = new Uint8Array(byteLength);
+  const view = new DataView(offsets.buffer);
+  const maxOffset = offsetBits === 32 ? 0x7fff_ffff : Number.MAX_SAFE_INTEGER;
+  let offset = 0;
+  for (let index = 0; index < values.length; index += 1) {
+    offset += values[index]!.byteLength;
+    if (!Number.isSafeInteger(offset) || offset > maxOffset) return [];
+    if (offsetBits === 32) view.setUint32((index + 1) * width, offset, true);
+    else view.setBigUint64((index + 1) * width, BigInt(offset), true);
   }
-
-  const offsetValues = offsets.map((value) => {
-    const bytes = new Uint8Array(offsetWidth);
-    writePlanarLittleEndianWord(bytes, 0, offsetWidth, value);
-    return bytes;
-  });
-  const flatBytes = concatBytes(offsetValues);
-  const candidates: PlanarVariableDictionaryOffsetCandidate[] = [{
-    compression: encodeProtoBytes(1, encodeProtoUint(1, BigInt(offsetBits))),
-    buffer: flatBytes,
-  }];
-
-  if (offsets.every((value) => value === offsets[0])) {
-    candidates.push({
-      compression: encodeProtoBytes(3, encodeProtoBytes(1, offsetValues[0]!)),
-      buffer: new Uint8Array(0),
-    });
-  }
-
-  if (offsets.length >= 2) {
-    const start = offsets[0]!;
-    const step = offsets[1]! - start;
-    if (step > 0n && offsets.every((value, index) => value === start + step * BigInt(index))) {
-      candidates.push({
-        compression: encodeProtoBytes(14, concatBytes([
-          encodeProtoUint(1, BigInt(offsetBits)),
-          encodeProtoUint(2, start),
-          encodeProtoUint(3, step),
-        ])),
-        buffer: new Uint8Array(0),
-      });
-    }
-    candidates.push(...makePlanarChunkedMonotonicDeltaDictionaryCandidates(offsets, offsetBits));
-  }
-
-  const packedBits = planarChunkedPackedBitWidth(offsetValues, offsetBits);
-  if (packedBits !== undefined && packedBits > 0 && packedBits < offsetBits) {
-    candidates.push({
-      compression: encodeProtoBytes(5, encodeProtoUint(1, BigInt(offsetBits))),
-      buffer: encodePlanarDictionaryInlineBitpackingBuffer(offsetValues, offsetBits, packedBits),
-    });
-    candidates.push({
-      compression: encodeProtoBytes(4, concatBytes([
-        encodeProtoUint(1, BigInt(offsetBits)),
-        encodeProtoBytes(3, encodeProtoBytes(1, encodeProtoUint(1, BigInt(packedBits)))),
-      ])),
-      buffer: encodePlanarChunkedOutOfLineBuffer(
-        flatBytes,
-        offsetValues.length,
-        offsetBits,
-        packedBits,
-      ),
-    });
-  }
-
-  const runValues: bigint[] = [];
-  const runLengths: number[] = [];
-  for (const value of offsets) {
-    if (runValues.at(-1) === value) {
-      runLengths[runLengths.length - 1]! += 1;
-    } else {
-      runValues.push(value);
-      runLengths.push(1);
-    }
-  }
-  if (runValues.length < offsets.length) {
-    const runValueBytes = concatBytes(runValues.map((value) => {
-      const bytes = new Uint8Array(offsetWidth);
-      writePlanarLittleEndianWord(bytes, 0, offsetWidth, value);
-      return bytes;
-    }));
-    const runLengthBytes = new Uint8Array(runLengths.length * 4);
-    const runLengthView = new DataView(runLengthBytes.buffer);
-    runLengths.forEach((length, index) => runLengthView.setUint32(index * 4, length, true));
-    const valuesEncoding = encodeProtoBytes(1, encodeProtoUint(1, BigInt(offsetBits)));
-    const lengthsEncoding = encodeProtoBytes(1, encodeProtoUint(1, 32n));
-    const payload = new Uint8Array(8 + runValueBytes.byteLength + runLengthBytes.byteLength);
-    new DataView(payload.buffer).setBigUint64(0, BigInt(runValueBytes.byteLength), true);
-    payload.set(runValueBytes, 8);
-    payload.set(runLengthBytes, 8 + runValueBytes.byteLength);
-    candidates.push({
-      compression: encodeProtoBytes(8, concatBytes([
-        encodeProtoBytes(1, valuesEncoding),
-        encodeProtoBytes(2, lengthsEncoding),
-      ])),
-      buffer: payload,
-    });
-  }
-
-  return candidates;
+  // Dictionary values are buffer-backed and require flat offsets.
+  return [{ compression: encodeProtoBytes(1, encodeProtoUint(1, BigInt(offsetBits))), buffer: offsets }];
 }
 
 function makePlanarVariableDictionaryBuffer(
@@ -8794,23 +8656,13 @@ function makePlanarChunkedDictionaryItemCandidates(
   const dictionaryCandidates: PlanarDictionaryItemCandidate[] = [];
   if (isVariableWidthType(field.logicalType)) {
     const offsetBits = variableOffsetBits(field.logicalType);
-    const addVariableCandidates = (values: readonly Uint8Array[], fsst?: FsstEncoder): void => {
-      for (const offsets of makePlanarVariableDictionaryOffsetCandidates(values, offsetBits)) {
-        const dictionaryBuffer = makePlanarVariableDictionaryBuffer(values, offsetBits, offsets.buffer);
-        if (dictionaryBuffer === undefined) continue;
-        const variable = encodeProtoBytes(1, offsets.compression);
-        dictionaryCandidates.push({
-          compression: fsst === undefined
-            ? encodeProtoBytes(2, variable)
-            : fsstCompressiveEncoding(fsst, encodeProtoBytes(2, variable)),
-          buffer: dictionaryBuffer,
-        });
-      }
-    };
-    addVariableCandidates(dictionaryValues);
-    const fsst = createFsstEncoder(dictionaryValues);
-    if (fsst !== undefined) {
-      addVariableCandidates(dictionaryValues.map((value) => fsst.encode(value)), fsst);
+    for (const offsets of makePlanarVariableDictionaryOffsetCandidates(dictionaryValues, offsetBits)) {
+      const dictionaryBuffer = makePlanarVariableDictionaryBuffer(dictionaryValues, offsetBits, offsets.buffer);
+      if (dictionaryBuffer === undefined) continue;
+      dictionaryCandidates.push({
+        compression: encodeProtoBytes(2, encodeProtoBytes(1, offsets.compression)),
+        buffer: dictionaryBuffer,
+      });
     }
     if (dictionaryValues.length === 1) {
       dictionaryCandidates.push({
@@ -8833,32 +8685,6 @@ function makePlanarChunkedDictionaryItemCandidates(
       compression: encodeProtoBytes(3, encodeProtoBytes(1, dictionaryValues[0]!)),
       buffer: new Uint8Array(0),
     });
-  }
-
-  if (valueBits === 32 || valueBits === 64) {
-    const unsignedValues = dictionaryValues.map((value) =>
-      planarDictionaryUnsignedWord(value, valueBits));
-
-    if (dictionaryValues.length >= 2) {
-      const start = unsignedValues[0]!;
-      const step = unsignedValues[1]! - start;
-      if (step > 0n && unsignedValues.every((value, index) => value === start + step * BigInt(index))) {
-        const range = concatBytes([
-          encodeProtoUint(1, BigInt(valueBits)),
-          encodeProtoUint(2, start),
-          encodeProtoUint(3, step),
-        ]);
-        dictionaryCandidates.push({
-          compression: encodeProtoBytes(14, range),
-          buffer: new Uint8Array(0),
-          generalCompressionAllowed: false,
-        });
-      }
-      dictionaryCandidates.push(...makePlanarChunkedMonotonicDeltaDictionaryCandidates(
-        unsignedValues,
-        valueBits,
-      ).map((candidate) => ({ ...candidate, generalCompressionAllowed: false })));
-    }
   }
 
   if ((valueBits === 16 || valueBits === 32 || valueBits === 64) &&
@@ -9120,7 +8946,6 @@ function choosePlanarPage(
 function makePlanarFlatColumnPages(
   field: LanceFieldDescriptor,
   values: readonly LancePrimitiveValue[],
-  version: LanceFileVersion,
   compressionEncoders?: LanceCompressionEncoders,
 ): LanceColumnWriteInputShape {
   if (values.length === 0) return { pages: [] };
@@ -9190,29 +9015,6 @@ function makePlanarFlatColumnPages(
   const fsst = variable
     ? createFsstEncoder(encoded.filter((value): value is Uint8Array => value !== null))
     : undefined;
-  const chooseVariableMiniBlockCandidates = (
-    selected: ReturnType<typeof makeConstantPage>,
-  ): ReturnType<typeof makeConstantPage> => {
-    if (!variable || version.major !== 2 || version.minor < 3) return selected;
-    const candidates = [
-      encodeVariableMiniBlockPage(encoded, field.logicalType, version),
-      encodeVariableDictionaryMiniBlockPage(encoded, field, version, compressionEncoders),
-      fsst === undefined
-        ? undefined
-        : encodeVariableMiniBlockPage(encoded, field.logicalType, version, undefined, undefined, fsst),
-    ];
-    for (const candidate of candidates) {
-      if (candidate === undefined) continue;
-      selected = choosePlanarPage(selected, {
-        numRows: rows,
-        priority: 0n,
-        typeUrl: PAGE_LAYOUT_TYPE,
-        encoding: candidate.encoding,
-        buffers: candidate.buffers,
-      });
-    }
-    return selected;
-  };
   let sparseCandidate: ReturnType<typeof makeConstantPage> | undefined;
   let denseChunkedCandidate: ReturnType<typeof makeConstantPage> | undefined;
   const bestChunkedCandidate = (): ReturnType<typeof makeConstantPage> => {
@@ -9346,13 +9148,13 @@ function makePlanarFlatColumnPages(
       true,
     );
     return {
-      pages: [chooseVariableMiniBlockCandidates({
+      pages: [{
         numRows: rows,
         priority: 0n,
         typeUrl: PLANAR_LAYOUT_TYPE,
         encoding: concatBytes([encodeProtoBytes(1, structure), encodeProtoBytes(2, valuePlane)]),
         buffers: [controls],
-      })],
+      }],
     };
   }
 
@@ -9423,7 +9225,9 @@ function makePlanarFlatColumnPages(
         buffers: [generalData, generalIndex],
       });
     }
-    const fixedLength = planarFixedLengthVariableByteLength(field.logicalType, nonNullEncoded);
+    const fixedLength = planarUsesCurrentCodecs(field)
+      ? planarFixedLengthVariableByteLength(field.logicalType, nonNullEncoded)
+      : undefined;
     if (fixedLength !== undefined) {
       const controlWordBytes = hasNull ? 1 : 0;
       const rowStride = controlWordBytes + fixedLength;
@@ -9486,7 +9290,7 @@ function makePlanarFlatColumnPages(
     if (sparseCandidate !== undefined) {
       selected = choosePlanarPage(selected, sparseCandidate);
     }
-    return { pages: [chooseVariableMiniBlockCandidates(selected)] };
+    return { pages: [selected] };
   }
 
   const bitsPerValue = field.logicalType === 'bool' ? 8 : primitiveBitWidth(field.logicalType);
@@ -10251,6 +10055,7 @@ function planarPackedStructFixedSizeListCodecCandidates(
 
   const flatLeaf = encodeProtoBytes(1, encodeProtoUint(1, BigInt(scalarBits)));
   addCandidate('flat', flatLeaf, (bytes) => bytes);
+  if (!planarUsesCurrentCodecs(field)) return candidates;
 
   const validScalars = normalized.values
     .filter((value): value is Exclude<LancePrimitiveValue, null> => value !== null)
@@ -10303,7 +10108,8 @@ function planarPackedStructFixedSizeListCodecCandidates(
 
   if (scalarBits === 16 || scalarBits === 32 || scalarBits === 64) {
     const width = scalarBits as 16 | 32 | 64;
-    const shifted = planarTensorShiftedBitpackingParameters(scalarBytes, scalarBits);
+    const shifted = planarUsesCurrentCodecs(field)
+      ? planarTensorShiftedBitpackingParameters(scalarBytes, scalarBits) : undefined;
     if (shifted !== undefined) {
       addCandidate(
         `shifted-bitpacking:${shifted.packedBits}:${shifted.trailingZeroBits}`,
@@ -10967,7 +10773,7 @@ function makeSparsePlanarPrimitivePage(
   const allEqual = !variable && valuesEqual && validValues[0]!.byteLength <= 32;
   const repeatedVariableScalar = variable && valuesEqual &&
     planarVariableConstantFits(field.logicalType, validValues.length, validValues[0]!);
-  const fixedLength = variable && !repeatedVariableScalar
+  const fixedLength = variable && !repeatedVariableScalar && planarUsesCurrentCodecs(field)
     ? planarFixedLengthVariableByteLength(field.logicalType, validValues)
     : undefined;
   const indexedDictionary: Uint8Array[] = [];
@@ -12272,7 +12078,8 @@ function makePlanarFixedSizeListDictionaryPage(
       dictionaryRows.map((row) => row.leafValues),
       widthBits,
     );
-    const shifted = planarTensorShiftedBitpackingParameters(scalarValues, widthBits);
+    const shifted = planarUsesCurrentCodecs(field)
+      ? planarTensorShiftedBitpackingParameters(scalarValues, widthBits) : undefined;
     if (shifted !== undefined) {
       const shiftedLeaf = encodeProtoBytes(20, concatBytes([
         encodeProtoUint(1, BigInt(widthBits)),
@@ -12675,6 +12482,7 @@ function makePlanarFixedSizeListPage(
     return selected;
   }
 
+  const useCurrentCodecs = planarUsesCurrentCodecs(field);
   const mode = planarAxisDeltaMode(field);
   const generalCompression = planarGeneralCompressionSettings(field);
   const shouldConsiderAxisDelta = mode.kind === 'on' ||
@@ -12776,6 +12584,7 @@ function makePlanarFixedSizeListPage(
       }
     };
     considerChildValidityCodec(flatRows, flatLeaf);
+    if (!useCurrentCodecs) return best;
 
     let constantValue: Uint8Array | undefined;
     let hasValidLeaf = false;
@@ -12842,7 +12651,8 @@ function makePlanarFixedSizeListPage(
         encodedRows.map((row) => row.leafValues),
         widthBits,
       );
-      const shifted = planarTensorShiftedBitpackingParameters(scalarValues, widthBits);
+      const shifted = planarUsesCurrentCodecs(field)
+        ? planarTensorShiftedBitpackingParameters(scalarValues, widthBits) : undefined;
       if (shifted !== undefined) {
         const shiftedLeaf = encodeProtoBytes(20, concatBytes([
           encodeProtoUint(1, BigInt(widthBits)),
@@ -13001,6 +12811,7 @@ function makePlanarFixedSizeListPage(
 
   const flatLeaf = encodeProtoBytes(1, encodeProtoUint(1, BigInt(scalarBits)));
   consider(flattenedRows, flatLeaf);
+  if (!useCurrentCodecs) return best;
 
   for (const candidate of planarTensorRleCandidates(flattenedRows, scalarBits)) {
     consider(candidate.frames, candidate.leafEncoding);
@@ -13050,7 +12861,8 @@ function makePlanarFixedSizeListPage(
       consider(inlineRows, inlineLeaf, true, false);
     }
 
-    const shifted = planarTensorShiftedBitpackingParameters(scalarValues, widthBits);
+    const shifted = planarUsesCurrentCodecs(field)
+      ? planarTensorShiftedBitpackingParameters(scalarValues, widthBits) : undefined;
     if (shifted !== undefined) {
       const shiftedWidth = widthBits as 16 | 32 | 64;
       const shiftedRows = flattenedRows.map((value) => encodePlanarTensorShiftedBitpackedRow(
@@ -13577,7 +13389,8 @@ function makePlanarDenseNestedPage(
       fixedSizeListRows.map((row) => row.leafValues),
       widthBits,
     );
-    const shifted = planarTensorShiftedBitpackingParameters(scalarValues, widthBits);
+    const shifted = planarUsesCurrentCodecs(leafField)
+      ? planarTensorShiftedBitpackingParameters(scalarValues, widthBits) : undefined;
     if (shifted !== undefined) {
       const shiftedLeaf = encodeProtoBytes(20, concatBytes([
         encodeProtoUint(1, BigInt(widthBits)),
@@ -15179,7 +14992,7 @@ function makeFlatColumnPages(
   version: LanceFileVersion,
   compressionEncoders?: LanceCompressionEncoders,
 ): LanceColumnWriteInputShape {
-  if (version.minor === 3) return makePlanarFlatColumnPages(field, values, version, compressionEncoders);
+  if (version.minor === 3) return makePlanarFlatColumnPages(field, values, compressionEncoders);
   if (values.length === 0) return { pages: [] };
   if (isNullType(field.logicalType)) {
     if (values.some((value) => value !== null)) {
@@ -16103,7 +15916,7 @@ function preparePrimitiveLanceFileInput(input: WritePrimitiveLanceFileInput): Wr
               );
               listStructValues.get(path.field.id)!.push(extracted.value);
               for (let layer = 0; layer < extracted.validityLayers.length; layer += 1) {
-                listStructValidities.get(path.field.id)![layer]!.push(...extracted.validityLayers[layer]!);
+                appendValues(listStructValidities.get(path.field.id)![layer]!, extracted.validityLayers[layer]!);
               }
             }
           } else if (root.mapFields.valueListFields === undefined) {

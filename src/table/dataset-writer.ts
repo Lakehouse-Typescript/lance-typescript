@@ -32,6 +32,7 @@ import {
   type Vector as ArrowVector,
 } from 'apache-arrow';
 import { LanceError } from '../errors.js';
+import { uuidV4 } from '../uuid.js';
 import { lanceLogicalTypeUsesDecimal32Or64, parseLanceDecimalType } from '../file/decimal.js';
 import { encodeLanceJsonText } from './jsonb.js';
 import type {
@@ -145,6 +146,23 @@ function bfloat16BytesToNumber(value: Uint8Array): number {
   return view.getFloat32(0, true);
 }
 
+function indexVector(value: unknown, itemType: string, dimension: number): readonly number[] | null | undefined {
+  if (value === null) return null;
+  if (!Array.isArray(value) || value.length !== dimension) return undefined;
+  if (itemType === 'lance.bfloat16') {
+    const vector: number[] = [];
+    for (const item of value) {
+      if (!(item instanceof Uint8Array)) return undefined;
+      const number = bfloat16BytesToNumber(item);
+      if (!Number.isFinite(number)) return undefined;
+      vector.push(number);
+    }
+    return vector;
+  }
+  for (const item of value) if (typeof item !== 'number' || !Number.isFinite(item)) return undefined;
+  return value as readonly number[];
+}
+
 function fileVersionReadOptions(options: {
   readonly fileVersion?: LanceFileVersion;
   readonly enableUnstableFileVersion23?: boolean;
@@ -252,6 +270,17 @@ async function manifestBytesMatch(
   }
 }
 
+function isMissingManifest(error: unknown, depth = 0): boolean {
+  if (error instanceof LanceError && error.lanceCode === 'NOT_FOUND') return true;
+  if (typeof error !== 'object' || error === null) return false;
+  const failure = error as { readonly code?: unknown; readonly name?: unknown; readonly status?: unknown;
+    readonly statusCode?: unknown; readonly cause?: unknown };
+  return failure.code === 'ENOENT' || failure.code === 'NoSuchKey' || failure.code === 'NotFound' ||
+    failure.name === 'NoSuchKey' || failure.name === 'NotFound' ||
+    failure.status === 404 || failure.statusCode === 404 ||
+    (depth < 4 && failure.cause !== undefined && isMissingManifest(failure.cause, depth + 1));
+}
+
 async function writeManifestAtPath(
   storage: LanceWritableStorage,
   path: string,
@@ -274,7 +303,24 @@ async function publishLanceManifest(
   const canonicalPath = formatLanceManifestPath(version, naming);
   const externalManifestStore = options.externalManifestStore;
   if (externalManifestStore === undefined) {
-    return storage.writeIfAbsent(canonicalPath, manifestBytes);
+    try {
+      if (await storage.writeIfAbsent(canonicalPath, manifestBytes)) return true;
+    } catch (error) {
+      // A cloud write can succeed before its response is lost. Only acknowledge
+      // the commit when the stored manifest is exactly the one we published.
+      try {
+        if (await manifestBytesMatch(storage, canonicalPath, manifestBytes)) return true;
+      } catch {
+        // Preserve the original write error when the outcome cannot be verified.
+      }
+      throw error;
+    }
+    try {
+      return await manifestBytesMatch(storage, canonicalPath, manifestBytes);
+    } catch (error) {
+      if (isMissingManifest(error)) return false;
+      throw error;
+    }
   }
 
   const branchPrefix = options.branch === undefined || options.branch === 'main'
@@ -382,7 +428,7 @@ function arrowPrimitiveType(type: ArrowDataType): string {
     if (type.unit === DateUnit.MILLISECOND) return 'date64:ms';
   }
   if (type instanceof Time) return `time${type.bitWidth}:${arrowTimeUnit(type.unit)}`;
-  if (type instanceof Timestamp) return `timestamp:${arrowTimeUnit(type.unit)}${type.timezone ? `:${type.timezone}` : ''}`;
+  if (type instanceof Timestamp) return `timestamp:${arrowTimeUnit(type.unit)}:${type.timezone || '-'}`;
   if (type instanceof Duration) return `duration:${arrowTimeUnit(type.unit)}`;
   if (type instanceof Decimal) {
     const logicalType = `decimal:${type.bitWidth}:${type.precision}:${type.scale}`;
@@ -790,6 +836,29 @@ function readArrowVector(
   type: ArrowDataType,
   metadata?: ReadonlyMap<string, string> | null,
 ): LanceWritableColumnValue[] {
+  if (type instanceof Dictionary) {
+    const values: LanceWritableColumnValue[] = [];
+    for (const chunk of vector.data) {
+      if (chunk.dictionary === undefined) {
+        throw new LanceError('INVALID_ARGUMENT', 'Arrow dictionary storage is missing its values');
+      }
+      const dictionary = readArrowVector(chunk.dictionary, type.dictionary, metadata);
+      for (let index = 0; index < chunk.length; index += 1) {
+        if (!chunk.getValid(index)) {
+          values.push(null);
+          continue;
+        }
+        const key = chunk.values[index];
+        const position = typeof key === 'bigint' ? Number(key) : key;
+        if (typeof position !== 'number' || !Number.isSafeInteger(position) || position < 0 ||
+            position >= dictionary.length) {
+          throw new LanceError('INVALID_ARGUMENT', 'Arrow dictionary index is outside its values');
+        }
+        values.push(dictionary[position]!);
+      }
+    }
+    return values;
+  }
   if (metadata?.get('ARROW:extension:name') === 'arrow.json') {
     if (!(type instanceof Utf8) && !(type instanceof Utf8View) && !(type instanceof LargeUtf8)) {
       throw new LanceError('INVALID_ARGUMENT', 'Arrow JSON text fields require Utf8, Utf8View, or LargeUtf8 values');
@@ -802,9 +871,6 @@ function readArrowVector(
       else throw new LanceError('INVALID_ARGUMENT', 'Arrow JSON storage contains a non-text value');
     }
     return values;
-  }
-  if (type instanceof Dictionary) {
-    return readArrowVector(vector, type.dictionary, metadata);
   }
   if (type instanceof Map_) {
     const entryField = type.children[0]!;
@@ -921,7 +987,9 @@ function readArrowTable(input: Table | RecordBatch): WritableArrowTable {
       }
       const vector = batch.getChildAt(columnIndex);
       if (vector === null) throw new LanceError('INVALID_ARGUMENT', `Arrow batch is missing column ${arrow.name}`);
-      values.push(...readArrowVector(vector, arrow.type, arrow.metadata));
+      for (const value of readArrowVector(vector, arrow.type, arrow.metadata)) {
+        values.push(value);
+      }
     }
     return { fieldId: descriptor.id, values };
   });
@@ -1898,21 +1966,6 @@ async function writePreparedBlobPayloads(
   return writtenPaths;
 }
 
-function uuidV4(): { readonly text: string; readonly bytes: Uint8Array } {
-  const provider = globalThis.crypto;
-  if (provider?.getRandomValues === undefined) {
-    throw new LanceError('UNSUPPORTED_FEATURE', 'A cryptographic random source is required to create a Lance dataset');
-  }
-  const bytes = provider.getRandomValues(new Uint8Array(16));
-  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
-  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('');
-  return {
-    text: `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`,
-    bytes,
-  };
-}
-
 function lanceDataFileName(uuidBytes: Uint8Array): string {
   const binaryPrefix = Array.from(uuidBytes.subarray(0, 3), (value) => value.toString(2).padStart(8, '0')).join('');
   const hexSuffix = Array.from(uuidBytes.subarray(3), (value) => value.toString(16).padStart(2, '0')).join('');
@@ -2643,12 +2696,14 @@ function assertArrowSchemaMatchesDescriptors(
       !byteMapsEqual(candidate.metadata, existingSchema.metadata)) {
     throw new LanceError('INVALID_ARGUMENT', 'Arrow schema must exactly match the Lance dataset schema');
   }
+  const canonicalTimestamp = (type: string): string =>
+    /^timestamp:(s|ms|us|ns)$/u.test(type) ? `${type}:-` : type;
   const mappedIds = new Map<number, number>();
   for (let index = 0; index < candidate.fields.length; index += 1) {
     const incoming = candidate.fields[index]!;
     const current = existing[index]!;
     const sameShape = incoming.name === current.name &&
-      incoming.logicalType === current.logicalType &&
+      canonicalTimestamp(incoming.logicalType) === canonicalTimestamp(current.logicalType) &&
       incoming.nullable === current.nullable &&
       incoming.kind === current.kind &&
       byteMapsEqual(incoming.metadata, current.metadata);
@@ -2718,11 +2773,16 @@ function alignArrowTableForAppend(table: WritableArrowTable, dataset: LanceDatas
       candidate.parentId === parentId && candidate.name === field.name);
     ids.set(field.id, matching?.id ?? nextId++);
   }
-  const fields = table.schema.fields.map((field): LanceFieldDescriptor => ({
-    ...field,
-    id: ids.get(field.id)!,
-    parentId: field.parentId === -1 ? -1 : ids.get(field.parentId)!,
-  }));
+  const existingById = new Map(dataset.manifest.fields.map((field) => [field.id, field]));
+  const fields = table.schema.fields.map((field): LanceFieldDescriptor => {
+    const id = ids.get(field.id)!;
+    return {
+      ...field,
+      id,
+      parentId: field.parentId === -1 ? -1 : ids.get(field.parentId)!,
+      logicalType: existingById.get(id)?.logicalType ?? field.logicalType,
+    };
+  });
   return {
     ...table,
     schema: { ...table.schema, fields },
@@ -3874,42 +3934,8 @@ async function createLanceIvfIndex(
       throw new LanceError('INVALID_ARGUMENT', 'IVF_RQ PCA pre-transforms require the L2 metric');
     }
     const rows: LanceVectorIndexRow[] = [];
-    const pendingIndices: bigint[] = [];
-    const pendingAddresses: bigint[] = [];
-    let visibleStart = 0n;
-    const flushRows = async (): Promise<void> => {
-      if (pendingIndices.length === 0) return;
-      const batch = await current.take(
-        pendingIndices,
-        [fieldId],
-        options.signal === undefined ? {} : { signal: options.signal },
-      );
-      const vectorColumn = batch.getChildAt(0);
-      if (vectorColumn === null) {
-        throw new LanceError('INTERNAL_ERROR', 'Vector index row selection returned no vector column');
-      }
-      for (let rowIndex = 0; rowIndex < pendingIndices.length; rowIndex += 1) {
-        const row = vectorColumn.get(rowIndex) as ArrowVector<ArrowDataType> | null;
-        if (row === null) continue;
-        const vector: number[] = [];
-        let finite = true;
-        for (let coordinate = 0; coordinate < dimension; coordinate += 1) {
-          const rawValue = row.get(coordinate);
-          const value = itemType === 'lance.bfloat16' && rawValue instanceof Uint8Array
-            ? bfloat16BytesToNumber(rawValue)
-            : rawValue;
-          if (typeof value !== 'number' || !Number.isFinite(value)) {
-            finite = false;
-            break;
-          }
-          vector.push(value);
-        }
-        if (finite) rows.push({ rowAddress: pendingAddresses[rowIndex]!, vector });
-      }
-      pendingIndices.length = 0;
-      pendingAddresses.length = 0;
-    };
-
+    let nullVectors = 0;
+    let invalidVectors = 0;
     for (const fragment of current.manifest.fragments) {
       options.signal?.throwIfAborted();
       if (fragment.id > 0xffff_ffffn || fragment.physicalRows > 0x1_0000_0000n) {
@@ -3919,19 +3945,24 @@ async function createLanceIvfIndex(
       if (deletion.cardinality > fragment.physicalRows) {
         throw new LanceError('CORRUPT_FILE', 'Fragment deletion count exceeds its physical row count');
       }
-      let visibleOffset = 0n;
-      for (let rowOffset = 0n; rowOffset < fragment.physicalRows; rowOffset += 1n) {
-        if (deletion.has(rowOffset)) continue;
-        pendingIndices.push(visibleStart + visibleOffset);
-        pendingAddresses.push((fragment.id << 32n) | rowOffset);
-        visibleOffset += 1n;
-        if (pendingIndices.length === 512) await flushRows();
+      let rowOffset = 0n;
+      const scanOptions = options.signal === undefined ? {} : { signal: options.signal };
+      for await (const value of current.scanFixedSizeListColumn(fieldId, scanOptions, [fragment])) {
+        while (rowOffset < fragment.physicalRows && deletion.has(rowOffset)) rowOffset += 1n;
+        if (rowOffset >= fragment.physicalRows) throw new LanceError('CORRUPT_FILE', 'Vector scan returned too many rows');
+        const vector = indexVector(value, itemType, dimension);
+        if (vector === null) nullVectors += 1;
+        else if (vector === undefined) invalidVectors += 1;
+        else rows.push({ rowAddress: (fragment.id << 32n) | rowOffset, vector });
+        rowOffset += 1n;
       }
-      visibleStart += fragment.physicalRows - deletion.cardinality;
+      while (rowOffset < fragment.physicalRows && deletion.has(rowOffset)) rowOffset += 1n;
+      if (rowOffset !== fragment.physicalRows) throw new LanceError('CORRUPT_FILE', 'Vector scan returned too few rows');
     }
-    await flushRows();
     if (rows.length === 0) {
-      throw new LanceError('INVALID_ARGUMENT', `${indexTypeLabel} requires at least one finite non-null vector`);
+      throw new LanceError('INVALID_ARGUMENT',
+        `${indexTypeLabel} requires at least one finite non-null vector in field ${field.id} ` +
+        `(dimension ${dimension}, ${nullVectors} null, ${invalidVectors} invalid)`);
     }
     if (rq?.pca !== undefined) normalizeLancePcaParams(rq.pca, dimension, rows.length);
 
@@ -5231,40 +5262,6 @@ async function rebuildVectorIndexForRewrite(
     })
     : undefined;
   const rows: LanceVectorIndexRow[] = [];
-  const pendingIndices: bigint[] = [];
-  const pendingAddresses: bigint[] = [];
-  let visibleStart = 0n;
-  const flushRows = async (): Promise<void> => {
-    if (pendingIndices.length === 0) return;
-    const batch = await dataset.take(pendingIndices, [field.id], options.signal === undefined
-      ? {}
-      : { signal: options.signal });
-    const vectorColumn = batch.getChildAt(0);
-    if (vectorColumn === null) {
-      throw new LanceError('INTERNAL_ERROR', 'Vector index row selection returned no vector column');
-    }
-    for (let rowIndex = 0; rowIndex < pendingIndices.length; rowIndex += 1) {
-      const row = vectorColumn.get(rowIndex) as ArrowVector<ArrowDataType> | null;
-      if (row === null) continue;
-      const vector: number[] = [];
-      let finite = true;
-      for (let coordinate = 0; coordinate < dimension; coordinate += 1) {
-        const rawValue = row.get(coordinate);
-        const value = itemType === 'lance.bfloat16' && rawValue instanceof Uint8Array
-          ? bfloat16BytesToNumber(rawValue)
-          : rawValue;
-        if (typeof value !== 'number' || !Number.isFinite(value)) {
-          finite = false;
-          break;
-        }
-        vector.push(value);
-      }
-      if (finite) rows.push({ rowAddress: pendingAddresses[rowIndex]!, vector });
-    }
-    pendingIndices.length = 0;
-    pendingAddresses.length = 0;
-  };
-
   for (const fragment of dataset.manifest.fragments) {
     options.signal?.throwIfAborted();
     if (fragment.id > 0xffff_ffffn || fragment.physicalRows > 0x1_0000_0000n) {
@@ -5274,17 +5271,18 @@ async function rebuildVectorIndexForRewrite(
     if (deletion.cardinality > fragment.physicalRows) {
       throw new LanceError('CORRUPT_FILE', 'Fragment deletion count exceeds its physical row count');
     }
-    let visibleOffset = 0n;
-    for (let rowOffset = 0n; rowOffset < fragment.physicalRows; rowOffset += 1n) {
-      if (deletion.has(rowOffset)) continue;
-      pendingIndices.push(visibleStart + visibleOffset);
-      pendingAddresses.push((fragment.id << 32n) | rowOffset);
-      visibleOffset += 1n;
-      if (pendingIndices.length === 512) await flushRows();
+    let rowOffset = 0n;
+    const scanOptions = options.signal === undefined ? {} : { signal: options.signal };
+    for await (const value of dataset.scanFixedSizeListColumn(field.id, scanOptions, [fragment])) {
+      while (rowOffset < fragment.physicalRows && deletion.has(rowOffset)) rowOffset += 1n;
+      if (rowOffset >= fragment.physicalRows) throw new LanceError('CORRUPT_FILE', 'Vector scan returned too many rows');
+      const vector = indexVector(value, itemType, dimension);
+      if (vector != null) rows.push({ rowAddress: (fragment.id << 32n) | rowOffset, vector });
+      rowOffset += 1n;
     }
-    visibleStart += fragment.physicalRows - deletion.cardinality;
+    while (rowOffset < fragment.physicalRows && deletion.has(rowOffset)) rowOffset += 1n;
+    if (rowOffset !== fragment.physicalRows) throw new LanceError('CORRUPT_FILE', 'Vector scan returned too few rows');
   }
-  await flushRows();
   if (rows.length === 0) return undefined;
 
   const numPartitions = Math.max(1, Math.min(4096, Math.floor(rows.length / config.targetPartitionSize)));
@@ -7417,8 +7415,8 @@ export async function compactLanceDataset(
       readonly newFragments: readonly LanceManifestFragment[];
     }[] = [];
     let nextId = firstFragmentId;
-    const sourceSpans = current.manifest.fragments.map((_fragment, manifestIndex) =>
-      spans.find((span) => span.manifestIndex === manifestIndex));
+    const sourceSpans = new Array<LanceCompactionFragmentSpan | undefined>(current.manifest.fragments.length);
+    for (const span of spans) sourceSpans[span.manifestIndex] = span;
     let sourceSpanIndex = 0;
     for (const plan of plans) {
       options.signal?.throwIfAborted();

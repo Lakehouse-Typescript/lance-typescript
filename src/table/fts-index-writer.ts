@@ -89,7 +89,7 @@ function encodeIndexDetails(
     : undefined;
   const fields = [
     encodeProtoString(1, tokenizer.baseTokenizer),
-    encodeProtoString(2, tokenizer.language ?? 'English'),
+    encodeProtoString(2, JSON.stringify(tokenizer.language ?? 'English')),
     ...(withPosition ? [encodeProtoUint(3, 1n)] : []),
     ...(tokenizer.maxTokenLength === null || tokenizer.maxTokenLength === undefined
       ? []
