@@ -1999,6 +1999,10 @@ async function writePreparedBlobPayloads(
   return writtenPaths;
 }
 
+async function discardUnreferencedLanceFiles(storage: LanceWritableStorage, paths: readonly string[]): Promise<void> {
+  await Promise.allSettled(paths.map(async (path) => storage.deleteIfExists?.(path)));
+}
+
 function lanceDataFileName(uuidBytes: Uint8Array): string {
   const binaryPrefix = Array.from(uuidBytes.subarray(0, 3), (value) => value.toString(2).padStart(8, '0')).join('');
   const hexSuffix = Array.from(uuidBytes.subarray(3), (value) => value.toString(16).padStart(2, '0')).join('');
@@ -7149,91 +7153,103 @@ export async function appendLanceDataset(
   if (!writeResult.created) {
     throw new LanceError('IO_FAILURE', 'Generated Lance data file path already exists');
   }
-  await writePreparedBlobPayloads(storage, dataPath, prepared);
-  const dataFile = dataFileMetadata(
-    writeResult.fileSizeBytes,
-    lanceSchema,
-    dataPath,
-    version,
-    prepared.schema,
-    undefined,
-  );
-  let retries = 0;
-  const stableRowIds = (current.manifest.readerFeatureFlags & (1n << 1n)) !== 0n;
+  const stagedPaths = [`data/${dataPath}`];
+  let mayBePublished = false;
+  try {
+    for (const path of await writePreparedBlobPayloads(storage, dataPath, prepared)) stagedPaths.push(path);
+    const dataFile = dataFileMetadata(
+      writeResult.fileSizeBytes,
+      lanceSchema,
+      dataPath,
+      version,
+      prepared.schema,
+      undefined,
+    );
+    let retries = 0;
+    const stableRowIds = (current.manifest.readerFeatureFlags & (1n << 1n)) !== 0n;
 
-  while (true) {
-    assertArrowSchemaCompatibleForAppend(arrowTable.schema, current);
-    const fragmentId = nextFragmentId(current);
-    if (current.version >= MAX_ROW_ID) {
-      throw new LanceError('UNSUPPORTED_FEATURE', 'Lance dataset version space is exhausted');
-    }
-    const nextVersion = current.version + 1n;
-    const initialFragment: LanceManifestFragment = {
-      id: BigInt(fragmentId),
-      files: [dataFile],
-      physicalRows: BigInt(arrowTable.numRows),
-      overlays: [],
-      metadata: new Map(),
-    };
-    const firstRowId = current.manifest.nextRowId ?? 0n;
-    const nextRowId = firstRowId + initialFragment.physicalRows;
-    if (stableRowIds && nextRowId > MAX_ROW_ID) {
-      throw new LanceError('UNSUPPORTED_FEATURE', 'Stable Lance row ID space is exhausted');
-    }
-    const fragment = stableRowIds
-      ? assignNewRowLineage(initialFragment, firstRowId, nextVersion)
-      : initialFragment;
-    const transactionUuid = uuidV4().text;
-    const transactionFile = `${current.version}-${transactionUuid}.txn`;
-    const transaction = encodeAppendTransaction(current.version, transactionUuid, fragment);
-    if (!await writeVerifiedLanceFile(storage, `_transactions/${transactionFile}`, transaction)) {
-      throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
-    }
-    const fragmentTree = current.manifest.fragmentTreePresent
-      ? await updateFragmentTreeStateForCommit(
-        storage,
-        current.manifest.fragmentTree!,
-        current.manifest.fragments,
-        [...current.manifest.fragments, fragment],
-      )
-      : undefined;
-    const manifest: LanceManifest = {
-      ...current.manifest,
-      version: nextVersion,
-      fragments: fragmentTree === undefined ? [...current.manifest.fragments, fragment] : [],
-      ...(fragmentTree === undefined ? {} : { fragmentTree }),
-      maxFragmentId: fragmentId,
-      ...(stableRowIds ? { nextRowId } : {}),
-      transactionFile,
-      transactionSectionPosition: 0n,
-    };
-    const indexSection = await readIndexSectionBytes(storage, current);
-    const manifestBytes = writeLanceManifestFile(manifest, {
-      transactionFile,
-      inlineTransaction: transaction,
-      preserveExistingManifest: current.manifest,
-      ...(fragmentTree === undefined ? { appendedFragments: [fragment] } : {}),
-      ...(indexSection === undefined ? {} : { indexSection }),
-    });
-    const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
-    if (await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options)) {
-      return openPublishedLanceDataset(storage, openOptions, nextVersion);
-    }
+    while (true) {
+      assertArrowSchemaCompatibleForAppend(arrowTable.schema, current);
+      const fragmentId = nextFragmentId(current);
+      if (current.version >= MAX_ROW_ID) {
+        throw new LanceError('UNSUPPORTED_FEATURE', 'Lance dataset version space is exhausted');
+      }
+      const nextVersion = current.version + 1n;
+      const initialFragment: LanceManifestFragment = {
+        id: BigInt(fragmentId),
+        files: [dataFile],
+        physicalRows: BigInt(arrowTable.numRows),
+        overlays: [],
+        metadata: new Map(),
+      };
+      const firstRowId = current.manifest.nextRowId ?? 0n;
+      const nextRowId = firstRowId + initialFragment.physicalRows;
+      if (stableRowIds && nextRowId > MAX_ROW_ID) {
+        throw new LanceError('UNSUPPORTED_FEATURE', 'Stable Lance row ID space is exhausted');
+      }
+      const fragment = stableRowIds
+        ? assignNewRowLineage(initialFragment, firstRowId, nextVersion)
+        : initialFragment;
+      const transactionUuid = uuidV4().text;
+      const transactionFile = `${current.version}-${transactionUuid}.txn`;
+      const transaction = encodeAppendTransaction(current.version, transactionUuid, fragment);
+      if (!await writeVerifiedLanceFile(storage, `_transactions/${transactionFile}`, transaction)) {
+        throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
+      }
+      const transactionPath = `_transactions/${transactionFile}`;
+      stagedPaths.push(transactionPath);
+      const fragmentTree = current.manifest.fragmentTreePresent
+        ? await updateFragmentTreeStateForCommit(
+          storage,
+          current.manifest.fragmentTree!,
+          current.manifest.fragments,
+          [...current.manifest.fragments, fragment],
+        )
+        : undefined;
+      const manifest: LanceManifest = {
+        ...current.manifest,
+        version: nextVersion,
+        fragments: fragmentTree === undefined ? [...current.manifest.fragments, fragment] : [],
+        ...(fragmentTree === undefined ? {} : { fragmentTree }),
+        maxFragmentId: fragmentId,
+        ...(stableRowIds ? { nextRowId } : {}),
+        transactionFile,
+        transactionSectionPosition: 0n,
+      };
+      const indexSection = await readIndexSectionBytes(storage, current);
+      const manifestBytes = writeLanceManifestFile(manifest, {
+        transactionFile,
+        inlineTransaction: transaction,
+        preserveExistingManifest: current.manifest,
+        ...(fragmentTree === undefined ? { appendedFragments: [fragment] } : {}),
+        ...(indexSection === undefined ? {} : { indexSection }),
+      });
+      const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
+      mayBePublished = true;
+      if (await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options)) {
+        return openPublishedLanceDataset(storage, openOptions, nextVersion);
+      }
+      mayBePublished = false;
+      await discardUnreferencedLanceFiles(storage, [transactionPath]);
+      stagedPaths.pop();
 
-    const latest = await openWritableLanceDataset(storage, openOptions);
-    if (latest.version <= current.version) {
-      throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
+      const latest = await openWritableLanceDataset(storage, openOptions);
+      if (latest.version <= current.version) {
+        throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
+      }
+      requireUnchangedVersion(options.expectedVersion);
+      if (retries >= maxCommitRetries) {
+        throw new LanceError('CONFLICT', 'Append could not commit within the configured retry limit');
+      }
+      await assertAppendCompatibleCommits(storage, current.version, latest.version, openOptions);
+      assertRebaseSchemaUnchanged(originalManifest, latest.manifest);
+      current = latest;
+      const delay = Math.min(2 ** Math.min(retries, 6), 64) * (0.5 + Math.random());
+      await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      retries += 1;
     }
-    requireUnchangedVersion(options.expectedVersion);
-    if (retries >= maxCommitRetries) {
-      throw new LanceError('CONFLICT', 'Append could not commit within the configured retry limit');
-    }
-    await assertAppendCompatibleCommits(storage, current.version, latest.version, openOptions);
-    assertRebaseSchemaUnchanged(originalManifest, latest.manifest);
-    current = latest;
-    const delay = Math.min(2 ** Math.min(retries, 6), 64) * (0.5 + Math.random());
-    await new Promise<void>((resolve) => setTimeout(resolve, delay));
-    retries += 1;
+  } finally {
+    if (!mayBePublished) await discardUnreferencedLanceFiles(storage, stagedPaths);
   }
 }
 
@@ -7840,104 +7856,114 @@ export async function deleteLanceRows(
 
   let retries = 0;
   while (true) {
-    options.signal?.throwIfAborted();
-    const updatedFragments: {
-      readonly fragment: LanceManifestFragment;
-      readonly preserveFrom: LanceManifestFragment;
-    }[] = [];
-    for (const [fragmentId, requestedOffsets] of selectedOffsets) {
-      if (requestedOffsets.size === 0) continue;
+    const stagedPaths: string[] = [];
+    let mayBePublished = false;
+    try {
       options.signal?.throwIfAborted();
-      const fragment = current.manifest.fragments.find((candidate) => candidate.id === fragmentId);
-      if (!fragmentsMatchExceptDeletion(sourceFragments.get(fragmentId)!, fragment)) {
-        throw new LanceError('CONFLICT', 'Delete target fragment changed after row offsets were selected');
-      }
-      const existing = await current.getFragmentDeletionVector(
-        fragmentId,
-        options.signal === undefined ? {} : { signal: options.signal },
-      );
-      const mergedOffsets = new Set(existing.values());
-      for (const rowOffset of requestedOffsets) mergedOffsets.add(rowOffset);
-      if (BigInt(mergedOffsets.size) === existing.cardinality) continue;
+      const updatedFragments: {
+        readonly fragment: LanceManifestFragment;
+        readonly preserveFrom: LanceManifestFragment;
+      }[] = [];
+      for (const [fragmentId, requestedOffsets] of selectedOffsets) {
+        if (requestedOffsets.size === 0) continue;
+        options.signal?.throwIfAborted();
+        const fragment = current.manifest.fragments.find((candidate) => candidate.id === fragmentId);
+        if (!fragmentsMatchExceptDeletion(sourceFragments.get(fragmentId)!, fragment)) {
+          throw new LanceError('CONFLICT', 'Delete target fragment changed after row offsets were selected');
+        }
+        const existing = await current.getFragmentDeletionVector(
+          fragmentId,
+          options.signal === undefined ? {} : { signal: options.signal },
+        );
+        const mergedOffsets = new Set(existing.values());
+        for (const rowOffset of requestedOffsets) mergedOffsets.add(rowOffset);
+        if (BigInt(mergedOffsets.size) === existing.cardinality) continue;
 
-      const bitmap = writeLanceRoaringDeletionVector(mergedOffsets, DEFAULT_MAX_DELETION_FILE_BYTES);
-      const deletionUuid = uuidV4();
-      const deletionId = opaqueDeletionId(deletionUuid.bytes);
-      const deletionPath = '_deletions/' + fragmentId + '-' + current.version + '-' + deletionId + '.bin';
-      if (!await writeVerifiedLanceFile(storage, deletionPath, bitmap)) {
-        throw new LanceError('IO_FAILURE', 'Generated Lance deletion file path already exists');
+        const bitmap = writeLanceRoaringDeletionVector(mergedOffsets, DEFAULT_MAX_DELETION_FILE_BYTES);
+        const deletionUuid = uuidV4();
+        const deletionId = opaqueDeletionId(deletionUuid.bytes);
+        const deletionPath = '_deletions/' + fragmentId + '-' + current.version + '-' + deletionId + '.bin';
+        if (!await writeVerifiedLanceFile(storage, deletionPath, bitmap)) {
+          throw new LanceError('IO_FAILURE', 'Generated Lance deletion file path already exists');
+        }
+        stagedPaths.push(deletionPath);
+        const deletionFile: LanceManifestFragment['deletionFile'] = {
+          fileType: 1,
+          readVersion: current.version,
+          id: deletionId,
+          numDeletedRows: BigInt(mergedOffsets.size),
+        };
+        updatedFragments.push({
+          fragment: { ...fragment, deletionFile },
+          preserveFrom: fragment,
+        });
       }
-      const deletionFile: LanceManifestFragment['deletionFile'] = {
-        fileType: 1,
-        readVersion: current.version,
-        id: deletionId,
-        numDeletedRows: BigInt(mergedOffsets.size),
+      if (updatedFragments.length === 0) return current;
+
+      const transactionUuid = uuidV4().text;
+      const transactionFile = current.version + '-' + transactionUuid + '.txn';
+      const transaction = encodeDeleteTransaction(current.version, transactionUuid, updatedFragments);
+      if (!await writeVerifiedLanceFile(storage, '_transactions/' + transactionFile, transaction)) {
+        throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
+      }
+      stagedPaths.push('_transactions/' + transactionFile);
+      const updatedById = new Map(updatedFragments.map((update) => [update.fragment.id, update.fragment]));
+      const nextVersion = current.version + 1n;
+      const nextFragments = current.manifest.fragments.map((fragment) => updatedById.get(fragment.id) ?? fragment);
+      const fragmentTree = current.manifest.fragmentTreePresent
+        ? await updateFragmentTreeStateForCommit(
+          storage,
+          current.manifest.fragmentTree!,
+          current.manifest.fragments,
+          nextFragments,
+          options.signal,
+        )
+        : undefined;
+      const manifest: LanceManifest = {
+        ...current.manifest,
+        version: nextVersion,
+        fragments: fragmentTree === undefined ? nextFragments : [],
+        ...(fragmentTree === undefined ? {} : { fragmentTree }),
+        readerFeatureFlags: current.manifest.readerFeatureFlags | 1n,
+        writerFeatureFlags: current.manifest.writerFeatureFlags | 1n,
+        transactionFile,
+        transactionSectionPosition: 0n,
       };
-      updatedFragments.push({
-        fragment: { ...fragment, deletionFile },
-        preserveFrom: fragment,
+      const indexSection = await readIndexSectionBytes(storage, current, options.signal);
+      const manifestBytes = writeLanceManifestFile(manifest, {
+        transactionFile,
+        inlineTransaction: transaction,
+        preserveExistingManifest: current.manifest,
+        ...(fragmentTree === undefined ? { updatedFragments } : {}),
+        ...(indexSection === undefined ? {} : { indexSection }),
       });
-    }
-    if (updatedFragments.length === 0) return current;
-
-    const transactionUuid = uuidV4().text;
-    const transactionFile = current.version + '-' + transactionUuid + '.txn';
-    const transaction = encodeDeleteTransaction(current.version, transactionUuid, updatedFragments);
-    if (!await writeVerifiedLanceFile(storage, '_transactions/' + transactionFile, transaction)) {
-      throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
-    }
-    const updatedById = new Map(updatedFragments.map((update) => [update.fragment.id, update.fragment]));
-    const nextVersion = current.version + 1n;
-    const nextFragments = current.manifest.fragments.map((fragment) => updatedById.get(fragment.id) ?? fragment);
-    const fragmentTree = current.manifest.fragmentTreePresent
-      ? await updateFragmentTreeStateForCommit(
-        storage,
-        current.manifest.fragmentTree!,
-        current.manifest.fragments,
-        nextFragments,
-        options.signal,
-      )
-      : undefined;
-    const manifest: LanceManifest = {
-      ...current.manifest,
-      version: nextVersion,
-      fragments: fragmentTree === undefined ? nextFragments : [],
-      ...(fragmentTree === undefined ? {} : { fragmentTree }),
-      readerFeatureFlags: current.manifest.readerFeatureFlags | 1n,
-      writerFeatureFlags: current.manifest.writerFeatureFlags | 1n,
-      transactionFile,
-      transactionSectionPosition: 0n,
-    };
-    const indexSection = await readIndexSectionBytes(storage, current, options.signal);
-    const manifestBytes = writeLanceManifestFile(manifest, {
-      transactionFile,
-      inlineTransaction: transaction,
-      preserveExistingManifest: current.manifest,
-      ...(fragmentTree === undefined ? { updatedFragments } : {}),
-      ...(indexSection === undefined ? {} : { indexSection }),
-    });
-    const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
-    if (await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options)) {
-      return openPublishedLanceDataset(storage, openOptions, nextVersion);
-    }
-
-    const latest = await openWritableLanceDataset(storage, openOptions);
-    if (latest.version <= current.version) {
-      throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
-    }
-    requireUnchangedVersion(options.expectedVersion);
-    if (retries >= maxCommitRetries) {
-      throw new LanceError('CONFLICT', 'Delete could not commit within the configured retry limit');
-    }
-    await assertAppendDeleteCompatibleCommits(storage, current.version, latest.version, openOptions);
-    for (const [fragmentId, sourceFragment] of sourceFragments) {
-      const latestFragment = latest.manifest.fragments.find((fragment) => fragment.id === fragmentId);
-      if (!fragmentsMatchExceptDeletion(sourceFragment, latestFragment)) {
-        throw new LanceError('CONFLICT', 'Delete target fragment changed during a concurrent commit');
+      const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
+      mayBePublished = true;
+      if (await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options)) {
+        return openPublishedLanceDataset(storage, openOptions, nextVersion);
       }
+      mayBePublished = false;
+
+      const latest = await openWritableLanceDataset(storage, openOptions);
+      if (latest.version <= current.version) {
+        throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
+      }
+      requireUnchangedVersion(options.expectedVersion);
+      if (retries >= maxCommitRetries) {
+        throw new LanceError('CONFLICT', 'Delete could not commit within the configured retry limit');
+      }
+      await assertAppendDeleteCompatibleCommits(storage, current.version, latest.version, openOptions);
+      for (const [fragmentId, sourceFragment] of sourceFragments) {
+        const latestFragment = latest.manifest.fragments.find((fragment) => fragment.id === fragmentId);
+        if (!fragmentsMatchExceptDeletion(sourceFragment, latestFragment)) {
+          throw new LanceError('CONFLICT', 'Delete target fragment changed during a concurrent commit');
+        }
+      }
+      current = latest;
+      retries += 1;
+    } finally {
+      if (!mayBePublished) await discardUnreferencedLanceFiles(storage, stagedPaths);
     }
-    current = latest;
-    retries += 1;
   }
 }
 
@@ -8069,223 +8095,237 @@ export async function updateLanceRows(
     fields: current.manifest.fields,
     metadata: current.manifest.schemaMetadata,
   };
-  const staged: {
-    readonly fragmentId: bigint;
-    readonly sourceFragment: LanceManifestFragment;
-    readonly rowOffsets: readonly bigint[];
-    readonly newFragment: LanceManifestFragment;
-  }[] = [];
-  for (const patch of prepared) {
-    options.signal?.throwIfAborted();
-    const mappedArrowTable: WritableArrowTable = {
-      ...patch.arrowTable,
-      schema: lanceSchema,
-      columns: patch.arrowTable.columns.map((column, index) => ({
-        fieldId: currentRoots[index]!.id,
-        values: column.values,
-      })),
-    };
-    const blobPayloads = await prepareBlobWriteTable(
-      storage,
-      mappedArrowTable,
-      options,
-      current.manifest.basePaths,
-    );
-    assertSchemaFileVersion(blobPayloads.schema, version);
-    const dataUuid = uuidV4();
-    const dataPath = lanceDataFileName(dataUuid.bytes);
-    const writeResult = await writePrimitiveLanceFileIfAbsent(
-      storage,
-      'data/' + dataPath,
-      writeDatasetDataFile(
-        current,
-        blobPayloads.schema,
-        blobPayloads.columns,
-        version,
-        options.compressionEncoders,
-      ),
-    );
-    if (!writeResult.created) {
-      throw new LanceError('IO_FAILURE', 'Generated Lance data file path already exists');
-    }
-    await writePreparedBlobPayloads(storage, dataPath, blobPayloads);
-    const dataFile = dataFileMetadata(
-      writeResult.fileSizeBytes,
-      lanceSchema,
-      dataPath,
-      version,
-      blobPayloads.schema,
-      undefined,
-    );
-    staged.push({
-      fragmentId: patch.fragmentId,
-      sourceFragment: patch.sourceFragment,
-      rowOffsets: patch.rowOffsets,
-      newFragment: {
-        id: 0n,
-        files: [dataFile],
-        physicalRows: BigInt(patch.arrowTable.numRows),
-        overlays: [],
-        metadata: new Map(),
-      },
-    });
-  }
-
-  let retries = 0;
-  while (true) {
-    options.signal?.throwIfAborted();
-    const updatedFragments: {
-      readonly fragment: LanceManifestFragment;
-      readonly preserveFrom: LanceManifestFragment;
+  const stagedPaths: string[] = [];
+  let mayBePublished = false;
+  try {
+    const staged: {
+      readonly fragmentId: bigint;
+      readonly sourceFragment: LanceManifestFragment;
+      readonly rowOffsets: readonly bigint[];
+      readonly newFragment: LanceManifestFragment;
     }[] = [];
-    const removedFragmentIds: bigint[] = [];
-    for (const patch of staged) {
-      const fragment = current.manifest.fragments.find((candidate) => candidate.id === patch.fragmentId);
-      if (!fragmentsMatchExceptDeletion(patch.sourceFragment, fragment)) {
-        throw new LanceError('CONFLICT', 'Row update source fragment changed after offsets were selected');
-      }
-      const existing = await current.getFragmentDeletionVector(
-        patch.fragmentId,
-        options.signal === undefined ? {} : { signal: options.signal },
+    for (const patch of prepared) {
+      options.signal?.throwIfAborted();
+      const mappedArrowTable: WritableArrowTable = {
+        ...patch.arrowTable,
+        schema: lanceSchema,
+        columns: patch.arrowTable.columns.map((column, index) => ({
+          fieldId: currentRoots[index]!.id,
+          values: column.values,
+        })),
+      };
+      const blobPayloads = await prepareBlobWriteTable(
+        storage,
+        mappedArrowTable,
+        options,
+        current.manifest.basePaths,
       );
-      if (patch.rowOffsets.some((offset) => existing.has(offset))) {
-        throw new LanceError('CONFLICT', 'A Lance row update target was deleted during a concurrent commit');
+      assertSchemaFileVersion(blobPayloads.schema, version);
+      const dataUuid = uuidV4();
+      const dataPath = lanceDataFileName(dataUuid.bytes);
+      const writeResult = await writePrimitiveLanceFileIfAbsent(
+        storage,
+        'data/' + dataPath,
+        writeDatasetDataFile(
+          current,
+          blobPayloads.schema,
+          blobPayloads.columns,
+          version,
+          options.compressionEncoders,
+        ),
+      );
+      if (!writeResult.created) {
+        throw new LanceError('IO_FAILURE', 'Generated Lance data file path already exists');
       }
-      const mergedOffsets = new Set(existing.values());
-      for (const rowOffset of patch.rowOffsets) mergedOffsets.add(rowOffset);
-      if (BigInt(mergedOffsets.size) === fragment.physicalRows) {
-        removedFragmentIds.push(fragment.id);
-        continue;
-      }
-
-      const bitmap = writeLanceRoaringDeletionVector(mergedOffsets, DEFAULT_MAX_DELETION_FILE_BYTES);
-      const deletionUuid = uuidV4();
-      const deletionId = opaqueDeletionId(deletionUuid.bytes);
-      const deletionPath = '_deletions/' + fragment.id + '-' + current.version + '-' + deletionId + '.bin';
-      if (!await writeVerifiedLanceFile(storage, deletionPath, bitmap)) {
-        throw new LanceError('IO_FAILURE', 'Generated Lance deletion file path already exists');
-      }
-      updatedFragments.push({
-        fragment: {
-          ...fragment,
-          deletionFile: {
-            fileType: 1,
-            readVersion: current.version,
-            id: deletionId,
-            numDeletedRows: BigInt(mergedOffsets.size),
-          },
+      stagedPaths.push('data/' + dataPath);
+      for (const path of await writePreparedBlobPayloads(storage, dataPath, blobPayloads)) stagedPaths.push(path);
+      const dataFile = dataFileMetadata(
+        writeResult.fileSizeBytes,
+        lanceSchema,
+        dataPath,
+        version,
+        blobPayloads.schema,
+        undefined,
+      );
+      staged.push({
+        fragmentId: patch.fragmentId,
+        sourceFragment: patch.sourceFragment,
+        rowOffsets: patch.rowOffsets,
+        newFragment: {
+          id: 0n,
+          files: [dataFile],
+          physicalRows: BigInt(patch.arrowTable.numRows),
+          overlays: [],
+          metadata: new Map(),
         },
-        preserveFrom: fragment,
       });
     }
 
-    const firstFragmentId = nextFragmentId(current);
-    const lastFragmentId = firstFragmentId + staged.length - 1;
-    if (BigInt(lastFragmentId) > 0xffff_ffffn) {
-      throw new LanceError('UNSUPPORTED_FEATURE', 'Lance fragment ID space is exhausted');
-    }
-    const newFragments = staged.map((patch, index) => {
-      const rowLineage = lineage.get(patch.fragmentId);
-      return {
-        ...patch.newFragment,
-        id: BigInt(firstFragmentId + index),
-        ...(rowLineage === undefined ? {} : {
-          rowIdSequence: { kind: 'inline' as const, bytes: writeLanceRowIdSequence(rowLineage.rowIds) },
-          createdAtVersionSequence: {
-            kind: 'inline' as const, bytes: writeLanceRowDatasetVersionSequence(rowLineage.createdAt),
-          },
-          lastUpdatedAtVersionSequence: {
-            kind: 'inline' as const,
-            bytes: writeLanceRowDatasetVersionRunSequence(patch.newFragment.physicalRows, current.version + 1n),
-          },
-        }),
-      };
-    });
-    const transactionUuid = uuidV4().text;
-    const transactionFile = current.version + '-' + transactionUuid + '.txn';
-    const modifiedFieldIds = current.manifest.fields.map((field) => field.id);
-    const transaction = encodeUpdateTransaction(
-      current.version,
-      transactionUuid,
-      removedFragmentIds,
-      updatedFragments,
-      newFragments,
-      modifiedFieldIds,
-    );
-    if (!await writeVerifiedLanceFile(storage, '_transactions/' + transactionFile, transaction)) {
-      throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
-    }
+    let retries = 0;
+    while (true) {
+      const attemptStart = stagedPaths.length;
+      options.signal?.throwIfAborted();
+      const updatedFragments: {
+        readonly fragment: LanceManifestFragment;
+        readonly preserveFrom: LanceManifestFragment;
+      }[] = [];
+      const removedFragmentIds: bigint[] = [];
+      for (const patch of staged) {
+        const fragment = current.manifest.fragments.find((candidate) => candidate.id === patch.fragmentId);
+        if (!fragmentsMatchExceptDeletion(patch.sourceFragment, fragment)) {
+          throw new LanceError('CONFLICT', 'Row update source fragment changed after offsets were selected');
+        }
+        const existing = await current.getFragmentDeletionVector(
+          patch.fragmentId,
+          options.signal === undefined ? {} : { signal: options.signal },
+        );
+        if (patch.rowOffsets.some((offset) => existing.has(offset))) {
+          throw new LanceError('CONFLICT', 'A Lance row update target was deleted during a concurrent commit');
+        }
+        const mergedOffsets = new Set(existing.values());
+        for (const rowOffset of patch.rowOffsets) mergedOffsets.add(rowOffset);
+        if (BigInt(mergedOffsets.size) === fragment.physicalRows) {
+          removedFragmentIds.push(fragment.id);
+          continue;
+        }
 
-    const removed = new Set(removedFragmentIds);
-    const updatedById = new Map(updatedFragments.map((update) => [update.fragment.id, update.fragment]));
-    const nextVersion = current.version + 1n;
-    const nextFragments = [
-      ...current.manifest.fragments
-        .filter((fragment) => !removed.has(fragment.id))
-        .map((fragment) => updatedById.get(fragment.id) ?? fragment),
-      ...newFragments,
-    ];
-    const fragmentTree = current.manifest.fragmentTreePresent
-      ? await updateFragmentTreeStateForCommit(
-        storage,
-        current.manifest.fragmentTree!,
-        current.manifest.fragments,
-        nextFragments,
-        options.signal,
-      )
-      : undefined;
-    const manifest: LanceManifest = {
-      ...current.manifest,
-      version: nextVersion,
-      fragments: fragmentTree === undefined ? nextFragments : [],
-      ...(fragmentTree === undefined ? {} : { fragmentTree }),
-      maxFragmentId: lastFragmentId,
-      readerFeatureFlags: updatedFragments.length === 0
-        ? current.manifest.readerFeatureFlags
-        : current.manifest.readerFeatureFlags | 1n,
-      writerFeatureFlags: updatedFragments.length === 0
-        ? current.manifest.writerFeatureFlags
-        : current.manifest.writerFeatureFlags | 1n,
-      transactionFile,
-      transactionSectionPosition: 0n,
-    };
-    const indexSection = await readIndexSectionBytes(storage, current, options.signal);
-    const manifestBytes = writeLanceManifestFile(manifest, {
-      transactionFile,
-      inlineTransaction: transaction,
-      preserveExistingManifest: current.manifest,
-      ...(fragmentTree === undefined ? {
-        appendedFragments: newFragments,
-        updatedFragments,
-        rewrittenFragmentGroups: removedFragmentIds.map((fragmentId) => ({
-          oldFragments: [current.manifest.fragments.find((fragment) => fragment.id === fragmentId)!],
-          newFragments: [],
-        })),
-      } : {}),
-      ...(indexSection === undefined ? {} : { indexSection }),
-    });
-    const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
-    if (await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options)) {
-      return openPublishedLanceDataset(storage, openOptions, nextVersion);
-    }
-
-    const latest = await openWritableLanceDataset(storage, openOptions);
-    if (latest.version <= current.version) {
-      throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
-    }
-    requireUnchangedVersion(options.expectedVersion);
-    if (retries >= maxCommitRetries) {
-      throw new LanceError('CONFLICT', 'Update could not commit within the configured retry limit');
-    }
-    await assertAppendDeleteCompatibleCommits(storage, current.version, latest.version, openOptions);
-    assertRebaseSchemaUnchanged(originalManifest, latest.manifest);
-    for (const patch of staged) {
-      const latestFragment = latest.manifest.fragments.find((fragment) => fragment.id === patch.fragmentId);
-      if (!fragmentsMatchExceptDeletion(patch.sourceFragment, latestFragment)) {
-        throw new LanceError('CONFLICT', 'Row update source fragment changed during a concurrent commit');
+        const bitmap = writeLanceRoaringDeletionVector(mergedOffsets, DEFAULT_MAX_DELETION_FILE_BYTES);
+        const deletionUuid = uuidV4();
+        const deletionId = opaqueDeletionId(deletionUuid.bytes);
+        const deletionPath = '_deletions/' + fragment.id + '-' + current.version + '-' + deletionId + '.bin';
+        if (!await writeVerifiedLanceFile(storage, deletionPath, bitmap)) {
+          throw new LanceError('IO_FAILURE', 'Generated Lance deletion file path already exists');
+        }
+        stagedPaths.push(deletionPath);
+        updatedFragments.push({
+          fragment: {
+            ...fragment,
+            deletionFile: {
+              fileType: 1,
+              readVersion: current.version,
+              id: deletionId,
+              numDeletedRows: BigInt(mergedOffsets.size),
+            },
+          },
+          preserveFrom: fragment,
+        });
       }
+
+      const firstFragmentId = nextFragmentId(current);
+      const lastFragmentId = firstFragmentId + staged.length - 1;
+      if (BigInt(lastFragmentId) > 0xffff_ffffn) {
+        throw new LanceError('UNSUPPORTED_FEATURE', 'Lance fragment ID space is exhausted');
+      }
+      const newFragments = staged.map((patch, index) => {
+        const rowLineage = lineage.get(patch.fragmentId);
+        return {
+          ...patch.newFragment,
+          id: BigInt(firstFragmentId + index),
+          ...(rowLineage === undefined ? {} : {
+            rowIdSequence: { kind: 'inline' as const, bytes: writeLanceRowIdSequence(rowLineage.rowIds) },
+            createdAtVersionSequence: {
+              kind: 'inline' as const, bytes: writeLanceRowDatasetVersionSequence(rowLineage.createdAt),
+            },
+            lastUpdatedAtVersionSequence: {
+              kind: 'inline' as const,
+              bytes: writeLanceRowDatasetVersionRunSequence(patch.newFragment.physicalRows, current.version + 1n),
+            },
+          }),
+        };
+      });
+      const transactionUuid = uuidV4().text;
+      const transactionFile = current.version + '-' + transactionUuid + '.txn';
+      const modifiedFieldIds = current.manifest.fields.map((field) => field.id);
+      const transaction = encodeUpdateTransaction(
+        current.version,
+        transactionUuid,
+        removedFragmentIds,
+        updatedFragments,
+        newFragments,
+        modifiedFieldIds,
+      );
+      if (!await writeVerifiedLanceFile(storage, '_transactions/' + transactionFile, transaction)) {
+        throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
+      }
+      stagedPaths.push('_transactions/' + transactionFile);
+
+      const removed = new Set(removedFragmentIds);
+      const updatedById = new Map(updatedFragments.map((update) => [update.fragment.id, update.fragment]));
+      const nextVersion = current.version + 1n;
+      const nextFragments = [
+        ...current.manifest.fragments
+          .filter((fragment) => !removed.has(fragment.id))
+          .map((fragment) => updatedById.get(fragment.id) ?? fragment),
+        ...newFragments,
+      ];
+      const fragmentTree = current.manifest.fragmentTreePresent
+        ? await updateFragmentTreeStateForCommit(
+          storage,
+          current.manifest.fragmentTree!,
+          current.manifest.fragments,
+          nextFragments,
+          options.signal,
+        )
+        : undefined;
+      const manifest: LanceManifest = {
+        ...current.manifest,
+        version: nextVersion,
+        fragments: fragmentTree === undefined ? nextFragments : [],
+        ...(fragmentTree === undefined ? {} : { fragmentTree }),
+        maxFragmentId: lastFragmentId,
+        readerFeatureFlags: updatedFragments.length === 0
+          ? current.manifest.readerFeatureFlags
+          : current.manifest.readerFeatureFlags | 1n,
+        writerFeatureFlags: updatedFragments.length === 0
+          ? current.manifest.writerFeatureFlags
+          : current.manifest.writerFeatureFlags | 1n,
+        transactionFile,
+        transactionSectionPosition: 0n,
+      };
+      const indexSection = await readIndexSectionBytes(storage, current, options.signal);
+      const manifestBytes = writeLanceManifestFile(manifest, {
+        transactionFile,
+        inlineTransaction: transaction,
+        preserveExistingManifest: current.manifest,
+        ...(fragmentTree === undefined ? {
+          appendedFragments: newFragments,
+          updatedFragments,
+          rewrittenFragmentGroups: removedFragmentIds.map((fragmentId) => ({
+            oldFragments: [current.manifest.fragments.find((fragment) => fragment.id === fragmentId)!],
+            newFragments: [],
+          })),
+        } : {}),
+        ...(indexSection === undefined ? {} : { indexSection }),
+      });
+      const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
+      mayBePublished = true;
+      if (await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options)) {
+        return openPublishedLanceDataset(storage, openOptions, nextVersion);
+      }
+      mayBePublished = false;
+      await discardUnreferencedLanceFiles(storage, stagedPaths.slice(attemptStart));
+      stagedPaths.length = attemptStart;
+
+      const latest = await openWritableLanceDataset(storage, openOptions);
+      if (latest.version <= current.version) {
+        throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
+      }
+      requireUnchangedVersion(options.expectedVersion);
+      if (retries >= maxCommitRetries) {
+        throw new LanceError('CONFLICT', 'Update could not commit within the configured retry limit');
+      }
+      await assertAppendDeleteCompatibleCommits(storage, current.version, latest.version, openOptions);
+      assertRebaseSchemaUnchanged(originalManifest, latest.manifest);
+      for (const patch of staged) {
+        const latestFragment = latest.manifest.fragments.find((fragment) => fragment.id === patch.fragmentId);
+        if (!fragmentsMatchExceptDeletion(patch.sourceFragment, latestFragment)) {
+          throw new LanceError('CONFLICT', 'Row update source fragment changed during a concurrent commit');
+        }
+      }
+      current = latest;
+      retries += 1;
     }
-    current = latest;
-    retries += 1;
+  } finally {
+    if (!mayBePublished) await discardUnreferencedLanceFiles(storage, stagedPaths);
   }
 }

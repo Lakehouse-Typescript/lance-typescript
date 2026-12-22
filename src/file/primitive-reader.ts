@@ -2253,6 +2253,29 @@ function decodeFastLanesUIntBlock(
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const order = [0, 4, 2, 6, 1, 5, 3, 7] as const;
+  if (valueBits === 64 && packedBits <= 32) {
+    const mask = 2 ** packedBits - 1;
+    for (let row = 0; row < 64; row += 1) {
+      const bitOffset = row * packedBits;
+      const wordIndex = Math.floor(bitOffset / 64);
+      const shift = bitOffset % 64;
+      const half = Math.floor(shift / 32);
+      const halfShift = shift % 32;
+      const rowOffset = order[Math.floor(row / 8)]! * 16 + (row % 8) * 128;
+      for (let lane = 0; lane < lanes; lane += 1) {
+        const index = rowOffset + lane;
+        if (index >= valuesToRead) continue;
+        const offset = (wordIndex * lanes + lane) * 8 + half * 4;
+        let value = view.getUint32(offset, true) >>> halfShift;
+        if (halfShift + packedBits > 32) {
+          const next = half === 0 ? offset + 4 : ((wordIndex + 1) * lanes + lane) * 8;
+          value |= view.getUint32(next, true) << (32 - halfShift);
+        }
+        output[outputStart + index] = (value & mask) >>> 0;
+      }
+    }
+    return;
+  }
   if (valueBits <= 32) {
     const mask = 2 ** packedBits - 1;
     const readWord = valueBits === 8
@@ -2429,6 +2452,29 @@ async function decodeMiniBlockInlineValues(
     return logicalType.startsWith('uint') ? values : values.map((value) => (value << shift) >> shift);
   }
   const data = compression === undefined ? encoded : await reader.decompressBuffer(compression, encoded);
+  if (width === 64 && (logicalType === 'int64' || logicalType === 'uint64' || logicalType === 'date64:ms' ||
+      logicalType.startsWith('timestamp:') || logicalType.startsWith('duration:') ||
+      logicalType === 'time64:us' || logicalType === 'time64:ns')) {
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    let cursor = 0;
+    let small = true;
+    for (let start = 0; start < Number(numValues); start += 1024) {
+      if (cursor + 8 > data.byteLength) throw new LanceError('CORRUPT_FILE', 'InlineBitpacking header is truncated');
+      const packedBits = view.getBigUint64(cursor, true);
+      if (packedBits > 64n) throw new LanceError('CORRUPT_FILE', 'InlineBitpacking width exceeds the scalar width');
+      if (packedBits > 32n) {
+        small = false;
+        break;
+      }
+      cursor += 8 + Number(packedBits) * 128;
+      if (cursor > data.byteLength) throw new LanceError('CORRUPT_FILE', 'InlineBitpacking block is truncated');
+    }
+    if (small) {
+      if (cursor !== data.byteLength) throw new LanceError('CORRUPT_FILE', 'InlineBitpacking buffer has trailing bytes');
+      const values = await decodeMiniBlockInlineUIntValues(reader, data, Number(numValues), undefined, 64);
+      return values.map(BigInt);
+    }
+  }
   const bytes = decodePlanarChunkedInlineBitpacked(data, Number(numValues), width);
   return Array.from({ length: Number(numValues) }, (_, index) => decodeScalar(bytes, index * (width / 8), logicalType));
 }
