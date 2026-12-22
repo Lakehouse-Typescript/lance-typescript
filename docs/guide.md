@@ -826,6 +826,9 @@ for await (const descriptor of dataset.scanBlobDescriptors(image.id)) {
 }
 ```
 
+Convert legacy `lance-encoding:blob=true` columns to Blob v2 before scanning
+their payloads with this reader.
+
 Top-level Blob v2 fields and Blob fields nested beneath nullable or non-nullable
 Structs, Lists, and LargeLists can be created and appended with Arrow tables.
 Complete-row updates and column replacements use the same byte and URI input
@@ -1342,8 +1345,11 @@ console.log(await migrated.countRows());
 
 `appendLanceDataset` adds another Arrow table as a new fragment. The input
 schema must match the dataset schema in field order, type, nullability, and
-metadata. Concurrent append commits are retried against the latest manifest
-when each intervening version records an append or index-creation transaction.
+metadata. Compatible concurrent commits are retried against the latest manifest
+when the schema remains unchanged.
+Value-writing operations use Lance data format 2.1 or 2.2, or the opt-in 2.3
+format. Tables in format 2.0 also support deletion and metadata changes.
+Include at least one child field when creating Struct columns.
 The append writer preserves existing manifest fields and index sections while
 publishing the new fragment. New fragments remain outside existing index
 coverage.
@@ -1400,6 +1406,14 @@ files use committed fragment IDs. Compaction stops when it cannot preserve
 an affected index. Set `allowIndexCoverageLoss` to `true` to retain external-base
 segments at their locations and use scans for rewritten fragments outside their
 coverage. Unknown index feature flags remain protected.
+
+Compaction and column replacement retry up to eight times by default when a
+concurrent commit is compatible and leaves their source fragments, schema, and
+base paths unchanged. Set
+`maxCommitRetries` to adjust the limit or to zero to disable retries. A change
+to a source fragment requires a new operation against the latest snapshot.
+Failed attempts discard their unreferenced staged files when storage supports
+deletion. Files are retained when publication cannot be verified.
 
 `deleteLanceRows` marks physical row offsets as deleted and publishes a new
 table version. Selections identify a fragment and its row offsets. Offsets may
