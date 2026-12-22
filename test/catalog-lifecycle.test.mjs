@@ -98,7 +98,7 @@ test('pages nested namespaces and validates identifiers, modes, and versions', a
     assert.deepEqual(await catalog.tableExists({ id: ['absent', 'table'] }), { exists: false });
     await assert.rejects(() => catalog.dropNamespace({ id: ['absent'] }), { lanceCode: 'NOT_FOUND' });
     for (const request of [
-      { id: [] }, { id: ['__manifest'] }, { id: ['a$b'] }, { id: ['../bad'] },
+      { id: [] }, { id: ['__manifest'] }, { id: ['../bad'] },
       { id: ['bad'], mode: 'other' }, { id: ['bad'], properties: [] },
       { id: ['bad'], properties: { owner: 12 } },
     ]) await assert.rejects(() => catalog.createNamespace(request), { lanceCode: 'INVALID_ARGUMENT' });

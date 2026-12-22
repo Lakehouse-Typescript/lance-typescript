@@ -56,7 +56,7 @@ export interface OpenLanceFileOptions {
   readonly enableUnstableFileVersion23?: boolean;
 }
 
-export const DEFAULT_MAX_MATERIALIZED_PAGE_ROWS = 1_000_000;
+export const DEFAULT_MAX_MATERIALIZED_PAGE_ROWS = 1_048_576;
 
 interface OffsetRange {
   readonly offset: bigint;
@@ -258,7 +258,7 @@ export class LanceFileReader {
     this.signal?.throwIfAborted();
     const cached = this.columnCache.get(index);
     if (cached !== undefined) return cached;
-    const pending = this.readColumn(index);
+    const pending = this.readColumnMetadata(index).then(parseLanceColumnMetadata);
     this.columnCache.set(index, pending);
     void pending.catch(() => {
       if (this.columnCache.get(index) === pending) this.columnCache.delete(index);

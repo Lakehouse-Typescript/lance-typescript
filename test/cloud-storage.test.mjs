@@ -54,6 +54,22 @@ function s3Storage(store) {
     switch (command.constructor.name) {
       case 'ListObjectsV2Command': {
         const names = store.list(Bucket, input.Prefix);
+        if (input.Delimiter) {
+          const entries = new Map();
+          for (const name of names) {
+            const rest = name.slice(input.Prefix.length);
+            const separator = rest.indexOf(input.Delimiter);
+            const key = separator < 0 ? name : input.Prefix + rest.slice(0, separator + 1);
+            entries.set(key, separator < 0 ? 'file' : 'prefix');
+          }
+          const all = [...entries].sort(([a], [b]) => a.localeCompare(b));
+          const start = Number(input.ContinuationToken ?? 0);
+          const page = all.slice(start, start + 2);
+          return { Contents: page.filter(([, kind]) => kind === 'file').map(([Key]) => ({ Key })),
+            CommonPrefixes: page.filter(([, kind]) => kind === 'prefix').map(([Prefix]) => ({ Prefix })),
+            IsTruncated: start + 2 < all.length,
+            ...(start + 2 < all.length ? { NextContinuationToken: String(start + 2) } : {}) };
+        }
         const start = Number(input.ContinuationToken ?? 0);
         const page = names.slice(start, start + 2);
         return { Contents: page.map((name) => ({ Key: name })), IsTruncated: start + 2 < names.length,
@@ -103,8 +119,14 @@ function gcsStorage(store) {
     bucket(bucket) {
       return {
         async getFiles({ prefix, delimiter }) {
-          return [store.list(bucket, prefix).filter((name) => !delimiter || !name.slice(prefix.length).includes('/'))
-            .map((name) => ({ name }))];
+          const names = store.list(bucket, prefix);
+          const files = names.filter((name) => !delimiter || !name.slice(prefix.length).includes('/'))
+            .map((name) => ({ name }));
+          const prefixes = delimiter ? [...new Set(names.flatMap((name) => {
+            const separator = name.slice(prefix.length).indexOf('/');
+            return separator < 0 ? [] : [name.slice(0, prefix.length + separator + 1)];
+          }))] : [];
+          return [files, null, { prefixes }];
         },
         file(name, options = {}) {
           const condition = options.preconditionOpts?.ifGenerationMatch;
@@ -194,6 +216,15 @@ function azureStorage(store, url = 'https://account.example.test') {
         async *listBlobsFlat({ prefix }) {
           for (const name of store.list(container, prefix)) yield { name };
         },
+        async *listBlobsByHierarchy(delimiter, { prefix }) {
+          const seen = new Set();
+          for (const name of store.list(container, prefix)) {
+            const separator = name.slice(prefix.length).indexOf(delimiter);
+            const key = separator < 0 ? name : name.slice(0, prefix.length + separator + 1);
+            if (!seen.has(key)) yield { name: key, kind: separator < 0 ? 'blob' : 'prefix' };
+            seen.add(key);
+          }
+        },
         getBlobClient: blob,
         getBlockBlobClient: blob,
       };
@@ -203,6 +234,20 @@ function azureStorage(store, url = 'https://account.example.test') {
     client, container: 'test-bucket', prefix: 'table', streamBlockSize: 1024, streamConcurrency: 2,
   }), calls };
 }
+
+test('lists immediate cloud directories across pages', async () => {
+  for (const make of [s3Storage, gcsStorage, azureStorage]) {
+    const store = memory();
+    for (const key of ['table/a.lance/_versions/1', 'table/a.lance/data/a',
+      'table/b.lance/_versions/1', 'table/c.lance/_versions/1', 'table/root-file']) {
+      store.put('test-bucket', key, bytes(1));
+    }
+    const { storage } = make(store);
+    assert.deepEqual(await storage.listDirectories(''), ['a.lance', 'b.lance', 'c.lance']);
+    assert.deepEqual(await storage.listDirectories('a.lance'), ['a.lance/_versions', 'a.lance/data']);
+    assert.deepEqual(await storage.list('a.lance'), []);
+  }
+});
 
 test('Azure resolves account-qualified Blob and DFS paths', async () => {
   const store = memory();

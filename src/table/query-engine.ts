@@ -26,6 +26,7 @@ import { compareLanceBTreeValues } from './btree-index.js';
 import { makeArrowPrimitiveVector, type LanceDataset } from './dataset.js';
 import {
   assertScalarPredicate,
+  compareLanceScalarValues,
   matchesLanceScalarPredicateExpression,
   type LanceScalarPredicate,
   type LanceScalarPredicateExpression,
@@ -261,6 +262,38 @@ function tokenizeSql(sql: string): SqlToken[] {
     throw sqlError(`contains an unsupported character ${JSON.stringify(character)}`, offset);
   }
   return tokens;
+}
+
+function validateSqlDepth(tokens: readonly SqlToken[]): void {
+  const scopes = [0];
+  let prefix = 0;
+  for (const token of tokens) {
+    const symbol = token.kind === 'symbol' ? token.value : '';
+    const word = token.kind === 'word' ? token.value.toLowerCase() : '';
+    if (word === 'not' || symbol === '+' || symbol === '-') {
+      prefix += 1;
+      if (scopes.at(-1)! + prefix > 64) throw sqlError('exceeds the expression depth limit', token.offset);
+    } else if (symbol === '(') {
+      const depth = scopes.at(-1)! + prefix + 1;
+      if (depth > 64) throw sqlError('exceeds the expression depth limit', token.offset);
+      scopes.push(depth);
+      prefix = 0;
+    } else {
+      if (symbol === ')' && scopes.length > 1) scopes.pop();
+      prefix = 0;
+    }
+  }
+}
+
+function validateParsedSqlDepth(query: ParsedSelect): void {
+  const pending: { value: object; depth: number }[] = [{ value: query, depth: 0 }];
+  while (pending.length > 0) {
+    const { value, depth } = pending.pop()!;
+    if (depth > 128) throw sqlError('exceeds the expression depth limit');
+    for (const child of Object.values(value) as unknown[]) {
+      if (child !== null && typeof child === 'object') pending.push({ value: child, depth: depth + 1 });
+    }
+  }
 }
 
 const CLAUSE_WORDS = new Set([
@@ -759,7 +792,7 @@ function resolveReference(
   else {
     const qualifier = reference.parts[0]!;
     const shortTableName = tableName.split('.').at(-1)!;
-    if (qualifier !== tableAlias && qualifier !== shortTableName) {
+    if (qualifier !== (tableAlias ?? shortTableName)) {
       throw sqlError(`uses unknown table qualifier ${JSON.stringify(qualifier)}`);
     }
     name = reference.parts[1]!;
@@ -793,7 +826,7 @@ function resolveRelationField(
     const qualifier = reference.parts[0]!;
     sourceIndices = relations.flatMap((relation, index) => {
       const shortName = relation.tableName.split('.').at(-1)!;
-      return qualifier === relation.tableAlias || qualifier === shortName ? [index] : [];
+      return qualifier === (relation.tableAlias ?? shortName) ? [index] : [];
     });
     if (sourceIndices.length === 0) {
       throw sqlError('uses unknown table qualifier ' + JSON.stringify(reference.parts[0]));
@@ -816,7 +849,7 @@ function resolveRelationField(
 function tryResolveRelationField(
   reference: SqlFieldReference,
   relations: readonly SqlRelation[],
-  outerScope: readonly SqlRelation[] = [],
+  _outerScope: readonly SqlRelation[] = [],
 ): ResolvedSqlRelationField | undefined {
   const name = reference.parts.at(-1)!;
   let sourceIndices: number[];
@@ -826,12 +859,7 @@ function tryResolveRelationField(
     const qualifier = reference.parts[0]!;
     sourceIndices = relations.flatMap((relation, index) => {
       const shortName = relation.tableName.split('.').at(-1)!;
-      // A visible outer name takes precedence over an inner table's hidden name.
-      if (relation.tableAlias !== undefined && qualifier !== relation.tableAlias && qualifier === shortName &&
-          outerScope.some((outer) => qualifier === (outer.tableAlias ?? outer.tableName.split('.').at(-1)))) {
-        return [];
-      }
-      return qualifier === relation.tableAlias || qualifier === shortName ? [index] : [];
+      return qualifier === (relation.tableAlias ?? shortName) ? [index] : [];
     });
     if (sourceIndices.length === 0) return undefined;
     if (sourceIndices.length > 1) {
@@ -937,12 +965,37 @@ interface SqlGroupedPlan {
   readonly groupFields: readonly ResolvedSqlRelationField[];
   readonly aggregates: ReadonlyMap<number, SqlAggregateDefinition>;
   readonly having?: ResolvedSqlHaving;
-  readonly orderBy: readonly ResolvedSqlGroupedOrderBy[];
+  readonly orderBy: readonly ResolvedSqlOrderBy[];
 }
 
 interface ResolvedSqlProjection {
   readonly expression: ResolvedSqlExpression;
   readonly name: string;
+}
+
+function sqlOrderAlias(
+  reference: SqlFieldReference,
+  projections: readonly ResolvedSqlProjection[],
+): ResolvedSqlExpression | undefined {
+  if (reference.parts.length !== 1) return undefined;
+  const matches = projections.filter((projection) => projection.name === reference.parts[0]);
+  if (matches.length > 1) throw sqlError(`ORDER BY references ambiguous output name ${JSON.stringify(reference.parts[0])}`);
+  return matches[0]?.expression;
+}
+
+function sqlOrderType(expression: ResolvedSqlExpression, aggregates?: ReadonlyMap<number, SqlAggregateDefinition>): string {
+  if (expression.kind === 'field') {
+    if (!isSqlSortableField(expression.field)) {
+      throw new LanceError('UNSUPPORTED_FEATURE', 'SQL ORDER BY requires a scalar expression');
+    }
+    return expression.field.logicalType;
+  }
+  if (expression.kind === 'aggregate') {
+    const field = aggregates?.get(expression.aggregateId)?.resultField;
+    if (field !== undefined) return field.field.logicalType;
+  }
+  const kind = sqlExpressionOutputKind(expression);
+  return kind === 'float64' ? 'double' : kind;
 }
 
 function sqlNumericKind(field: LanceDataset['manifest']['fields'][number]): 'int64' | 'uint64' | 'float64' | undefined {
@@ -1334,7 +1387,7 @@ function buildSqlGroupedPlan(
     if (column.qualifier !== undefined) {
       sourceIndices = relations.flatMap((relation, index) => {
         const shortName = relation.tableName.split('.').at(-1)!;
-        return column.qualifier === relation.tableAlias || column.qualifier === shortName ? [index] : [];
+        return column.qualifier === (relation.tableAlias ?? shortName) ? [index] : [];
       });
       if (sourceIndices.length === 0) {
         throw sqlError('uses unknown table qualifier ' + JSON.stringify(column.qualifier));
@@ -1363,15 +1416,19 @@ function buildSqlGroupedPlan(
       aggregateDefinitions,
       aggregateIdsBySource,
     );
-  const orderBy = (query.orderBy ?? []).map((item): ResolvedSqlGroupedOrderBy => {
-    const resolved = resolveField(item.reference);
-    if (!isSqlSortableField(resolved.field)) {
-      throw new LanceError('UNSUPPORTED_FEATURE', 'SQL ORDER BY requires a top-level scalar field');
+  const orderBy = (query.orderBy ?? []).map((item): ResolvedSqlOrderBy => {
+    let expression = sqlOrderAlias(item.reference, projections);
+    if (expression === undefined) {
+      const resolved = resolveField(item.reference);
+      if (!isSqlSortableField(resolved.field)) {
+        throw new LanceError('UNSUPPORTED_FEATURE', 'SQL ORDER BY requires a top-level scalar field');
+      }
+      if (!groupFieldKeys.has(sqlRelationFieldKey(resolved))) {
+        throw sqlError(`ORDER BY references non-grouped field ${JSON.stringify(resolved.field.name)}`);
+      }
+      expression = resolveDirectField(resolved);
     }
-    if (!groupFieldKeys.has(sqlRelationFieldKey(resolved))) {
-      throw sqlError(`ORDER BY references non-grouped field ${JSON.stringify(resolved.field.name)}`);
-    }
-    return { ...item, field: resolved };
+    return { ...item, expression, logicalType: sqlOrderType(expression, aggregateDefinitions) };
   });
   return {
     projections,
@@ -1784,8 +1841,7 @@ function sqlPredicateValueComparison(
   logicalType: string,
 ): number | undefined {
   if (isFloatLogicalType(logicalType) && typeof left === 'number' && typeof right === 'number') {
-    if (Number.isNaN(left) || Number.isNaN(right)) return undefined;
-    return left === right ? 0 : left < right ? -1 : 1;
+    return compareLanceScalarValues(left, right, logicalType);
   }
   return compareLanceBTreeValues(left, right, logicalType);
 }
@@ -1812,6 +1868,7 @@ function sqlPredicateExpressionTruth(
   const logicalType = logicalTypeForField(predicate.fieldId);
   if (predicate.operator === 'isNull') return value === null;
   if (predicate.operator === 'isNotNull') return value !== null;
+  if (predicate.operator === 'in' && predicate.values.length === 0 && expression.inListContainsNull !== true) return false;
   if (value === null) return undefined;
   if (predicate.operator === 'in') {
     for (const candidate of predicate.values) {
@@ -1830,11 +1887,8 @@ function sqlPredicateExpressionTruth(
 }
 
 interface ResolvedSqlOrderBy extends SqlOrderBy {
-  readonly field: LanceDataset['manifest']['fields'][number];
-}
-
-interface ResolvedSqlGroupedOrderBy extends SqlOrderBy {
-  readonly field: ResolvedSqlRelationField;
+  readonly expression: ResolvedSqlExpression;
+  readonly logicalType: string;
 }
 
 interface SqlSortRow {
@@ -1974,10 +2028,6 @@ interface SqlJoinedRow {
   readonly ordinal: number;
 }
 
-interface ResolvedSqlJoinOrderBy extends SqlOrderBy {
-  readonly field: ResolvedSqlRelationField;
-}
-
 interface SqlJoinedPredicatePlan {
   readonly expression: LanceScalarPredicateExpression;
   readonly fieldsById: ReadonlyMap<number, ResolvedSqlRelationField>;
@@ -2107,7 +2157,10 @@ function sqlJoinedPredicateMatches(
       const resolved = plan.fieldsById.get(fieldId);
       if (resolved === undefined) throw new LanceError('INTERNAL_ERROR', 'SQL join filter lost a resolved field');
       const sourceRow = resolved.sourceIndex === 0 ? row.left : row.right;
-      return (sourceRow?.values.get(resolved.field.id) ?? null) as LancePrimitiveValue;
+      return sqlPredicateLogicalValue(
+        sourceRow?.values.get(resolved.field.id) as SqlRuntimeValue ?? null,
+        resolved.field.logicalType,
+      ) as LancePrimitiveValue;
     },
     (fieldId) => {
       const resolved = plan.fieldsById.get(fieldId);
@@ -2428,7 +2481,6 @@ function sqlEvaluateHaving(
   const right = having.right === undefined ? null :
     sqlHavingOperandValue(having.right, having.comparison?.rightValue, row, plan);
   if (left === null || right === null) return null;
-  if ((typeof left === 'number' && Number.isNaN(left)) || (typeof right === 'number' && Number.isNaN(right))) return null;
   const comparison = having.comparison === undefined
     ? compareSqlRuntimeValues(left, right)
     : sqlPredicateValueComparison(left as LancePrimitiveValue, right as LancePrimitiveValue, having.comparison.logicalType);
@@ -2486,8 +2538,8 @@ function makeSqlGroupedTable(
   if (plan.orderBy.length > 0) {
     rows.sort((left, right) => {
       for (const item of plan.orderBy) {
-        const leftValue = left.groupValues.get(sqlRelationFieldKey(item.field)) ?? null;
-        const rightValue = right.groupValues.get(sqlRelationFieldKey(item.field)) ?? null;
+        const leftValue = sqlGroupedExpressionValue(item.expression, left, plan);
+        const rightValue = sqlGroupedExpressionValue(item.expression, right, plan);
         let comparison: number;
         if (leftValue === null || rightValue === null) {
           const nullsFirst = item.nullsFirst ?? item.direction === 'desc';
@@ -2495,7 +2547,7 @@ function makeSqlGroupedTable(
             ? (nullsFirst ? -1 : 1)
             : (nullsFirst ? 1 : -1);
         } else {
-          comparison = compareSqlOrderValues(leftValue, rightValue, item.field.field.logicalType);
+          comparison = compareSqlOrderValues(leftValue, rightValue, item.logicalType);
           if (item.direction === 'desc') comparison = -comparison;
         }
         if (comparison !== 0) return comparison;
@@ -2534,7 +2586,7 @@ function collectSqlGroupedPlanFields(
     Map<number, LanceDataset['manifest']['fields'][number]>],
 ): void {
   for (const field of plan.groupFields) fieldsBySource[field.sourceIndex]!.set(field.field.id, field.field);
-  for (const item of plan.orderBy) fieldsBySource[item.field.sourceIndex]!.set(item.field.field.id, item.field.field);
+  for (const item of plan.orderBy) collectSqlJoinExpressionFields(item.expression, fieldsBySource);
   for (const projection of plan.projections) collectSqlJoinExpressionFields(projection.expression, fieldsBySource);
   for (const definition of plan.aggregates.values()) {
     if (definition.argument !== undefined) collectSqlJoinExpressionFields(definition.argument, fieldsBySource);
@@ -2627,6 +2679,40 @@ export class LanceQueryEngine {
       ...(query.join.tableAlias === undefined ? {} : { tableAlias: query.join.tableAlias }),
       dataset: rightDataset,
     }];
+  }
+
+  private collectRowAwareFields(
+    where: SqlWhere | undefined,
+    relations: readonly SqlRelation[],
+    fieldsBySource: readonly Map<number, LanceDataset['manifest']['fields'][number]>[],
+  ): void {
+    const collect = (reference: SqlFieldReference, scopes: readonly (readonly SqlRelation[])[]): void => {
+      for (const scope of scopes) {
+        const resolved = tryResolveRelationField(reference, scope);
+        if (resolved === undefined) continue;
+        if (scope === relations) fieldsBySource[resolved.sourceIndex]!.set(resolved.field.id, resolved.field);
+        return;
+      }
+      throw sqlError('references unknown field ' + JSON.stringify(reference.parts.join('.')));
+    };
+    const visit = (node: SqlWhere | undefined, scopes: readonly (readonly SqlRelation[])[]): void => {
+      if (node === undefined || node.kind === 'constant') return;
+      if (node.kind === 'and' || node.kind === 'or') {
+        for (const child of node.children) visit(child, scopes);
+      } else if (node.kind === 'not') visit(node.child, scopes);
+      else if (node.kind === 'fieldComparison') {
+        collect(node.left, scopes);
+        collect(node.right, scopes);
+      } else if (node.kind === 'exists') {
+        visit(node.query.where, [this.relationsForQuery(node.query), ...scopes]);
+      } else {
+        collect(node.field, scopes);
+        if (node.kind === 'scalarQuery' || (node.kind === 'predicate' && node.operator === 'inQuery')) {
+          visit(node.query.where, [this.relationsForQuery(node.query), ...scopes]);
+        }
+      }
+    };
+    visit(where, [relations]);
   }
 
   private async sqlWhereTruth(
@@ -3008,6 +3094,36 @@ export class LanceQueryEngine {
       }
       if (where.kind === 'not') return { kind: 'not', child: await resolveWhere(where.child) };
       if (where.kind === 'exists') {
+        const inner = where.query;
+        const comparison = inner.where;
+        if (comparison?.kind === 'fieldComparison' && comparison.operator === 'eq' &&
+            inner.join === undefined && inner.groupBy === undefined && inner.having === undefined &&
+            inner.limit === undefined && inner.offset === 0 && !sqlQueryContainsAggregate(inner)) {
+          const innerRelations = this.relationsForQuery(inner);
+          const outerRelations = this.relationsForQuery(query);
+          const leftInner = tryResolveRelationField(comparison.left, innerRelations);
+          const rightInner = tryResolveRelationField(comparison.right, innerRelations);
+          const innerReference = leftInner === undefined && rightInner !== undefined ? comparison.right
+            : rightInner === undefined && leftInner !== undefined ? comparison.left : undefined;
+          const outerReference = innerReference === comparison.left ? comparison.right : comparison.left;
+          const outerField = innerReference === undefined ? undefined : tryResolveRelationField(outerReference, outerRelations);
+          const innerField = leftInner ?? rightInner;
+          if (innerReference !== undefined && outerField !== undefined && innerField !== undefined &&
+              innerField.field.logicalType === outerField.field.logicalType && isSqlSortableField(innerField.field)) {
+            const semiJoin: SqlWhere = {
+              kind: 'predicate', field: outerReference, operator: 'inQuery',
+              query: {
+                ...inner,
+                columns: [{ kind: 'expression', expression: { kind: 'field', reference: innerReference },
+                  source: innerReference.parts.join('.') }],
+                where: { kind: 'predicate', field: innerReference, operator: 'isNotNull' },
+              },
+            };
+            return resolveWhere({ kind: 'and', children: [
+              { kind: 'predicate', field: outerReference, operator: 'isNotNull' }, semiJoin,
+            ] });
+          }
+        }
         return { kind: 'exists', query: await this.resolveSqlSubqueries(where.query, options) };
       }
       if (where.kind === 'scalarQuery') {
@@ -3079,9 +3195,7 @@ export class LanceQueryEngine {
       Map<number, LanceDataset['manifest']['fields'][number]>] = [new Map(), new Map()];
     collectSqlGroupedPlanFields(plan, fieldsBySource);
     if (rowAwareWhere) {
-      for (const field of dataset.schema) {
-        if (field.parentId === -1 && field.id >= 0) fieldsBySource[0].set(field.id, field);
-      }
+      this.collectRowAwareFields(query.where, [relation], fieldsBySource);
     }
     let fieldIds = [...fieldsBySource[0].keys()];
     if (fieldIds.length === 0) {
@@ -3180,13 +3294,7 @@ export class LanceQueryEngine {
     fieldsBySource[rightKey.sourceIndex]!.set(rightKey.field.id, rightKey.field);
     collectSqlGroupedPlanFields(plan, fieldsBySource);
     if (rowAwareWhere) {
-      for (let sourceIndex = 0; sourceIndex < relations.length; sourceIndex += 1) {
-        for (const field of relations[sourceIndex]!.dataset.schema) {
-          if (field.parentId === -1 && field.id >= 0) {
-            fieldsBySource[sourceIndex]!.set(field.id, field);
-          }
-        }
-      }
+      this.collectRowAwareFields(query.where, relations, fieldsBySource);
     }
     const predicatePlan = rowAwareWhere ? undefined : makeSqlJoinPredicatePlan(query.where, relations);
     if (predicatePlan !== undefined) {
@@ -3334,7 +3442,7 @@ export class LanceQueryEngine {
       if (column.qualifier !== undefined) {
         sourceIndices = relations.flatMap((relation, index) => {
           const shortName = relation.tableName.split('.').at(-1)!;
-          return column.qualifier === relation.tableAlias || column.qualifier === shortName ? [index] : [];
+          return column.qualifier === (relation.tableAlias ?? shortName) ? [index] : [];
         });
         if (sourceIndices.length === 0) {
           throw sqlError('uses unknown table qualifier ' + JSON.stringify(column.qualifier));
@@ -3370,13 +3478,7 @@ export class LanceQueryEngine {
     }
     const rowAwareWhere = sqlWhereNeedsInMemoryEvaluation(query.where);
     if (rowAwareWhere) {
-      for (let sourceIndex = 0; sourceIndex < relations.length; sourceIndex += 1) {
-        for (const field of relations[sourceIndex]!.dataset.schema) {
-          if (field.parentId === -1 && field.id >= 0) {
-            fieldsBySource[sourceIndex]!.set(field.id, field);
-          }
-        }
-      }
+      this.collectRowAwareFields(query.where, relations, fieldsBySource);
     }
     const predicatePlan = rowAwareWhere ? undefined : makeSqlJoinPredicatePlan(query.where, relations);
     if (predicatePlan !== undefined) {
@@ -3384,13 +3486,12 @@ export class LanceQueryEngine {
         fieldsBySource[resolved.sourceIndex]!.set(resolved.field.id, resolved.field);
       }
     }
-    const orderBy: ResolvedSqlJoinOrderBy[] = (query.orderBy ?? []).map((item) => {
-      const field = resolveRelationField(item.reference, relations);
-      if (!isSqlSortableField(field.field)) {
-        throw new LanceError('UNSUPPORTED_FEATURE', 'SQL ORDER BY requires a top-level scalar field');
-      }
-      fieldsBySource[field.sourceIndex]!.set(field.field.id, field.field);
-      return { ...item, field };
+    const orderBy: ResolvedSqlOrderBy[] = (query.orderBy ?? []).map((item) => {
+      const expression = sqlOrderAlias(item.reference, projections) ?? resolveSqlExpression(
+        { kind: 'field', reference: item.reference }, (reference) => resolveRelationField(reference, relations),
+      );
+      collectSqlJoinExpressionFields(expression, fieldsBySource);
+      return { ...item, expression, logicalType: sqlOrderType(expression) };
     });
     const fieldIdsBySource: [number[], number[]] = [
       [...fieldsBySource[0].keys()],
@@ -3478,10 +3579,10 @@ export class LanceQueryEngine {
     if (orderBy.length > 0) {
       joinedRows.sort((left, right) => {
         for (const item of orderBy) {
-          const leftRow = item.field.sourceIndex === 0 ? left.left : left.right;
-          const rightRow = item.field.sourceIndex === 0 ? right.left : right.right;
-          const leftValue = (leftRow?.values.get(item.field.field.id) ?? null) as LancePrimitiveValue;
-          const rightValue = (rightRow?.values.get(item.field.field.id) ?? null) as LancePrimitiveValue;
+          const valueForRow = (row: SqlJoinedRow) => evaluateSqlExpressionFromField(item.expression, (source, field) =>
+            ((source === 0 ? row.left : row.right)?.values.get(field.id) ?? null) as SqlRuntimeValue);
+          const leftValue = valueForRow(left);
+          const rightValue = valueForRow(right);
           let comparison: number;
           if (leftValue === null || rightValue === null) {
             const nullsFirst = item.nullsFirst ?? item.direction === 'desc';
@@ -3489,7 +3590,7 @@ export class LanceQueryEngine {
               ? (nullsFirst ? -1 : 1)
               : (nullsFirst ? 1 : -1);
           } else {
-            comparison = compareSqlOrderValues(leftValue, rightValue, item.field.field.logicalType);
+            comparison = compareSqlOrderValues(leftValue, rightValue, item.logicalType);
             if (item.direction === 'desc') comparison = -comparison;
           }
           if (comparison !== 0) return comparison;
@@ -3525,8 +3626,9 @@ export class LanceQueryEngine {
       return new ArrowTable(sqlProjectionSchema(empty.schema, inputFieldIds, projections), []);
     }
 
-    const scanFieldIds = [...new Set(orderBy.map((item) => item.field.id))];
-    const orderColumnIndices = orderBy.map((item) => scanFieldIds.indexOf(item.field.id));
+    const orderFields = new Map<number, LanceDataset['manifest']['fields'][number]>();
+    for (const item of orderBy) collectSqlExpressionFields(item.expression, orderFields);
+    const scanFieldIds = orderFields.size === 0 ? inputFieldIds.slice(0, 1) : [...orderFields.keys()];
     const scanOptions = {
       batchSize,
       ...(filter === undefined ? {} : { filter }),
@@ -3535,18 +3637,18 @@ export class LanceQueryEngine {
     const rows: SqlSortRow[] = [];
     for await (const { batch, rowIndices } of dataset.scanBatchesWithRowIndices(scanFieldIds, scanOptions)) {
       options.signal?.throwIfAborted();
-      const keyVectors = orderColumnIndices.map((columnIndex) => batch.getChildAt(columnIndex));
-      if (keyVectors.some((vector) => vector === null)) {
-        throw new LanceError('CORRUPT_FILE', 'Ordered SQL scan has an incomplete sort key');
-      }
+      const vectors = sqlInputVectors(batch, scanFieldIds);
       for (let row = 0; row < batch.numRows; row += 1) {
         const visibleRowIndex = rowIndices[row];
         if (visibleRowIndex === undefined) {
           throw new LanceError('INTERNAL_ERROR', 'Ordered SQL scan is missing a row index');
         }
         rows.push({
-          keys: keyVectors.map((vector, index) =>
-            sqlOrderValue(vector!, row, orderBy[index]!.field.logicalType)),
+          keys: orderBy.map((item) => evaluateSqlExpressionFromField(item.expression, (_source, field) => {
+            const vector = vectors.get(field.id);
+            if (vector === undefined) throw new LanceError('INTERNAL_ERROR', 'SQL order key is missing an input field');
+            return sqlOrderValue(vector, row, field.logicalType) as SqlRuntimeValue;
+          })),
           visibleRowIndex,
           ordinal: rows.length,
         });
@@ -3566,7 +3668,7 @@ export class LanceQueryEngine {
             ? (nullsFirst ? -1 : 1)
             : (nullsFirst ? 1 : -1);
         } else {
-          comparison = compareSqlOrderValues(leftValue, rightValue, item.field.logicalType);
+          comparison = compareSqlOrderValues(leftValue, rightValue, item.logicalType);
           if (item.direction === 'desc') comparison = -comparison;
         }
         if (comparison !== 0) return comparison;
@@ -3617,8 +3719,7 @@ export class LanceQueryEngine {
           name: column.alias ?? (expression.kind === 'field' ? expression.field.name : column.source),
         }];
       }
-      if (column.qualifier !== undefined && column.qualifier !== query.tableAlias &&
-          column.qualifier !== shortTableName) {
+      if (column.qualifier !== undefined && column.qualifier !== (query.tableAlias ?? shortTableName)) {
         throw sqlError(`uses unknown table qualifier ${JSON.stringify(column.qualifier)}`);
       }
       return rootFields.map((field): ResolvedSqlProjection => ({
@@ -3635,15 +3736,16 @@ export class LanceQueryEngine {
     if (projections.length === 0) throw sqlError('selects no dataset fields');
 
     const inputFields = new Map<number, LanceDataset['manifest']['fields'][number]>();
-    for (const field of rootFields) inputFields.set(field.id, field);
+    this.collectRowAwareFields(query.where, [relation], [inputFields]);
     for (const projection of projections) collectSqlExpressionFields(projection.expression, inputFields);
     const orderBy: ResolvedSqlOrderBy[] = (query.orderBy ?? []).map((item) => {
-      const field = resolveReference(item.reference, query.tableName, query.tableAlias, dataset.schema);
-      if (!isSqlSortableField(field)) {
-        throw new LanceError('UNSUPPORTED_FEATURE', 'SQL ORDER BY requires a top-level scalar field');
-      }
-      inputFields.set(field.id, field);
-      return { ...item, field };
+      const expression = sqlOrderAlias(item.reference, projections) ?? resolveSqlExpression(
+        { kind: 'field', reference: item.reference }, (reference) => ({
+          sourceIndex: 0, field: resolveReference(reference, query.tableName, query.tableAlias, dataset.schema),
+        }),
+      );
+      collectSqlExpressionFields(expression, inputFields);
+      return { ...item, expression, logicalType: sqlOrderType(expression) };
     });
     let inputFieldIds = [...inputFields.keys()];
     if (inputFieldIds.length === 0) {
@@ -3689,7 +3791,7 @@ export class LanceQueryEngine {
         };
         if (await this.sqlWhereTruth(query.where, [relation], valueForField, options, existsCache) !== true) continue;
         rows.push({
-          keys: orderBy.map((item) => valueForField(0, item.field)),
+          keys: orderBy.map((item) => evaluateSqlExpressionFromField(item.expression, valueForField)),
           visibleRowIndex,
           ordinal: rowOrdinal,
         });
@@ -3710,7 +3812,7 @@ export class LanceQueryEngine {
               ? (nullsFirst ? -1 : 1)
               : (nullsFirst ? 1 : -1);
           } else {
-            comparison = compareSqlOrderValues(leftValue, rightValue, item.field.logicalType);
+            comparison = compareSqlOrderValues(leftValue, rightValue, item.logicalType);
             if (item.direction === 'desc') comparison = -comparison;
           }
           if (comparison !== 0) return comparison;
@@ -3736,7 +3838,10 @@ export class LanceQueryEngine {
   async query(sql: string, options: LanceQueryOptions = {}): Promise<ArrowTable> {
     if (typeof sql !== 'string' || sql.trim().length === 0) throw sqlError('must be a non-empty string');
     options.signal?.throwIfAborted();
-    const query = new SelectParser(tokenizeSql(sql), sql).parse();
+    const tokens = tokenizeSql(sql);
+    validateSqlDepth(tokens);
+    const query = new SelectParser(tokens, sql).parse();
+    validateParsedSqlDepth(query);
     return this.queryParsed(query, options);
   }
 
@@ -3794,8 +3899,7 @@ export class LanceQueryEngine {
           name: column.alias ?? (expression.kind === 'field' ? expression.field.name : column.source),
         }];
       }
-      if (column.qualifier !== undefined && column.qualifier !== query.tableAlias &&
-          column.qualifier !== shortTableName) {
+      if (column.qualifier !== undefined && column.qualifier !== (query.tableAlias ?? shortTableName)) {
         throw sqlError(`uses unknown table qualifier ${JSON.stringify(column.qualifier)}`);
       }
       return rootFields.map((field): ResolvedSqlProjection => ({
@@ -3826,11 +3930,12 @@ export class LanceQueryEngine {
         return { fieldId: field.id, logicalType: field.logicalType };
       });
     const orderBy = (query.orderBy ?? []).map((item): ResolvedSqlOrderBy => {
-      const field = resolveReference(item.reference, query.tableName, query.tableAlias, dataset.schema);
-      if (!isSqlSortableField(field)) {
-        throw new LanceError('UNSUPPORTED_FEATURE', 'SQL ORDER BY requires a top-level scalar field');
-      }
-      return { ...item, field };
+      const expression = sqlOrderAlias(item.reference, projections) ?? resolveSqlExpression(
+        { kind: 'field', reference: item.reference }, (reference) => ({
+          sourceIndex: 0, field: resolveReference(reference, query.tableName, query.tableAlias, dataset.schema),
+        }),
+      );
+      return { ...item, expression, logicalType: sqlOrderType(expression) };
     });
     if (orderBy.length > 0) {
       return this.queryOrdered(

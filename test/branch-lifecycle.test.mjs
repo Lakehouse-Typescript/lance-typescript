@@ -87,7 +87,7 @@ test('shares indexed data and deletion files across branches', async () => {
   }
 });
 
-test('writes branches using their manifest roots when the adapter has no usable root URI', async () => {
+test('writes branch files relative to the branch root without requiring a root URI', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-branch-root-'));
   try {
     const storage = new NodeLanceStorage(join(directory, 'table'));
@@ -98,16 +98,15 @@ test('writes branches using their manifest roots when the adapter has no usable 
       'mutateIfUnchanged', 'deleteIfExists',
     ].map((name) => [name, storage[name].bind(storage)]));
     const first = await appendLanceDataset(adapter, table([3]), { branch: 'feature' });
-    const root = first.manifest.basePaths.find((base) => base.id === first.manifest.fragments.at(-1).files[0].baseId);
-    assert.equal(root.isDatasetRoot, true);
-    assert.ok(root.path.endsWith('/tree/feature/'));
+    assert.equal(first.manifest.branch, 'feature');
+    assert.equal(first.manifest.fragments.at(-1).files[0].baseId, undefined);
     const second = await appendLanceDataset({ ...adapter, getRootUri: () => 'relative' }, table([4]), { branch: 'feature' });
     assert.deepEqual(await ids(second), [1, 2, 3, 4]);
     assert.deepEqual(await ids(await LanceDataset.open(storage)), [1, 2]);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
-test('selects the exact branch root when multiple manifest paths share a suffix', async () => {
+test('writes branch files independently of similarly named external roots', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-branch-roots-'));
   try {
     const storage = new NodeLanceStorage(join(directory, 'table'));
@@ -120,11 +119,9 @@ test('selects the exact branch root when multiple manifest paths share a suffix'
       writeLanceManifestFile(manifest)), true);
     const adapter = Object.fromEntries(['list', 'open', 'openBasePath', 'writeIfAbsent', 'mutateIfUnchanged']
       .map((name) => [name, storage[name].bind(storage)]));
-    await assert.rejects(() => appendLanceDataset(adapter, table([2]), { branch: 'feature' }),
-      { lanceCode: 'UNSUPPORTED_FEATURE' });
-    const updated = await appendLanceDataset(storage, table([2]), { branch: 'feature' });
+    const updated = await appendLanceDataset(adapter, table([2]), { branch: 'feature' });
     assert.deepEqual(await ids(updated), [1, 2]);
-    assert.notEqual(updated.manifest.fragments.at(-1).files[0].baseId, 99);
+    assert.equal(updated.manifest.fragments.at(-1).files[0].baseId, undefined);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 

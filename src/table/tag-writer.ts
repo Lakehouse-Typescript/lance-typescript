@@ -1,5 +1,6 @@
 import { LanceError } from '../errors.js';
 import type { LanceWritableStorage } from '../io/storage.js';
+import { writeVerifiedLanceFile } from '../io/immutable-file.js';
 import { LanceDataset } from './dataset.js';
 import type { LanceTag } from './references.js';
 import { readLanceTagSnapshot, validateLanceTagName } from './references.js';
@@ -75,7 +76,7 @@ export async function createLanceTag(
     metadata,
   };
   const path = `_refs/tags/${name}.json`;
-  if (!await storage.writeIfAbsent(path, encodeTagMetadata(tag))) {
+  if (!await writeVerifiedLanceFile(storage, path, encodeTagMetadata(tag))) {
     throw new LanceError('CONFLICT', `Lance tag ${name} already exists`);
   }
   return tag;

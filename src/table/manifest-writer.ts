@@ -8,6 +8,7 @@ import {
 } from '../protobuf/writer.js';
 import { encodeLanceFieldDescriptor } from '../file/writer.js';
 import {
+  assertLanceWritableManifest,
   getEncodedLanceManifestDataFileFields,
   getEncodedLanceManifestFields,
   getEncodedLanceManifestFragmentFields,
@@ -29,6 +30,23 @@ function encodeBytesMapEntry(key: string, value: Uint8Array): Uint8Array {
 
 function encodeStringMapEntry(key: string, value: string): Uint8Array {
   return concatBytes([encodeProtoString(1, key), encodeProtoString(2, value)]);
+}
+
+function encodeCommitMetadata(manifest: LanceManifest): readonly Uint8Array[] {
+  const now = Date.now();
+  const seconds = Math.floor(now / 1000);
+  const nanos = (now - seconds * 1000) * 1_000_000;
+  return [
+    encodeProtoBytes(7, concatBytes([
+      encodeProtoUint(1, BigInt(seconds)),
+      encodeProtoUint(2, BigInt(nanos)),
+    ])),
+    encodeProtoBytes(13, concatBytes([
+      encodeProtoString(1, 'lance-typescript'),
+      encodeProtoString(2, '0.2.0'),
+    ])),
+    ...(manifest.branch === undefined ? [] : [encodeProtoString(20, manifest.branch)]),
+  ];
 }
 
 function encodeDataFile(
@@ -373,7 +391,7 @@ function encodeManifestProto(
     if (encodedFields === undefined) {
       throw new LanceError('INVALID_ARGUMENT', 'Manifest preservation requires a parsed base manifest');
     }
-    const replacedFields = new Set([3, 6, 9, 10, 11, 12, 21, 23]);
+    const replacedFields = new Set([3, 6, 7, 9, 10, 11, 12, 13, 20, 21, 23]);
     if (manifest.fragmentTreePresent || preserveExistingManifest.fragmentTreePresent) {
       replacedFields.add(22);
     }
@@ -412,6 +430,7 @@ function encodeManifestProto(
       throw new LanceError('INVALID_ARGUMENT', 'A fragment rewrite cannot be combined with appended fragments');
     }
     const chunks: Uint8Array[] = [];
+    const fragmentChunks: { readonly id: bigint; readonly bytes: Uint8Array }[] = [];
     let fragmentIndex = 0;
     let schemaWritten = false;
     for (const field of encodedFields) {
@@ -433,23 +452,23 @@ function encodeManifestProto(
         if (rewrite !== undefined) {
           if (baseFragment.id === rewrite.firstFragmentId) {
             for (const fragment of rewrite.newFragments) {
-              chunks.push(encodeProtoBytes(2, encodeFragment(fragment)));
+              fragmentChunks.push({ id: fragment.id, bytes: encodeProtoBytes(2, encodeFragment(fragment)) });
             }
           }
           rewrites.delete(baseFragment.id);
           continue;
         }
         const update = updates.get(baseFragment.id);
-        if (update === undefined) chunks.push(field.encoded);
+        if (update === undefined) fragmentChunks.push({ id: baseFragment.id, bytes: field.encoded });
         else {
-          chunks.push(encodeProtoBytes(2, encodeFragment(
+          fragmentChunks.push({ id: update.fragment.id, bytes: encodeProtoBytes(2, encodeFragment(
             update.fragment,
             update.preserveFrom,
             update.appendedFiles,
             update.updatedFiles,
             update.removedFiles,
             update.replaceOverlays,
-          )));
+          )) });
           updates.delete(baseFragment.id);
         }
         continue;
@@ -492,7 +511,14 @@ function encodeManifestProto(
       throw new LanceError('INVALID_ARGUMENT', 'Cannot rewrite a fragment that is absent from the base manifest');
     }
     for (const fragment of appendedFragments) {
-      chunks.push(encodeProtoBytes(2, encodeFragment(fragment)));
+      fragmentChunks.push({ id: fragment.id, bytes: encodeProtoBytes(2, encodeFragment(fragment)) });
+    }
+    fragmentChunks.sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
+    for (let index = 0; index < fragmentChunks.length; index += 1) {
+      if (index > 0 && fragmentChunks[index - 1]!.id === fragmentChunks[index]!.id) {
+        throw new LanceError('INVALID_ARGUMENT', 'Manifest fragment IDs must be unique');
+      }
+      chunks.push(fragmentChunks[index]!.bytes);
     }
     chunks.push(encodeProtoUint(3, manifest.version));
     if (indexSectionPosition !== undefined) {
@@ -515,13 +541,20 @@ function encodeManifestProto(
     if (manifest.fragmentTreePresent) {
       chunks.push(encodeProtoBytes(22, encodeFragmentTreeMetadata(manifest.fragmentTree!)));
     }
+    chunks.push(...encodeCommitMetadata(manifest));
     return concatBytes(chunks);
   }
   const chunks: Uint8Array[] = [];
   for (const field of manifest.fields) {
     chunks.push(encodeProtoBytes(1, encodeLanceFieldDescriptor(field)));
   }
-  for (const fragment of manifest.fragments) chunks.push(encodeProtoBytes(2, encodeFragment(fragment)));
+  const fragments = [...manifest.fragments].sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
+  for (let index = 0; index < fragments.length; index += 1) {
+    if (index > 0 && fragments[index - 1]!.id === fragments[index]!.id) {
+      throw new LanceError('INVALID_ARGUMENT', 'Manifest fragment IDs must be unique');
+    }
+    chunks.push(encodeProtoBytes(2, encodeFragment(fragments[index]!)));
+  }
   chunks.push(encodeProtoUint(3, manifest.version));
   for (const [key, value] of manifest.schemaMetadata) {
     chunks.push(encodeProtoBytes(5, encodeBytesMapEntry(key, value)));
@@ -558,6 +591,7 @@ function encodeManifestProto(
   if (manifest.fragmentTreePresent) {
     chunks.push(encodeProtoBytes(22, encodeFragmentTreeMetadata(manifest.fragmentTree!)));
   }
+  chunks.push(...encodeCommitMetadata(manifest));
   return concatBytes(chunks);
 }
 
@@ -603,6 +637,7 @@ export function writeLanceManifestFile(
     }[];
   } = {},
 ): Uint8Array {
+  assertLanceWritableManifest(manifest);
   if ((manifest.indexSectionPosition !== undefined) !== (options.indexSection !== undefined)) {
     throw new LanceError('INVALID_ARGUMENT', 'Manifest index metadata must be preserved when writing a new version');
   }

@@ -57,6 +57,7 @@ import {
 } from '../file/primitive-writer.js';
 import type { LancePrimitiveValue } from '../file/primitive-reader.js';
 import type { LanceWritableStorage } from '../io/storage.js';
+import { writeVerifiedLanceFile } from '../io/immutable-file.js';
 import { storageForLanceBranch } from '../io/branch-storage.js';
 import { readExact } from '../io/random-access-file.js';
 import {
@@ -89,6 +90,7 @@ import {
   writeLanceManifestFile,
 } from './manifest-writer.js';
 import {
+  assertLanceWritableManifest,
   type LanceFragmentTreeMutation,
   getLanceManifestFragmentOverlays,
   getEncodedLanceManifestFragmentFields,
@@ -215,6 +217,15 @@ function openPublishedLanceDataset(
   return LanceDataset.open(storage, { ...options, version });
 }
 
+async function openWritableLanceDataset(
+  storage: LanceWritableStorage,
+  options: ReturnType<typeof datasetOpenOptions>,
+): Promise<LanceDataset> {
+  const dataset = await LanceDataset.open(storage, options);
+  assertLanceWritableManifest(dataset.manifest);
+  return dataset;
+}
+
 export interface LanceExternalManifestOptions {
   readonly externalManifestStore?: LanceExternalManifestStore;
 }
@@ -286,7 +297,7 @@ async function writeManifestAtPath(
   path: string,
   contents: Uint8Array,
 ): Promise<void> {
-  if (await storage.writeIfAbsent(path, contents)) return;
+  if (await writeVerifiedLanceFile(storage, path, contents)) return;
   if (!await manifestBytesMatch(storage, path, contents)) {
     throw new LanceError('CORRUPT_FILE', 'An existing Lance manifest path contains different bytes');
   }
@@ -327,7 +338,7 @@ async function publishLanceManifest(
     ? ''
     : `tree/${options.branch}/`;
   const stagedPath = `${branchPrefix}${canonicalPath}-${uuidV4().text}`;
-  if (!await storage.writeIfAbsent(stagedPath, manifestBytes)) {
+  if (!await writeVerifiedLanceFile(storage, stagedPath, manifestBytes)) {
     throw new LanceError('IO_FAILURE', 'Generated staged Lance manifest path already exists');
   }
   if (options.signal?.aborted) {
@@ -723,7 +734,29 @@ function appendArrowStructChild(
   fields.push(arrowField(field, id, parentId, 'leaf', arrowFieldLogicalType(field)));
 }
 
+function validateArrowFieldNames(fields: readonly ArrowField[], parent?: string): void {
+  const names = new Set<string>();
+  for (const field of fields) {
+    if (names.has(field.name)) {
+      throw new LanceError('INVALID_ARGUMENT', `Duplicate Arrow field name ${JSON.stringify(field.name)}`);
+    }
+    names.add(field.name);
+    if (parent === undefined && (field.name.length === 0 || field.name.includes('.') ||
+        field.name === '_rowid' || field.name === '_rowaddr')) {
+      throw new LanceError('INVALID_ARGUMENT', `Invalid top-level Lance field name ${JSON.stringify(field.name)}`);
+    }
+    if (field.type instanceof Struct) validateArrowFieldNames(field.type.children, field.name);
+    else if (field.type instanceof List || field.type instanceof LargeList || field.type instanceof FixedSizeList) {
+      validateArrowFieldNames([field.type.valueField], field.name);
+    } else if (field.type instanceof Map_) {
+      const entries = field.type.children[0];
+      if (entries !== undefined) validateArrowFieldNames([entries], field.name);
+    }
+  }
+}
+
 function convertArrowSchema(schema: Table['schema'] | RecordBatch['schema']): ArrowSchemaConversion {
+  validateArrowFieldNames(schema.fields);
   const fields: LanceFieldDescriptor[] = [];
   const roots: { arrow: ArrowField; descriptor: LanceFieldDescriptor }[] = [];
   let nextId = 0;
@@ -1948,13 +1981,13 @@ async function writePreparedBlobPayloads(
   try {
     for (const sidecar of prepared.sidecars) {
       const path = `data/${directory}${fileKey}/${blobSidecarName(sidecar.id)}`;
-      if (!await storage.writeIfAbsent(path, sidecar.contents)) {
+      if (!await writeVerifiedLanceFile(storage, path, sidecar.contents)) {
         throw new LanceError('IO_FAILURE', 'Generated Blob sidecar path already exists');
       }
       writtenPaths.push(path);
     }
     for (const blob of prepared.managedBlobs) {
-      if (!await storage.writeIfAbsent(blob.path, blob.contents)) {
+      if (!await writeVerifiedLanceFile(storage, blob.path, blob.contents)) {
         throw new LanceError('IO_FAILURE', 'Generated Managed Blob path already exists');
       }
       writtenPaths.push(blob.path);
@@ -2032,51 +2065,6 @@ function dataFileMetadata(
     fileMetadataSizeBytes: 0n,
     ...(baseId === undefined ? {} : { baseId }),
   };
-}
-
-function branchRootBaseId(
-  storage: LanceWritableStorage,
-  manifest: LanceManifest,
-  branch: string | undefined,
-): number | undefined {
-  if (branch === undefined || branch === 'main') return undefined;
-  let expectedRoot: string | undefined;
-  const rootUri = storage.getRootUri?.();
-  if (rootUri !== undefined) {
-    try {
-      const root = new URL(rootUri);
-      if (!root.pathname.endsWith('/')) root.pathname += '/';
-      expectedRoot = new URL(`tree/${branch}/`, root).href.replace(/\/+$/u, '');
-    } catch {
-      expectedRoot = undefined;
-    }
-  }
-  const datasetRoots = manifest.basePaths.filter((base) => base.isDatasetRoot);
-  if (expectedRoot !== undefined) {
-    const exact = datasetRoots.find((base) => {
-      try {
-        return new URL(base.path).href.replace(/\/+$/u, '') === expectedRoot;
-      } catch {
-        return base.path.replace(/\/+$/u, '') === expectedRoot;
-      }
-    });
-    if (exact !== undefined) return exact.id;
-  }
-  const suffix = `/tree/${branch}`;
-  const matches = datasetRoots.filter((base) => {
-    try {
-      const path = new URL(base.path).pathname.replace(/\/+$/u, '');
-      return path === suffix.slice(1) || path.endsWith(suffix);
-    } catch {
-      const path = base.path.replace(/\/+$/u, '');
-      return path === suffix.slice(1) || path.endsWith(suffix);
-    }
-  });
-  if (matches.length === 1) return matches[0]!.id;
-  throw new LanceError(
-    'UNSUPPORTED_FEATURE',
-    `Lance branch ${branch} does not have a unique dataset-root base path for writing`,
-  );
 }
 
 function assertSchemaFileVersion(schema: LanceSchemaDescriptor, version: LanceFileVersion): void {
@@ -2337,7 +2325,7 @@ export interface UpdateLanceDatasetMetadata {
   readonly fieldMetadata?: ReadonlyMap<number, LanceStringMapUpdate>;
 }
 
-export interface UpdateLanceDatasetMetadataOptions extends LanceDatasetWriteOptions {
+export interface UpdateLanceDatasetMetadataOptions extends LanceDatasetWriteOptions, LanceVersionPrecondition {
   /** Selects the branch to update. Defaults to `main`. */
   readonly branch?: string;
   readonly enableUnstableDataOverlayFiles?: boolean;
@@ -2541,7 +2529,7 @@ async function updateFragmentTreeStateForCommit(
   );
   for (const object of snapshot.objects) {
     signal?.throwIfAborted();
-    if (!await storage.writeIfAbsent(object.path, object.contents)) {
+    if (!await writeVerifiedLanceFile(storage, object.path, object.contents)) {
       throw new LanceError('IO_FAILURE', 'Generated Lance fragment-tree object path already exists');
     }
   }
@@ -2642,11 +2630,11 @@ export async function createLanceDataset(
     await writePreparedBlobPayloads(storage, dataPath, prepared);
   }
   for (const object of fragmentTreeSnapshot?.objects ?? []) {
-    if (!await storage.writeIfAbsent(object.path, object.contents)) {
+    if (!await writeVerifiedLanceFile(storage, object.path, object.contents)) {
       throw new LanceError('IO_FAILURE', 'Generated Lance fragment-tree object path already exists');
     }
   }
-  if (!await storage.writeIfAbsent(`_transactions/${transactionFile}`, transaction)) {
+  if (!await writeVerifiedLanceFile(storage, `_transactions/${transactionFile}`, transaction)) {
     throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
   }
   const manifestBytes = writeLanceManifestFile(manifest, {
@@ -3071,7 +3059,7 @@ export async function createLanceZoneMapIndex(
   }
   validateSchemaFieldId(fieldId);
   const openOptions = datasetOpenOptions(options);
-  let current = await LanceDataset.open(storage, openOptions);
+  let current = await openWritableLanceDataset(storage, openOptions);
   let retries = 0;
   while (true) {
     options.signal?.throwIfAborted();
@@ -3114,7 +3102,7 @@ export async function createLanceZoneMapIndex(
     let published: boolean | undefined = false;
     const nextVersion = current.version + 1n;
     try {
-      if (!await storage.writeIfAbsent(segment.filePath, segment.fileContents)) {
+      if (!await writeVerifiedLanceFile(storage, segment.filePath, segment.fileContents)) {
         throw new LanceError('IO_FAILURE', 'Generated Zone Map index path already exists');
       }
       wroteIndex = true;
@@ -3126,7 +3114,7 @@ export async function createLanceZoneMapIndex(
         segment.metadata,
         updatedSection.removedMetadata,
       );
-      if (!await storage.writeIfAbsent(`_transactions/${transactionFile}`, transaction)) {
+      if (!await writeVerifiedLanceFile(storage, `_transactions/${transactionFile}`, transaction)) {
         throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
       }
       wroteTransaction = true;
@@ -3157,7 +3145,7 @@ export async function createLanceZoneMapIndex(
       }
     }
     if (published) return openPublishedLanceDataset(storage, openOptions, nextVersion);
-    const latest = await LanceDataset.open(storage, openOptions);
+    const latest = await openWritableLanceDataset(storage, openOptions);
     if (latest.version <= current.version) {
       throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
     }
@@ -3215,7 +3203,7 @@ export async function createLanceFtsIndex(
   });
   tokenizeLanceBaseText('', tokenizer);
 
-  let current = await LanceDataset.open(storage, openOptions);
+  let current = await openWritableLanceDataset(storage, openOptions);
   let retries = 0;
   while (true) {
     options.signal?.throwIfAborted();
@@ -3268,7 +3256,7 @@ export async function createLanceFtsIndex(
     ): Promise<void> => {
       for (const file of files) {
         const path = `_indices/${indexUuid.text}/${file.path}`;
-        if (!await storage.writeIfAbsent(path, file.contents)) {
+        if (!await writeVerifiedLanceFile(storage, path, file.contents)) {
           throw new LanceError('IO_FAILURE', 'Generated FTS index path already exists');
         }
         wrotePaths.push(path);
@@ -3314,7 +3302,7 @@ export async function createLanceFtsIndex(
         updatedSection.removedMetadata,
       );
       transactionPath = `_transactions/${transactionFile}`;
-      if (!await storage.writeIfAbsent(transactionPath, transaction)) {
+      if (!await writeVerifiedLanceFile(storage, transactionPath, transaction)) {
         throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
       }
       wroteTransaction = true;
@@ -3343,7 +3331,7 @@ export async function createLanceFtsIndex(
     if (published) return openPublishedLanceDataset(storage, openOptions, nextVersion);
     await cleanup();
 
-    const latest = await LanceDataset.open(storage, openOptions);
+    const latest = await openWritableLanceDataset(storage, openOptions);
     if (latest.version <= current.version) {
       throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
     }
@@ -3368,7 +3356,7 @@ export async function createLanceBTreeIndex(
   }
   validateSchemaFieldId(fieldId);
   const openOptions = datasetOpenOptions(options);
-  let current = await LanceDataset.open(storage, openOptions);
+  let current = await openWritableLanceDataset(storage, openOptions);
   let retries = 0;
   while (true) {
     options.signal?.throwIfAborted();
@@ -3424,11 +3412,11 @@ export async function createLanceBTreeIndex(
     let published: boolean | undefined = false;
     const nextVersion = current.version + 1n;
     try {
-      if (!await storage.writeIfAbsent(segment.pageLookupPath, segment.pageLookupContents)) {
+      if (!await writeVerifiedLanceFile(storage, segment.pageLookupPath, segment.pageLookupContents)) {
         throw new LanceError('IO_FAILURE', 'Generated BTree page lookup path already exists');
       }
       wrotePageLookup = true;
-      if (!await storage.writeIfAbsent(segment.pageDataPath, segment.pageDataContents)) {
+      if (!await writeVerifiedLanceFile(storage, segment.pageDataPath, segment.pageDataContents)) {
         throw new LanceError('IO_FAILURE', 'Generated BTree page data path already exists');
       }
       wrotePageData = true;
@@ -3441,7 +3429,7 @@ export async function createLanceBTreeIndex(
         segment.metadata,
         updatedSection.removedMetadata,
       );
-      if (!await storage.writeIfAbsent(`_transactions/${transactionFile}`, transaction)) {
+      if (!await writeVerifiedLanceFile(storage, `_transactions/${transactionFile}`, transaction)) {
         throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
       }
       wroteTransaction = true;
@@ -3468,7 +3456,7 @@ export async function createLanceBTreeIndex(
       if (published === false) await cleanup();
     }
 
-    const latest = await LanceDataset.open(storage, openOptions);
+    const latest = await openWritableLanceDataset(storage, openOptions);
     if (latest.version <= current.version) {
       throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
     }
@@ -3493,7 +3481,7 @@ export async function createLanceBitmapIndex(
   }
   validateSchemaFieldId(fieldId);
   const openOptions = datasetOpenOptions(options);
-  let current = await LanceDataset.open(storage, openOptions);
+  let current = await openWritableLanceDataset(storage, openOptions);
   let retries = 0;
   while (true) {
     options.signal?.throwIfAborted();
@@ -3547,7 +3535,7 @@ export async function createLanceBitmapIndex(
     let published: boolean | undefined = false;
     const nextVersion = current.version + 1n;
     try {
-      if (!await storage.writeIfAbsent(segment.filePath, segment.fileContents)) {
+      if (!await writeVerifiedLanceFile(storage, segment.filePath, segment.fileContents)) {
         throw new LanceError('IO_FAILURE', 'Generated Bitmap index path already exists');
       }
       wroteIndex = true;
@@ -3559,7 +3547,7 @@ export async function createLanceBitmapIndex(
         segment.metadata,
         updatedSection.removedMetadata,
       );
-      if (!await storage.writeIfAbsent(`_transactions/${transactionFile}`, transaction)) {
+      if (!await writeVerifiedLanceFile(storage, `_transactions/${transactionFile}`, transaction)) {
         throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
       }
       wroteTransaction = true;
@@ -3588,7 +3576,7 @@ export async function createLanceBitmapIndex(
     if (published) return openPublishedLanceDataset(storage, openOptions, nextVersion);
     await cleanup();
 
-    const latest = await LanceDataset.open(storage, openOptions);
+    const latest = await openWritableLanceDataset(storage, openOptions);
     if (latest.version <= current.version) {
       throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
     }
@@ -3623,7 +3611,7 @@ export async function createLanceBloomFilterIndex(
   }
   validateSchemaFieldId(fieldId);
   const openOptions = datasetOpenOptions(options);
-  let current = await LanceDataset.open(storage, openOptions);
+  let current = await openWritableLanceDataset(storage, openOptions);
   let retries = 0;
   while (true) {
     options.signal?.throwIfAborted();
@@ -3667,7 +3655,7 @@ export async function createLanceBloomFilterIndex(
     let published: boolean | undefined = false;
     const nextVersion = current.version + 1n;
     try {
-      if (!await storage.writeIfAbsent(segment.filePath, segment.fileContents)) {
+      if (!await writeVerifiedLanceFile(storage, segment.filePath, segment.fileContents)) {
         throw new LanceError('IO_FAILURE', 'Generated Bloom Filter index path already exists');
       }
       wroteIndex = true;
@@ -3679,7 +3667,7 @@ export async function createLanceBloomFilterIndex(
         segment.metadata,
         updatedSection.removedMetadata,
       );
-      if (!await storage.writeIfAbsent(`_transactions/${transactionFile}`, transaction)) {
+      if (!await writeVerifiedLanceFile(storage, `_transactions/${transactionFile}`, transaction)) {
         throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
       }
       wroteTransaction = true;
@@ -3708,7 +3696,7 @@ export async function createLanceBloomFilterIndex(
     if (published) return openPublishedLanceDataset(storage, openOptions, nextVersion);
     await cleanup();
 
-    const latest = await LanceDataset.open(storage, openOptions);
+    const latest = await openWritableLanceDataset(storage, openOptions);
     if (latest.version <= current.version) {
       throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
     }
@@ -3900,7 +3888,7 @@ async function createLanceIvfIndex(
 
   validateSchemaFieldId(fieldId);
   const openOptions = datasetOpenOptions(options);
-  let current = await LanceDataset.open(storage, openOptions);
+  let current = await openWritableLanceDataset(storage, openOptions);
   let retries = 0;
   while (true) {
     options.signal?.throwIfAborted();
@@ -4041,15 +4029,15 @@ async function createLanceIvfIndex(
     let published: boolean | undefined = false;
     const nextVersion = current.version + 1n;
     try {
-      if (!await storage.writeIfAbsent(indexPath, segment.indexFileContents)) {
+      if (!await writeVerifiedLanceFile(storage, indexPath, segment.indexFileContents)) {
         throw new LanceError('IO_FAILURE', `Generated ${indexTypeLabel} index path already exists`);
       }
       wroteIndex = true;
-      if (!await storage.writeIfAbsent(auxiliaryPath, segment.auxiliaryFileContents)) {
+      if (!await writeVerifiedLanceFile(storage, auxiliaryPath, segment.auxiliaryFileContents)) {
         throw new LanceError('IO_FAILURE', `Generated ${indexTypeLabel} auxiliary path already exists`);
       }
       wroteAuxiliary = true;
-      if (!await storage.writeIfAbsent('_transactions/' + transactionFile, transaction)) {
+      if (!await writeVerifiedLanceFile(storage, '_transactions/' + transactionFile, transaction)) {
         throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
       }
       wroteTransaction = true;
@@ -4080,7 +4068,7 @@ async function createLanceIvfIndex(
     }
     await cleanup();
 
-    const latest = await LanceDataset.open(storage, openOptions);
+    const latest = await openWritableLanceDataset(storage, openOptions);
     if (latest.version <= current.version) {
       throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
     }
@@ -4089,6 +4077,24 @@ async function createLanceIvfIndex(
     }
     current = latest;
     retries += 1;
+  }
+}
+
+const REBASEABLE_DATASET_OPERATIONS = new Set([
+  100, 101, 103, 104, 105, 107, 108, 109, 110, 111, 114, 115,
+]);
+
+function assertRebaseSchemaUnchanged(previous: LanceManifest, current: LanceManifest): void {
+  const before = previous.fields;
+  const after = current.fields;
+  if (before.length !== after.length || before.some((field, index) => {
+    const other = after[index]!;
+    return field.id !== other.id || field.parentId !== other.parentId || field.name !== other.name ||
+      field.logicalType !== other.logicalType || field.nullable !== other.nullable || field.kind !== other.kind ||
+      !byteMapsEqual(field.metadata, other.metadata);
+  }) || ((previous.readerFeatureFlags ^ current.readerFeatureFlags) & 2n) !== 0n ||
+      previous.dataFormat?.version !== current.dataFormat?.version) {
+    throw new LanceError('CONFLICT', 'Lance dataset schema changed while the operation was being prepared');
   }
 }
 
@@ -4111,7 +4117,7 @@ async function assertAppendCompatibleCommits(
     } catch (error) {
       throw new LanceError('CONFLICT', `Append cannot read the transaction for version ${version}`, { cause: error });
     }
-    if (operation !== 100 && operation !== 103) {
+    if (operation === undefined || !REBASEABLE_DATASET_OPERATIONS.has(operation)) {
       throw new LanceError('CONFLICT', `Append cannot automatically rebase across version ${version}`);
     }
   }
@@ -4136,7 +4142,7 @@ async function assertAppendDeleteCompatibleCommits(
     } catch (error) {
       throw new LanceError('CONFLICT', 'Row mutation cannot read the transaction for version ' + version, { cause: error });
     }
-    if (operation !== 100 && operation !== 101 && operation !== 103) {
+    if (operation === undefined || !REBASEABLE_DATASET_OPERATIONS.has(operation)) {
       throw new LanceError('CONFLICT', 'Row mutation cannot automatically rebase across version ' + version);
     }
   }
@@ -4882,7 +4888,8 @@ function rewriteableIndexKind(
       (metadata.indexVersion === 0 || metadata.indexVersion === 1)) return 'zone_map';
   if (typeUrl.endsWith('lance.index.pb.vectorindexdetails') &&
       (metadata.indexVersion === 3 || metadata.indexVersion === 4)) return 'vector';
-  if (typeUrl.endsWith('lance.index.pb.invertedindexdetails') &&
+  if ((typeUrl.endsWith('lance.index.pb.invertedindexdetails') ||
+      typeUrl.endsWith('lance.table.invertedindexdetails')) &&
       (metadata.indexVersion === 0 || metadata.indexVersion === 3)) return 'fts';
   return undefined;
 }
@@ -4991,15 +4998,40 @@ async function writePrimitiveLanceFileIfAbsent(
 ): Promise<{ readonly created: boolean; readonly fileSizeBytes: bigint }> {
   if (storage.writeIfAbsentStream !== undefined) {
     let fileSizeBytes = 0n;
-    const created = await storage.writeIfAbsentStream(path, async (writeChunk) => {
-      fileSizeBytes = await writePrimitiveLanceFileToSink(input, writeChunk);
-      return fileSizeBytes;
-    });
-    return { created, fileSizeBytes };
+    let failure: { readonly error: unknown } | undefined;
+    try {
+      const created = await storage.writeIfAbsentStream(path, async (writeChunk) => {
+        fileSizeBytes = await writePrimitiveLanceFileToSink(input, writeChunk);
+        return fileSizeBytes;
+      });
+      if (created) return { created, fileSizeBytes };
+    } catch (error) {
+      failure = { error };
+    }
+    try {
+      const file = await storage.open(path);
+      try {
+        let offset = 0n;
+        const mismatch = new Error('Lance file contents differ');
+        fileSizeBytes = await writePrimitiveLanceFileToSink(input, async (chunk) => {
+          if (offset + BigInt(chunk.byteLength) > file.size) throw mismatch;
+          const existing = await readExact(file, offset, chunk.byteLength);
+          if (existing.some((value, index) => value !== chunk[index])) throw mismatch;
+          offset += BigInt(chunk.byteLength);
+        });
+        if (offset === file.size) return { created: true, fileSizeBytes };
+      } finally {
+        await file.close?.();
+      }
+    } catch {
+      // An unverified write must retain its original outcome.
+    }
+    if (failure !== undefined) throw failure.error;
+    return { created: false, fileSizeBytes };
   }
   const contents = writePrimitiveLanceFile(input);
   return {
-    created: await storage.writeIfAbsent(path, contents),
+    created: await writeVerifiedLanceFile(storage, path, contents),
     fileSizeBytes: BigInt(contents.byteLength),
   };
 }
@@ -5347,7 +5379,7 @@ async function rebuildFtsIndexForRewrite(
   ): Promise<void> => {
     for (const output of files) {
       const path = `_indices/${uuid.text}/${output.path}`;
-      if (!await storage.writeIfAbsent(path, output.contents)) {
+      if (!await writeVerifiedLanceFile(storage, path, output.contents)) {
         throw new LanceError('IO_FAILURE', 'Generated compacted FTS index path already exists');
       }
       artifacts.push(path);
@@ -5530,7 +5562,7 @@ async function rebuildIndexesForRewrite(
     }
 
     for (const file of files) {
-      if (!await storage.writeIfAbsent(file.path, file.contents)) {
+      if (!await writeVerifiedLanceFile(storage, file.path, file.contents)) {
         throw new LanceError('IO_FAILURE', 'Generated compacted index path already exists');
       }
       artifacts.push(file.path);
@@ -5849,7 +5881,7 @@ export async function projectLanceSchema(
 
   options.signal?.throwIfAborted();
   const openOptions = datasetOpenOptions(options);
-  let current = await LanceDataset.open(storage, openOptions);
+  let current = await openWritableLanceDataset(storage, openOptions);
   let retries = 0;
   while (true) {
     options.signal?.throwIfAborted();
@@ -5875,7 +5907,7 @@ export async function projectLanceSchema(
     const transactionUuid = uuidV4().text;
     const transactionFile = current.version + '-' + transactionUuid + '.txn';
     const transaction = encodeProjectTransaction(current.version, transactionUuid, fields);
-    if (!await storage.writeIfAbsent('_transactions/' + transactionFile, transaction)) {
+    if (!await writeVerifiedLanceFile(storage, '_transactions/' + transactionFile, transaction)) {
       throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
     }
     const nextVersion = current.version + 1n;
@@ -5908,7 +5940,7 @@ export async function projectLanceSchema(
       return openPublishedLanceDataset(storage, openOptions, nextVersion);
     }
 
-    const latest = await LanceDataset.open(storage, openOptions);
+    const latest = await openWritableLanceDataset(storage, openOptions);
     if (latest.version <= current.version) {
       throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
     }
@@ -6316,6 +6348,7 @@ export async function updateLanceDatasetMetadata(
   updates: UpdateLanceDatasetMetadata,
   options: UpdateLanceDatasetMetadataOptions = {},
 ): Promise<LanceDataset> {
+  validateExpectedVersion(options.expectedVersion);
   storage = storageForLanceBranch(storage, options.branch);
   const maxCommitRetries = options.maxCommitRetries ?? 8;
   if (!Number.isSafeInteger(maxCommitRetries) || maxCommitRetries < 0) {
@@ -6324,7 +6357,8 @@ export async function updateLanceDatasetMetadata(
   const normalizedUpdates = normalizeMetadataUpdates(updates);
   options.signal?.throwIfAborted();
   const openOptions = datasetOpenOptions(options);
-  let current = await LanceDataset.open(storage, openOptions);
+  let current = await openWritableLanceDataset(storage, openOptions);
+  requireExpectedVersion(options.expectedVersion, current);
   let retries = 0;
   while (true) {
     options.signal?.throwIfAborted();
@@ -6377,7 +6411,7 @@ export async function updateLanceDatasetMetadata(
     const transactionUuid = uuidV4().text;
     const transactionFile = current.version + '-' + transactionUuid + '.txn';
     const transaction = encodeUpdateConfigTransaction(current.version, transactionUuid, normalizedUpdates);
-    if (!await storage.writeIfAbsent('_transactions/' + transactionFile, transaction)) {
+    if (!await writeVerifiedLanceFile(storage, '_transactions/' + transactionFile, transaction)) {
       throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
     }
     const nextVersion = current.version + 1n;
@@ -6418,10 +6452,11 @@ export async function updateLanceDatasetMetadata(
       return openPublishedLanceDataset(storage, openOptions, nextVersion);
     }
 
-    const latest = await LanceDataset.open(storage, openOptions);
+    const latest = await openWritableLanceDataset(storage, openOptions);
     if (latest.version <= current.version) {
       throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
     }
+    requireUnchangedVersion(options.expectedVersion);
     if (retries >= maxCommitRetries) {
       throw new LanceError('CONFLICT', 'Metadata update could not commit within the configured retry limit');
     }
@@ -6483,8 +6518,7 @@ export async function addLanceColumns(
   }
   options.signal?.throwIfAborted();
   const openOptions = datasetOpenOptions(options);
-  let current = await LanceDataset.open(storage, openOptions);
-  const writeBaseId = branchRootBaseId(storage, current.manifest, options.branch);
+  let current = await openWritableLanceDataset(storage, openOptions);
   const converted = convertArrowSchema(schema);
   if (converted.schema.fields.some((field) =>
     (field.kind === 'repeated' && field.logicalType === 'map') || isPackedStructField(field) ||
@@ -6630,7 +6664,7 @@ export async function addLanceColumns(
           dataPath,
           fileVersion!,
           undefined,
-          writeBaseId,
+          undefined,
         );
         appendedFiles.push(dataFile);
         updated = { ...fragment, files: [...fragment.files, dataFile] };
@@ -6648,7 +6682,7 @@ export async function addLanceColumns(
       schemaMetadata,
       preservesNullability,
     );
-    if (!await storage.writeIfAbsent('_transactions/' + transactionFile, transaction)) {
+    if (!await writeVerifiedLanceFile(storage, '_transactions/' + transactionFile, transaction)) {
       throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
     }
     const fragmentsById = new Map(updatedFragments.map((update) => [update.fragment.id, update.fragment]));
@@ -6698,7 +6732,7 @@ export async function addLanceColumns(
       return openPublishedLanceDataset(storage, openOptions, nextVersion);
     }
 
-    const latest = await LanceDataset.open(storage, openOptions);
+    const latest = await openWritableLanceDataset(storage, openOptions);
     if (latest.version <= current.version) {
       throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
     }
@@ -6726,8 +6760,7 @@ export async function replaceLanceColumns(
   }
   options.signal?.throwIfAborted();
   const openOptions = datasetOpenOptions(options);
-  const current = await LanceDataset.open(storage, openOptions);
-  const writeBaseId = branchRootBaseId(storage, current.manifest, options.branch);
+  const current = await openWritableLanceDataset(storage, openOptions);
   const dataChange = options.dataChange ?? true;
   if (selections.length === 0) return current;
 
@@ -6873,7 +6906,7 @@ export async function replaceLanceColumns(
       dataPath,
       version,
       item.physicalSchema,
-      writeBaseId,
+      undefined,
     );
     let state = fragmentStates.get(item.fragment.id);
     if (state === undefined) {
@@ -6979,7 +7012,7 @@ export async function replaceLanceColumns(
     replacements,
     dataChange,
   );
-  if (!await storage.writeIfAbsent('_transactions/' + transactionFile, transaction)) {
+  if (!await writeVerifiedLanceFile(storage, '_transactions/' + transactionFile, transaction)) {
     throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
   }
 
@@ -7038,15 +7071,15 @@ export async function appendLanceDataset(
 ): Promise<LanceDataset> {
   validateExpectedVersion(options.expectedVersion);
   storage = storageForLanceBranch(storage, options.branch);
-  const maxCommitRetries = options.maxCommitRetries ?? 8;
+  const maxCommitRetries = options.maxCommitRetries ?? 32;
   if (!Number.isSafeInteger(maxCommitRetries) || maxCommitRetries < 0) {
     throw new LanceError('INVALID_ARGUMENT', 'Maximum append retries must be a non-negative safe integer');
   }
   const arrowTable = readArrowTable(input);
   const openOptions = datasetOpenOptions(options);
-  let current = await LanceDataset.open(storage, openOptions);
+  let current = await openWritableLanceDataset(storage, openOptions);
+  const originalManifest = current.manifest;
   requireExpectedVersion(options.expectedVersion, current);
-  const writeBaseId = branchRootBaseId(storage, current.manifest, options.branch);
   assertArrowSchemaCompatibleForAppend(arrowTable.schema, current);
   if (arrowTable.numRows === 0) return current;
 
@@ -7079,7 +7112,7 @@ export async function appendLanceDataset(
     dataPath,
     version,
     prepared.schema,
-    writeBaseId,
+    undefined,
   );
   let retries = 0;
   const stableRowIds = (current.manifest.readerFeatureFlags & (1n << 1n)) !== 0n;
@@ -7109,7 +7142,7 @@ export async function appendLanceDataset(
     const transactionUuid = uuidV4().text;
     const transactionFile = `${current.version}-${transactionUuid}.txn`;
     const transaction = encodeAppendTransaction(current.version, transactionUuid, fragment);
-    if (!await storage.writeIfAbsent(`_transactions/${transactionFile}`, transaction)) {
+    if (!await writeVerifiedLanceFile(storage, `_transactions/${transactionFile}`, transaction)) {
       throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
     }
     const fragmentTree = current.manifest.fragmentTreePresent
@@ -7143,7 +7176,7 @@ export async function appendLanceDataset(
       return openPublishedLanceDataset(storage, openOptions, nextVersion);
     }
 
-    const latest = await LanceDataset.open(storage, openOptions);
+    const latest = await openWritableLanceDataset(storage, openOptions);
     if (latest.version <= current.version) {
       throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
     }
@@ -7152,7 +7185,10 @@ export async function appendLanceDataset(
       throw new LanceError('CONFLICT', 'Append could not commit within the configured retry limit');
     }
     await assertAppendCompatibleCommits(storage, current.version, latest.version, openOptions);
+    assertRebaseSchemaUnchanged(originalManifest, latest.manifest);
     current = latest;
+    const delay = Math.min(2 ** Math.min(retries, 6), 64) * (0.5 + Math.random());
+    await new Promise<void>((resolve) => setTimeout(resolve, delay));
     retries += 1;
   }
 }
@@ -7211,7 +7247,7 @@ function manifestFragmentsAfterRewrite(
   if (replacementById.size !== groups.reduce((total, group) => total + group.oldFragments.length, 0)) {
     throw new LanceError('INTERNAL_ERROR', 'Rewrite groups contain duplicate source fragments');
   }
-  return result;
+  return result.sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
 }
 
 /** Rewrites selected fragments, materializes deletions, and preserves row and Blob identity. */
@@ -7229,7 +7265,7 @@ export async function compactLanceDataset(
       (!Number.isSafeInteger(options.blobPackFileSizeThreshold) || options.blobPackFileSizeThreshold < 1)) {
     throw new LanceError('INVALID_ARGUMENT', 'Blob packed sidecar size threshold must be a positive safe integer');
   }
-  const current = await LanceDataset.open(storage, openOptions);
+  const current = await openWritableLanceDataset(storage, openOptions);
   const version = appendFileVersion(current.manifest.dataFormat?.version, options.fileVersion);
   const stableRowIds = (current.manifest.readerFeatureFlags & (1n << 1n)) !== 0n;
 
@@ -7344,7 +7380,7 @@ export async function compactLanceDataset(
       reserveUuid,
       outputFragmentCount,
     );
-    if (!await storage.writeIfAbsent(`_transactions/${reserveFile}`, reserveTransaction)) {
+    if (!await writeVerifiedLanceFile(storage, `_transactions/${reserveFile}`, reserveTransaction)) {
       throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
     }
     const indexSection = await readIndexSectionBytes(storage, current, options.signal);
@@ -7369,7 +7405,6 @@ export async function compactLanceDataset(
     reserved = await LanceDataset.open(storage, { ...openOptions, version: reserveVersion });
   }
 
-  const writeBaseId = branchRootBaseId(storage, reserved.manifest, options.branch);
   const descriptorIterators = new Map<number, AsyncIterator<LanceScanValue>>(
     blobFields.map((field) => [
       field.id,
@@ -7504,7 +7539,6 @@ export async function compactLanceDataset(
             ...(options.blobPackFileSizeThreshold === undefined
               ? {}
               : { blobPackFileSizeThreshold: options.blobPackFileSizeThreshold }),
-            ...(writeBaseId === undefined ? {} : { blobRewriteDataFileBaseId: writeBaseId }),
           },
           reserved.manifest.basePaths,
         );
@@ -7526,7 +7560,7 @@ export async function compactLanceDataset(
           dataPath,
           version,
           prepared.schema,
-          writeBaseId,
+          undefined,
         );
         if (nextId === undefined) {
           throw new LanceError('INTERNAL_ERROR', 'Compaction did not reserve replacement fragment IDs');
@@ -7581,7 +7615,7 @@ export async function compactLanceDataset(
       rewriteGroups,
       rewrittenIndexes.indices,
     );
-    if (!await storage.writeIfAbsent(`_transactions/${transactionFile}`, transaction)) {
+    if (!await writeVerifiedLanceFile(storage, `_transactions/${transactionFile}`, transaction)) {
       throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
     }
     const fragmentTree = reserved.manifest.fragmentTreePresent
@@ -7648,7 +7682,7 @@ export async function migrateLanceStableRowIds(
   storage = storageForLanceBranch(storage, options.branch);
   options.signal?.throwIfAborted();
   const openOptions = datasetOpenOptions(options);
-  const current = await LanceDataset.open(storage, openOptions);
+  const current = await openWritableLanceDataset(storage, openOptions);
   const stableRowIdsFlag = 1n << 1n;
   if (((current.manifest.readerFeatureFlags | current.manifest.writerFeatureFlags) & stableRowIdsFlag) !== 0n) {
     return current;
@@ -7688,7 +7722,7 @@ export async function migrateLanceStableRowIds(
     current.manifest.schemaMetadata,
     true,
   );
-  if (!await storage.writeIfAbsent('_transactions/' + transactionFile, transaction)) {
+  if (!await writeVerifiedLanceFile(storage, '_transactions/' + transactionFile, transaction)) {
     throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
   }
 
@@ -7744,9 +7778,8 @@ export async function deleteLanceRows(
     throw new LanceError('INVALID_ARGUMENT', 'Maximum delete retries must be a non-negative safe integer');
   }
   const openOptions = datasetOpenOptions(options);
-  let current = await LanceDataset.open(storage, openOptions);
+  let current = await openWritableLanceDataset(storage, openOptions);
   requireExpectedVersion(options.expectedVersion, current);
-  const writeBaseId = branchRootBaseId(storage, current.manifest, options.branch);
   const selectedOffsets = normalizeDeleteSelections(selections, current);
   const sourceFragments = new Map<bigint, LanceManifestFragment>();
   for (const [fragmentId, offsets] of selectedOffsets) {
@@ -7781,7 +7814,7 @@ export async function deleteLanceRows(
       const deletionUuid = uuidV4();
       const deletionId = opaqueDeletionId(deletionUuid.bytes);
       const deletionPath = '_deletions/' + fragmentId + '-' + current.version + '-' + deletionId + '.bin';
-      if (!await storage.writeIfAbsent(deletionPath, bitmap)) {
+      if (!await writeVerifiedLanceFile(storage, deletionPath, bitmap)) {
         throw new LanceError('IO_FAILURE', 'Generated Lance deletion file path already exists');
       }
       const deletionFile: LanceManifestFragment['deletionFile'] = {
@@ -7789,7 +7822,6 @@ export async function deleteLanceRows(
         readVersion: current.version,
         id: deletionId,
         numDeletedRows: BigInt(mergedOffsets.size),
-        ...(writeBaseId === undefined ? {} : { baseId: writeBaseId }),
       };
       updatedFragments.push({
         fragment: { ...fragment, deletionFile },
@@ -7801,7 +7833,7 @@ export async function deleteLanceRows(
     const transactionUuid = uuidV4().text;
     const transactionFile = current.version + '-' + transactionUuid + '.txn';
     const transaction = encodeDeleteTransaction(current.version, transactionUuid, updatedFragments);
-    if (!await storage.writeIfAbsent('_transactions/' + transactionFile, transaction)) {
+    if (!await writeVerifiedLanceFile(storage, '_transactions/' + transactionFile, transaction)) {
       throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
     }
     const updatedById = new Map(updatedFragments.map((update) => [update.fragment.id, update.fragment]));
@@ -7839,7 +7871,7 @@ export async function deleteLanceRows(
       return openPublishedLanceDataset(storage, openOptions, nextVersion);
     }
 
-    const latest = await LanceDataset.open(storage, openOptions);
+    const latest = await openWritableLanceDataset(storage, openOptions);
     if (latest.version <= current.version) {
       throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
     }
@@ -7873,12 +7905,10 @@ export async function updateLanceRows(
     throw new LanceError('INVALID_ARGUMENT', 'Maximum update retries must be a non-negative safe integer');
   }
   const openOptions = datasetOpenOptions(options);
-  let current = await LanceDataset.open(storage, openOptions);
+  let current = await openWritableLanceDataset(storage, openOptions);
+  const originalManifest = current.manifest;
   requireExpectedVersion(options.expectedVersion, current);
-  const writeBaseId = branchRootBaseId(storage, current.manifest, options.branch);
-  if (((current.manifest.readerFeatureFlags | current.manifest.writerFeatureFlags) & 2n) !== 0n) {
-    throw new LanceError('UNSUPPORTED_FEATURE', 'Row updates on stable-row-id datasets require row-id sequence writing');
-  }
+  const stableRowIds = ((current.manifest.readerFeatureFlags | current.manifest.writerFeatureFlags) & 2n) !== 0n;
 
   const seenFragments = new Set<bigint>();
   const prepared: {
@@ -7939,6 +7969,50 @@ export async function updateLanceRows(
   }
   if (prepared.length === 0) return current;
 
+  const lineage = new Map<bigint, { readonly rowIds: readonly bigint[]; readonly createdAt: readonly bigint[] }>();
+  if (stableRowIds) {
+    const patches = new Map(prepared.map((patch) => [patch.fragmentId, patch]));
+    let visibleStart = 0n;
+    const readOptions = options.signal === undefined ? {} : { signal: options.signal };
+    for (const fragment of current.manifest.fragments) {
+      options.signal?.throwIfAborted();
+      const deleted = await current.getFragmentDeletionVector(fragment.id, readOptions);
+      const patch = patches.get(fragment.id);
+      if (patch !== undefined) {
+        const deletedOffsets = [...deleted.values()].sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
+        const visibleIndices = patch.rowOffsets.map((offset) => {
+          let low = 0;
+          let high = deletedOffsets.length;
+          while (low < high) {
+            const middle = Math.floor((low + high) / 2);
+            if (deletedOffsets[middle]! < offset) low = middle + 1;
+            else high = middle;
+          }
+          return visibleStart + offset - BigInt(low);
+        });
+        const batch = await current.take(visibleIndices, [-3, -4], readOptions);
+        const ids = batch.getChildAt(0);
+        const created = batch.getChildAt(1);
+        if (ids === null || created === null || batch.numRows !== patch.rowOffsets.length) {
+          throw new LanceError('CORRUPT_FILE', 'Row update selection is missing stable row lineage');
+        }
+        const rowIds: bigint[] = [];
+        const createdAt: bigint[] = [];
+        for (let index = 0; index < batch.numRows; index += 1) {
+          const rowId = ids.get(index);
+          const version = created.get(index);
+          if (typeof rowId !== 'bigint' || typeof version !== 'bigint') {
+            throw new LanceError('CORRUPT_FILE', 'Row update lineage must contain uint64 values');
+          }
+          rowIds.push(rowId);
+          createdAt.push(version);
+        }
+        lineage.set(fragment.id, { rowIds, createdAt });
+      }
+      visibleStart += fragment.physicalRows - deleted.cardinality;
+    }
+  }
+
   const version = appendFileVersion(current.manifest.dataFormat?.version, options.fileVersion);
   const currentRoots = current.manifest.fields.filter((field) => field.parentId === -1);
   const lanceSchema = {
@@ -7991,7 +8065,7 @@ export async function updateLanceRows(
       dataPath,
       version,
       blobPayloads.schema,
-      writeBaseId,
+      undefined,
     );
     staged.push({
       fragmentId: patch.fragmentId,
@@ -8038,7 +8112,7 @@ export async function updateLanceRows(
       const deletionUuid = uuidV4();
       const deletionId = opaqueDeletionId(deletionUuid.bytes);
       const deletionPath = '_deletions/' + fragment.id + '-' + current.version + '-' + deletionId + '.bin';
-      if (!await storage.writeIfAbsent(deletionPath, bitmap)) {
+      if (!await writeVerifiedLanceFile(storage, deletionPath, bitmap)) {
         throw new LanceError('IO_FAILURE', 'Generated Lance deletion file path already exists');
       }
       updatedFragments.push({
@@ -8049,7 +8123,6 @@ export async function updateLanceRows(
             readVersion: current.version,
             id: deletionId,
             numDeletedRows: BigInt(mergedOffsets.size),
-            ...(writeBaseId === undefined ? {} : { baseId: writeBaseId }),
           },
         },
         preserveFrom: fragment,
@@ -8061,10 +8134,23 @@ export async function updateLanceRows(
     if (BigInt(lastFragmentId) > 0xffff_ffffn) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Lance fragment ID space is exhausted');
     }
-    const newFragments = staged.map((patch, index) => ({
-      ...patch.newFragment,
-      id: BigInt(firstFragmentId + index),
-    }));
+    const newFragments = staged.map((patch, index) => {
+      const rowLineage = lineage.get(patch.fragmentId);
+      return {
+        ...patch.newFragment,
+        id: BigInt(firstFragmentId + index),
+        ...(rowLineage === undefined ? {} : {
+          rowIdSequence: { kind: 'inline' as const, bytes: writeLanceRowIdSequence(rowLineage.rowIds) },
+          createdAtVersionSequence: {
+            kind: 'inline' as const, bytes: writeLanceRowDatasetVersionSequence(rowLineage.createdAt),
+          },
+          lastUpdatedAtVersionSequence: {
+            kind: 'inline' as const,
+            bytes: writeLanceRowDatasetVersionRunSequence(patch.newFragment.physicalRows, current.version + 1n),
+          },
+        }),
+      };
+    });
     const transactionUuid = uuidV4().text;
     const transactionFile = current.version + '-' + transactionUuid + '.txn';
     const modifiedFieldIds = current.manifest.fields.map((field) => field.id);
@@ -8076,7 +8162,7 @@ export async function updateLanceRows(
       newFragments,
       modifiedFieldIds,
     );
-    if (!await storage.writeIfAbsent('_transactions/' + transactionFile, transaction)) {
+    if (!await writeVerifiedLanceFile(storage, '_transactions/' + transactionFile, transaction)) {
       throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
     }
 
@@ -8133,7 +8219,7 @@ export async function updateLanceRows(
       return openPublishedLanceDataset(storage, openOptions, nextVersion);
     }
 
-    const latest = await LanceDataset.open(storage, openOptions);
+    const latest = await openWritableLanceDataset(storage, openOptions);
     if (latest.version <= current.version) {
       throw new LanceError('CONFLICT', 'The next Lance manifest version already exists');
     }
@@ -8142,6 +8228,7 @@ export async function updateLanceRows(
       throw new LanceError('CONFLICT', 'Update could not commit within the configured retry limit');
     }
     await assertAppendDeleteCompatibleCommits(storage, current.version, latest.version, openOptions);
+    assertRebaseSchemaUnchanged(originalManifest, latest.manifest);
     for (const patch of staged) {
       const latestFragment = latest.manifest.fragments.find((fragment) => fragment.id === patch.fragmentId);
       if (!fragmentsMatchExceptDeletion(patch.sourceFragment, latestFragment)) {

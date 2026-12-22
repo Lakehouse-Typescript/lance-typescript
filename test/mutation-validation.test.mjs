@@ -113,8 +113,9 @@ test('validates row update offsets and preserves the current version on failure'
     await assert.rejects(() => updateLanceRows(storage, [selection(0n, [1])]), { lanceCode: 'CONFLICT' });
     const unchanged = await updateLanceRows(storage, [selection(0n, [], table([4], ['d']).slice(0, 0))]);
     assert.equal(unchanged.version, deleted.version);
-    await migrateLanceStableRowIds(storage);
-    await assert.rejects(() => updateLanceRows(storage, [selection(0n, [0])]), { lanceCode: 'UNSUPPORTED_FEATURE' });
+    const migrated = await migrateLanceStableRowIds(storage);
+    const updated = await updateLanceRows(storage, [selection(0n, [0])]);
+    assert.equal(updated.version, migrated.version + 1n);
   });
 });
 

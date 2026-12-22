@@ -1054,12 +1054,13 @@ function buildHnswPartitionGraph(
       let improved = true;
       while (improved) {
         improved = false;
-        const currentDistance = vectorIndexDistance(vectors[id]!, vectors[candidateEntry]!, metric);
+        let currentDistance = vectorIndexDistance(vectors[id]!, vectors[candidateEntry]!, metric);
         for (const neighbor of nodes[candidateEntry]!.neighbors[currentLevel] ?? []) {
           const distance = vectorIndexDistance(vectors[id]!, vectors[neighbor]!, metric);
           if (distance < currentDistance ||
               distance === currentDistance && neighbor < candidateEntry) {
             candidateEntry = neighbor;
+            currentDistance = distance;
             improved = true;
           }
         }

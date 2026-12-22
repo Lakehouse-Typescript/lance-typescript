@@ -20,12 +20,15 @@ function matches(value, predicate) {
   if (predicate.operator === 'isNull') return value === null;
   if (predicate.operator === 'isNotNull') return value !== null;
   if (value === null) return false;
-  if (predicate.operator === 'in') return predicate.values.some((candidate) => value === candidate);
-  if (predicate.operator === 'eq') return value === predicate.value;
-  if (predicate.operator === 'lt') return value < predicate.value;
-  if (predicate.operator === 'lte') return value <= predicate.value;
-  if (predicate.operator === 'gt') return value > predicate.value;
-  return value >= predicate.value;
+  const compare = (left, right) => Number.isNaN(left) ? (Number.isNaN(right) ? 0 : 1)
+    : Number.isNaN(right) ? -1 : left === right ? 0 : left < right ? -1 : 1;
+  if (predicate.operator === 'in') return predicate.values.some((candidate) => compare(value, candidate) === 0);
+  const order = compare(value, predicate.value);
+  if (predicate.operator === 'eq') return order === 0;
+  if (predicate.operator === 'lt') return order < 0;
+  if (predicate.operator === 'lte') return order <= 0;
+  if (predicate.operator === 'gt') return order > 0;
+  return order >= 0;
 }
 
 for (const [name, createIndex, options] of [

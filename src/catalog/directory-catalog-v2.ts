@@ -17,6 +17,7 @@ import {
   appendLanceDataset,
   createLanceDataset,
   deleteLanceRows,
+  updateLanceDatasetMetadata,
   updateLanceRows,
 } from '../table/dataset-writer.js';
 import { LanceDataset, arrowFieldType } from '../table/dataset.js';
@@ -48,6 +49,9 @@ const RESERVED_MARKER = '.lance-reserved';
 const DEREGISTERED_MARKER = '.lance-deregistered';
 const TABLE_DIRECTORY_SUFFIX = '.lance';
 const MAX_MUTATION_RETRIES = 20;
+const READER_FLAGS_KEY = 'lance.namespace.manifest.reader_feature_flags';
+const WRITER_FLAGS_KEY = 'lance.namespace.manifest.writer_feature_flags';
+const ESCAPED_IDS_FLAG = 1n;
 
 export interface LanceDirectoryCatalogV2Options {
   /** Use V1 root-directory discovery alongside manifest metadata. Defaults to true. */
@@ -114,6 +118,7 @@ interface CatalogObject {
 
 interface ManifestSnapshot {
   readonly dataset?: LanceDataset;
+  readonly escapedIds: boolean;
   readonly objects: readonly CatalogObject[];
   readonly byId: ReadonlyMap<string, CatalogObject>;
 }
@@ -141,10 +146,10 @@ function failNotFound(message: string): never {
 
 function validateSegment(value: string, label: string): string {
   if (
-    value.length === 0 || value === '.' || value === '..' || value.includes('$') ||
+    typeof value !== 'string' || value.length === 0 || value === '.' || value === '..' ||
     value.includes('/') || value.includes('\\') || value.includes('\0')
   ) {
-    invalidArgument(`${label} must be a non-empty path-safe name without "$"`);
+    invalidArgument(`${label} must be a non-empty path-safe name`);
   }
   return value;
 }
@@ -166,12 +171,12 @@ function tableIdentifier(id: readonly string[] | undefined): TableIdentifier {
     id: parts,
     namespace: parts.slice(0, -1),
     name: parts[parts.length - 1]!,
-    objectId: parts.join('$'),
+    objectId: namespaceObjectId(parts),
   };
 }
 
 function namespaceObjectId(id: readonly string[]): string {
-  return id.join('$');
+  return id.map((part) => part.replaceAll('%', '%25').replaceAll('$', '%24')).join('$');
 }
 
 function relativeLocation(value: string): string {
@@ -194,7 +199,20 @@ function objectIdParts(id: string): readonly string[] {
   if (parts.some((part) => part.length === 0)) {
     throw new LanceError('CORRUPT_FILE', 'Directory Catalog manifest contains an invalid object_id');
   }
-  return parts;
+  return parts.map((part) => part.replaceAll('%24', '$').replaceAll('%25', '%'));
+}
+
+function catalogFeatureFlags(metadata: ReadonlyMap<string, string>, key: string): bigint {
+  const raw = metadata.get(key);
+  if (raw === undefined) return 0n;
+  if (raw.length > 20 || !/^\d+$/.test(raw) || BigInt(raw) > 0xffff_ffff_ffff_ffffn) {
+    throw new LanceError('UNSUPPORTED_FEATURE', `Directory Catalog has an invalid feature flag value for ${key}`);
+  }
+  const flags = BigInt(raw);
+  if ((flags & ~ESCAPED_IDS_FLAG) !== 0n) {
+    throw new LanceError('UNSUPPORTED_FEATURE', `Directory Catalog has unsupported feature flags ${flags} for ${key}`);
+  }
+  return flags;
 }
 
 function normalizeMode(mode: string | undefined): 'create' | 'exist_ok' | 'overwrite' {
@@ -514,9 +532,11 @@ export class LanceDirectoryCatalogV2 {
     return LanceDataset.open(this.manifestStorage);
   }
 
-  private async snapshot(create = false): Promise<ManifestSnapshot> {
+  private async snapshot(create = false, writable = false): Promise<ManifestSnapshot> {
     const dataset = await this.openManifest(create);
-    if (dataset === undefined) return { objects: [], byId: new Map() };
+    if (dataset === undefined) return { escapedIds: false, objects: [], byId: new Map() };
+    const escapedIds = (catalogFeatureFlags(dataset.manifest.tableMetadata, READER_FLAGS_KEY) & ESCAPED_IDS_FLAG) !== 0n;
+    if (writable) catalogFeatureFlags(dataset.manifest.tableMetadata, WRITER_FLAGS_KEY);
     const [objectIds, objectTypes, locations, metadata] = await Promise.all([
       stringColumn(dataset, 'object_id'),
       stringColumn(dataset, 'object_type'),
@@ -535,7 +555,12 @@ export class LanceDirectoryCatalogV2 {
       const deletions = await dataset.getFragmentDeletionVector(fragment.id);
       for (let rowOffset = 0n; rowOffset < fragment.physicalRows; rowOffset += 1n) {
         if (deletions.has(rowOffset)) continue;
-        const objectId = requiredString(objectIds[visibleRow], 'object_id');
+        const storedId = requiredString(objectIds[visibleRow], 'object_id');
+        if (escapedIds && /%(?!24|25)/u.test(storedId)) {
+          throw new LanceError('CORRUPT_FILE', 'Directory Catalog manifest contains an invalid escaped object_id');
+        }
+        const objectId = escapedIds ? storedId : storedId.replaceAll('%', '%25');
+        objectIdParts(objectId);
         const objectType = requiredString(objectTypes[visibleRow], 'object_type');
         const locationValue = locations[visibleRow];
         const metadataValue = metadata[visibleRow];
@@ -574,7 +599,39 @@ export class LanceDirectoryCatalogV2 {
     if (visibleRow !== objectIds.length) {
       throw new LanceError('CORRUPT_FILE', 'Directory Catalog manifest row count does not match its fragments');
     }
-    return { dataset, objects, byId };
+    return { dataset, escapedIds, objects, byId };
+  }
+
+  private async prepareEscapedIds(snapshot: ManifestSnapshot, id: readonly string[]): Promise<boolean> {
+    if (snapshot.escapedIds || !id.some((part) => part.includes('%') || part.includes('$'))) return false;
+    const dataset = snapshot.dataset;
+    if (dataset === undefined) throw new LanceError('INTERNAL_ERROR', 'Directory Catalog manifest was not initialized');
+    // A flag-only upgrade is safe when legacy IDs and references contain no percent signs.
+    const cannotUpgrade = (): never => {
+      throw new LanceError('UNSUPPORTED_FEATURE', 'Directory Catalog contains legacy percent signs and requires a manifest rewrite before adding escaped names');
+    };
+    if (snapshot.objects.some((object) => object.objectId.includes('%'))) cannotUpgrade();
+    const references = dataset.manifest.fields.find((field) => field.parentId === -1 && field.name === 'base_objects');
+    if (references !== undefined) {
+      for await (const batch of dataset.scanBatches([references.id])) {
+        const column = batch.getChildAt(0);
+        if (column === null) throw new LanceError('CORRUPT_FILE', 'Directory Catalog base_objects column is missing');
+        for (let row = 0; row < batch.numRows; row += 1) {
+          const values: unknown = column.get(row);
+          if (values === null) continue;
+          if (typeof values !== 'object' || values === null || !(Symbol.iterator in values)) {
+            throw new LanceError('CORRUPT_FILE', 'Directory Catalog base_objects must contain lists');
+          }
+          for (const value of values as Iterable<unknown>) {
+            if (typeof value === 'string' && value.includes('%')) cannotUpgrade();
+          }
+        }
+      }
+    }
+    await updateLanceDatasetMetadata(this.manifestStorage, { tableMetadata: { updates: new Map([
+      [READER_FLAGS_KEY, '1'], [WRITER_FLAGS_KEY, '1'],
+    ]) } }, { expectedVersion: dataset.version, maxCommitRetries: 0 });
+    return true;
   }
 
   private requireExistingNamespace(snapshot: ManifestSnapshot, id: readonly string[]): void {
@@ -675,7 +732,7 @@ export class LanceDirectoryCatalogV2 {
       const rootDirectory = location.split('/')[0]!;
       if (this.directoryListingEnabled && rootDirectory.endsWith(TABLE_DIRECTORY_SUFFIX)) {
         const rootName = rootDirectory.slice(0, -TABLE_DIRECTORY_SUFFIX.length);
-        const isRootTable = table.objectId === rootName && location === rootDirectory;
+        const isRootTable = table.objectId === namespaceObjectId([rootName]) && location === rootDirectory;
         if (rootName.length > 0 && !isRootTable &&
             (await this.v1Catalog.tableExists({ id: [rootName] })).exists) {
           throw new LanceError(
@@ -760,7 +817,7 @@ export class LanceDirectoryCatalogV2 {
     if (preserved === undefined) {
       throw new LanceError('CORRUPT_FILE', 'Directory Catalog manifest row could not be read for update');
     }
-    preserved.object_id = row.objectId;
+    preserved.object_id = snapshot.escapedIds ? row.objectId : row.objectId.replaceAll('%25', '%');
     preserved.object_type = row.objectType;
     preserved.location = row.location ?? null;
     preserved.metadata = row.metadata ?? null;
@@ -805,7 +862,7 @@ export class LanceDirectoryCatalogV2 {
     const objectId = namespaceObjectId(id);
 
     for (let attempt = 0; attempt < MAX_MUTATION_RETRIES; attempt += 1) {
-      const snapshot = await this.snapshot(true);
+      const snapshot = await this.snapshot(true, true);
       this.requireExistingNamespace(snapshot, id.slice(0, -1));
       const existing = snapshot.byId.get(objectId);
       if (existing !== undefined) {
@@ -825,7 +882,7 @@ export class LanceDirectoryCatalogV2 {
               objectType: 'namespace',
               ...(metadata === undefined ? {} : { metadata }),
             });
-            deletionSnapshot = await this.snapshot();
+            deletionSnapshot = await this.snapshot(false, true);
           }
           const currentNamespace = deletionSnapshot.byId.get(objectId);
           if (currentNamespace?.objectType !== 'namespace' || currentNamespace.metadata !== metadata) {
@@ -843,6 +900,7 @@ export class LanceDirectoryCatalogV2 {
         }
       }
       try {
+        if (await this.prepareEscapedIds(snapshot, id)) continue;
         await this.appendObject(snapshot, {
           objectId,
           objectType: 'namespace',
@@ -898,7 +956,7 @@ export class LanceDirectoryCatalogV2 {
     const behavior = dropNamespaceBehavior(request.behavior);
     const objectId = namespaceObjectId(id);
     for (let attempt = 0; attempt < MAX_MUTATION_RETRIES; attempt += 1) {
-      const snapshot = await this.snapshot();
+      const snapshot = await this.snapshot(false, true);
       const object = snapshot.byId.get(objectId);
       if (object?.objectType !== 'namespace') {
         if (mode === 'skip') return {};
@@ -1044,10 +1102,16 @@ export class LanceDirectoryCatalogV2 {
     }
 
     for (let attempt = 0; attempt < MAX_MUTATION_RETRIES; attempt += 1) {
-      const snapshot = await this.snapshot(true);
+      const snapshot = await this.snapshot(true, true);
       if (identifier.namespace.length > 0) this.requireExistingNamespace(snapshot, identifier.namespace);
       if (snapshot.byId.has(identifier.objectId)) {
         throw new LanceError('CONFLICT', `Lance table ${identifier.objectId} already exists`);
+      }
+      try {
+        if (await this.prepareEscapedIds(snapshot, identifier.id)) continue;
+      } catch (error) {
+        if (!isConflict(error) || attempt + 1 === MAX_MUTATION_RETRIES) throw error;
+        continue;
       }
       if (identifier.namespace.length === 0 && this.directoryListingEnabled) {
         const status = await this.tableStatus(location);
@@ -1081,7 +1145,7 @@ export class LanceDirectoryCatalogV2 {
   ): Promise<LanceDirectoryCatalogDeregisterTableResponse> {
     const identifier = tableIdentifier(request.id);
     for (let attempt = 0; attempt < MAX_MUTATION_RETRIES; attempt += 1) {
-      const snapshot = await this.snapshot();
+      const snapshot = await this.snapshot(false, true);
       if (identifier.namespace.length > 0) this.requireExistingNamespace(snapshot, identifier.namespace);
       const object = snapshot.byId.get(identifier.objectId);
       if (object?.objectType !== 'table') {
@@ -1108,7 +1172,7 @@ export class LanceDirectoryCatalogV2 {
   ): Promise<LanceDirectoryCatalogDropTableResponse> {
     const identifier = tableIdentifier(request.id);
     for (let attempt = 0; attempt < MAX_MUTATION_RETRIES; attempt += 1) {
-      const snapshot = await this.snapshot();
+      const snapshot = await this.snapshot(false, true);
       if (identifier.namespace.length > 0) this.requireExistingNamespace(snapshot, identifier.namespace);
       const object = snapshot.byId.get(identifier.objectId);
       if (object?.objectType !== 'table') {
@@ -1152,7 +1216,7 @@ export class LanceDirectoryCatalogV2 {
     }
 
     for (let attempt = 0; attempt < MAX_MUTATION_RETRIES; attempt += 1) {
-      const snapshot = await this.snapshot(true);
+      const snapshot = await this.snapshot(true, true);
       if (identifier.namespace.length > 0) this.requireExistingNamespace(snapshot, identifier.namespace);
       const existing = snapshot.byId.get(identifier.objectId);
       if (existing !== undefined && mode === 'create') {
@@ -1175,6 +1239,12 @@ export class LanceDirectoryCatalogV2 {
           if (!isConflict(error) || attempt + 1 === MAX_MUTATION_RETRIES) throw error;
           continue;
         }
+      }
+      try {
+        if (await this.prepareEscapedIds(snapshot, identifier.id)) continue;
+      } catch (error) {
+        if (!isConflict(error) || attempt + 1 === MAX_MUTATION_RETRIES) throw error;
+        continue;
       }
       if (identifier.namespace.length === 0 && this.directoryListingEnabled) {
         const activeLegacy = await this.tableStatus(identifier.name + TABLE_DIRECTORY_SUFFIX);

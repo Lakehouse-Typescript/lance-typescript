@@ -36,18 +36,19 @@ function maxBitWidth(values: readonly number[]): number {
 
 function packUnsigned(values: readonly number[], width: number): Uint8Array {
   if (width === 0) return new Uint8Array();
+  const lanes = values.length === 256 ? 8 : 4;
   const wordCount = Math.ceil(values.length * width / 32);
   const words = new Uint32Array(wordCount);
   const mask = width === 32 ? UINT32_MAX : 2 ** width - 1;
   for (let index = 0; index < values.length; index += 1) {
     const value = values[index]!;
     if (value > mask) throw new LanceError('CORRUPT_FILE', 'FTS bitpacked value exceeds its declared width');
-    const bitOffset = index * width;
-    const wordIndex = Math.floor(bitOffset / 32);
+    const bitOffset = Math.floor(index / lanes) * width;
+    const wordIndex = Math.floor(bitOffset / 32) * lanes + index % lanes;
     const shift = bitOffset % 32;
     words[wordIndex] = (words[wordIndex]! | (value << shift)) >>> 0;
     if (shift + width > 32) {
-      words[wordIndex + 1] = (words[wordIndex + 1]! | (value >>> (32 - shift))) >>> 0;
+      words[wordIndex + lanes] = (words[wordIndex + lanes]! | (value >>> (32 - shift))) >>> 0;
     }
   }
   const bytes = new Uint8Array(wordCount * 4);
@@ -66,13 +67,14 @@ function unpackUnsigned(bytes: Uint8Array, width: number, count: number): number
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   for (let index = 0; index < words.length; index += 1) words[index] = view.getUint32(index * 4, true);
   const mask = width === 32 ? UINT32_MAX : 2 ** width - 1;
+  const lanes = count === 256 ? 8 : 4;
   const values = new Array<number>(count);
   for (let index = 0; index < count; index += 1) {
-    const bitOffset = index * width;
-    const wordIndex = Math.floor(bitOffset / 32);
+    const bitOffset = Math.floor(index / lanes) * width;
+    const wordIndex = Math.floor(bitOffset / 32) * lanes + index % lanes;
     const shift = bitOffset % 32;
     let value = words[wordIndex]! >>> shift;
-    if (shift + width > 32) value |= words[wordIndex + 1]! << (32 - shift);
+    if (shift + width > 32) value |= words[wordIndex + lanes]! << (32 - shift);
     values[index] = (value & mask) >>> 0;
   }
   return values;
@@ -390,6 +392,7 @@ export function decodeLanceFtsPositionBlocks(
   offsets: readonly number[],
   frequencies: readonly number[],
   size: 128 | 256,
+  codec: 'varint_doc_delta_v2' | 'packed_delta_v1' = 'varint_doc_delta_v2',
 ): number[][] {
   const expectedBlocks = Math.ceil(frequencies.length / size);
   if (offsets.length !== expectedBlocks || (offsets.length > 0 && offsets[0] !== 0)) {
@@ -407,12 +410,31 @@ export function decodeLanceFtsPositionBlocks(
     const entryStart = blockIndex * size;
     const entryEnd = Math.min(entryStart + size, frequencies.length);
     const offset = { offset: 0 };
+    const totalPositions = frequencies.slice(entryStart, entryEnd).reduce((sum, count) => sum + count, 0);
+    const packedPositions = codec === 'packed_delta_v1' ? Math.floor(totalPositions / 128) * 128 : 0;
+    let consumed = 0;
+    let packedValues: number[] = [];
+    const readDelta = (): number => {
+      if (consumed < packedPositions) {
+        if (consumed % 128 === 0) {
+          if (offset.offset >= bytes.length) throw new LanceError('CORRUPT_FILE', 'FTS position block is truncated');
+          const width = bytes[offset.offset++]!;
+          if (width > 32) throw new LanceError('CORRUPT_FILE', 'FTS position bit width exceeds 32');
+          const length = width * 16;
+          packedValues = unpackUnsigned(bytes.subarray(offset.offset, offset.offset + length), width, 128);
+          offset.offset += length;
+        }
+        return packedValues[consumed++ % 128]!;
+      }
+      consumed += 1;
+      return decodeVarint(bytes, offset, 'FTS position block');
+    };
     for (let entryIndex = entryStart; entryIndex < entryEnd; entryIndex += 1) {
       const frequency = frequencies[entryIndex]!;
       const documentPositions: number[] = [];
       let position = 0;
       for (let index = 0; index < frequency; index += 1) {
-        const delta = decodeVarint(bytes, offset, 'FTS position block');
+        const delta = readDelta();
         position += delta;
         if (!Number.isSafeInteger(position) || position > INT32_MAX) {
           throw new LanceError('CORRUPT_FILE', 'FTS position exceeds the int32 format limit');

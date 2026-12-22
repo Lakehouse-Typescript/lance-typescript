@@ -1,4 +1,4 @@
-import { link, mkdir, open, readFile, readdir, realpath, rename, stat, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readFile, readdir, realpath, rename, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -42,14 +42,60 @@ function isWithinPath(root: string, candidate: string): boolean {
   return rel === '' || (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel));
 }
 
+async function syncDirectory(directory: string): Promise<void> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(directory, 'r');
+    await handle.sync();
+  } catch (error) {
+    if (process.platform !== 'win32' || !['EACCES', 'EINVAL', 'EISDIR', 'EPERM', 'ENOTSUP'].includes(nodeErrorCode(error) ?? '')) {
+      throw error;
+    }
+  } finally {
+    await handle?.close();
+  }
+}
+
 export interface NodeLanceStorageOptions {
   /** Additional local roots that manifest base paths may open. The storage root is always allowed. */
   readonly allowedExternalBasePaths?: readonly string[];
 }
 
 const activeMutationLocks = new Map<string, string>();
+const MUTATION_LOCK_LEASE_MS = 120_000;
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch (error) {
+    if (nodeErrorCode(error) === 'ENOENT') return false;
+    throw error;
+  }
+}
 
 async function clearStaleMutationLock(path: string): Promise<boolean> {
+  const recoveryPath = `${path}.recovery`;
+  let recovery: Awaited<ReturnType<typeof open>>;
+  try {
+    recovery = await open(recoveryPath, 'wx');
+  } catch (error) {
+    if (nodeErrorCode(error) !== 'EEXIST') throw error;
+    const info = await stat(recoveryPath).catch(() => undefined);
+    if (info !== undefined && Date.now() - info.mtimeMs > MUTATION_LOCK_LEASE_MS) {
+      await unlink(recoveryPath).catch(() => undefined);
+    }
+    return false;
+  }
+  try {
+    return await clearStaleMutationLockUnderRecovery(path);
+  } finally {
+    await recovery.close();
+    await unlink(recoveryPath).catch(() => undefined);
+  }
+}
+
+async function clearStaleMutationLockUnderRecovery(path: string): Promise<boolean> {
   let contents: string;
   try {
     contents = await readFile(path, 'utf8');
@@ -64,23 +110,29 @@ async function clearStaleMutationLock(path: string): Promise<boolean> {
   } catch {
     owner = undefined;
   }
+  const info = await stat(path).catch((error: unknown) => {
+    if (nodeErrorCode(error) === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (info === undefined) return true;
+  const expired = Date.now() - info.mtimeMs > MUTATION_LOCK_LEASE_MS;
+  if (activeMutationLocks.has(path)) return false;
   if (owner !== undefined && Number.isSafeInteger(owner.pid) && (owner.pid as number) > 0 &&
       typeof owner.host === 'string') {
-    if (owner.host !== hostname() || activeMutationLocks.has(path)) return false;
-    try {
-      process.kill(owner.pid as number, 0);
-      return false;
-    } catch (error) {
-      if (nodeErrorCode(error) !== 'ESRCH') return false;
+    if (!expired) {
+      if (owner.host !== hostname()) return false;
+      try {
+        process.kill(owner.pid as number, 0);
+        return false;
+      } catch (error) {
+        if (nodeErrorCode(error) !== 'ESRCH') return false;
+      }
     }
   } else {
-    const info = await stat(path).catch((error: unknown) => {
-      if (nodeErrorCode(error) === 'ENOENT') return undefined;
-      throw error;
-    });
-    if (info === undefined) return true;
     if (Date.now() - info.mtimeMs < 1000) return false;
   }
+  const current = await readFile(path, 'utf8').catch(() => undefined);
+  if (current !== contents) return current === undefined;
   await unlink(path).catch((error: unknown) => {
     if (nodeErrorCode(error) !== 'ENOENT') throw error;
   });
@@ -110,7 +162,11 @@ export class NodeLanceStorage implements LanceWritableStorage {
   }
 
   private resolvePath(path: string): string {
-    if (path.length === 0 || path.includes('\\') || isAbsolute(path)) {
+    if (path.split('/').some((part) => part === '..')) {
+      throw new LanceError('INVALID_ARGUMENT', 'Storage path escapes its root');
+    }
+    if (path.length === 0 || path.includes('\\') || isAbsolute(path) ||
+        path.split('/').some((part) => part.length === 0 || part === '.')) {
       throw new LanceError('INVALID_ARGUMENT', 'Storage paths must be relative POSIX paths');
     }
     const resolved = resolve(this.root, ...path.split('/'));
@@ -119,6 +175,49 @@ export class NodeLanceStorage implements LanceWritableStorage {
       throw new LanceError('INVALID_ARGUMENT', 'Storage path escapes its root');
     }
     return resolved;
+  }
+
+  private async checkedDirectory(directory: string, create: boolean): Promise<string | undefined> {
+    if (!isWithinPath(this.root, directory)) {
+      throw new LanceError('INVALID_ARGUMENT', 'Storage directory escapes its root');
+    }
+    if (create) await mkdir(this.root, { recursive: true });
+    let root: string;
+    try {
+      root = await realpath(this.root);
+    } catch (error) {
+      if (!create && nodeErrorCode(error) === 'ENOENT') return undefined;
+      throw error;
+    }
+    const parts = relative(this.root, directory).split(sep).filter(Boolean);
+    let current = root;
+    for (const part of parts) {
+      current = resolve(current, part);
+      try {
+        if (create) await mkdir(current).catch((error: unknown) => {
+          if (nodeErrorCode(error) !== 'EEXIST') throw error;
+        });
+        const info = await lstat(current);
+        if (info.isSymbolicLink()) {
+          throw new LanceError('UNSUPPORTED_FEATURE', 'Storage directories cannot be symbolic links');
+        }
+        const canonical = await realpath(current);
+        if (!isWithinPath(root, canonical)) {
+          throw new LanceError('UNSUPPORTED_FEATURE', 'Storage directory is outside the storage root');
+        }
+        current = canonical;
+      } catch (error) {
+        if (!create && nodeErrorCode(error) === 'ENOENT') return undefined;
+        throw error;
+      }
+    }
+    return current;
+  }
+
+  private async writableTarget(path: string, create: boolean): Promise<string | undefined> {
+    const target = this.resolvePath(path);
+    const directory = await this.checkedDirectory(dirname(target), create);
+    return directory === undefined ? undefined : resolve(directory, basename(target));
   }
 
   private isAllowedBasePath(candidate: string): boolean {
@@ -144,15 +243,28 @@ export class NodeLanceStorage implements LanceWritableStorage {
     const lockPath = `${target}.lock`;
     const owner = JSON.stringify({ pid: process.pid, host: hostname(), token: randomUUID() });
     const deadline = Date.now() + 30_000;
-    await mkdir(dirname(target), { recursive: true });
     let handle: Awaited<ReturnType<typeof open>> | undefined;
     while (handle === undefined) {
       try {
+        if (await pathExists(`${lockPath}.recovery`)) {
+          await clearStaleMutationLock(lockPath);
+          if (Date.now() >= deadline) throw new LanceError('CONFLICT', `Lance metadata lock is busy: ${lockPath}`);
+          await delay(10);
+          continue;
+        }
         handle = await open(lockPath, 'wx');
         activeMutationLocks.set(lockPath, owner);
         await handle.writeFile(owner);
         await handle.sync();
+        if (await pathExists(`${lockPath}.recovery`)) {
+          activeMutationLocks.delete(lockPath);
+          await handle.close();
+          handle = undefined;
+          await unlink(lockPath).catch(() => undefined);
+          await delay(10);
+        }
       } catch (error) {
+        if (error instanceof LanceError) throw error;
         if (handle !== undefined) {
           activeMutationLocks.delete(lockPath);
           await handle.close().catch(() => undefined);
@@ -164,14 +276,20 @@ export class NodeLanceStorage implements LanceWritableStorage {
         }
         if (await clearStaleMutationLock(lockPath)) continue;
         if (Date.now() >= deadline) {
-          throw new LanceError('CONFLICT', 'Lance metadata is being changed by another writer');
+          throw new LanceError('CONFLICT', `Lance metadata lock is busy: ${lockPath}`);
         }
         await delay(10);
       }
     }
+    const heartbeat = setInterval(() => {
+      const now = new Date();
+      void handle.utimes(now, now).catch(() => undefined);
+    }, MUTATION_LOCK_LEASE_MS / 4);
+    heartbeat.unref();
     try {
       return await operation();
     } finally {
+      clearInterval(heartbeat);
       try {
         await handle.close();
       } finally {
@@ -265,22 +383,45 @@ export class NodeLanceStorage implements LanceWritableStorage {
     return resolved;
   }
 
+  async listDirectories(prefix: string): Promise<readonly string[]> {
+    const directoryPrefix = prefix.replace(/\/$/u, '');
+    const requested = directoryPrefix.length === 0 ? this.root : this.resolvePath(directoryPrefix);
+    const directory = await this.checkedDirectory(requested, false);
+    if (directory === undefined) return [];
+    try {
+      const entries = await readdir(directory, { withFileTypes: true });
+      return entries.filter((entry) => entry.isDirectory())
+        .map((entry) => directoryPrefix.length === 0 ? entry.name : directoryPrefix + '/' + entry.name).sort();
+    } catch (error) {
+      if (nodeErrorCode(error) === 'ENOENT') return [];
+      throw new LanceError('IO_FAILURE', `Cannot list Lance storage directories ${prefix}`, { cause: error });
+    }
+  }
+
   async list(prefix: string): Promise<readonly string[]> {
-    const directory = this.resolvePath(prefix);
+    const directoryPrefix = prefix.replace(/\/$/u, '');
+    const requested = directoryPrefix.length === 0 ? this.root : this.resolvePath(directoryPrefix);
     let entries;
     try {
+      const directory = await this.checkedDirectory(requested, false);
+      if (directory === undefined) return [];
       entries = await readdir(directory, { withFileTypes: true });
     } catch (error) {
+      if (error instanceof LanceError) throw error;
       if (nodeErrorCode(error) === 'ENOENT') return [];
       throw new LanceError('IO_FAILURE', `Cannot list Lance storage path ${prefix}`, { cause: error });
     }
     return entries
       .filter((entry) => entry.isFile())
-      .map((entry) => prefix + '/' + entry.name);
+      .map((entry) => directoryPrefix.length === 0 ? entry.name : directoryPrefix + '/' + entry.name);
   }
 
   async listRecursive(prefix: string): Promise<readonly string[]> {
-    const directory = prefix.length === 0 ? this.root : this.resolvePath(prefix);
+    const directoryPrefix = prefix.replace(/\/$/u, '');
+    const requested = directoryPrefix.length === 0 ? this.root : this.resolvePath(directoryPrefix);
+    const directory = await this.checkedDirectory(requested, false);
+    if (directory === undefined) return [];
+    const root = await realpath(this.root);
     const paths: string[] = [];
     const visit = async (current: string): Promise<void> => {
       let entries;
@@ -297,7 +438,7 @@ export class NodeLanceStorage implements LanceWritableStorage {
       for (const entry of entries) {
         const entryPath = resolve(current, entry.name);
         if (entry.isFile()) {
-          paths.push(relative(this.root, entryPath).split('\\').join('/'));
+          paths.push(relative(root, entryPath).split('\\').join('/'));
         } else if (entry.isDirectory()) {
           await visit(entryPath);
         }
@@ -308,15 +449,24 @@ export class NodeLanceStorage implements LanceWritableStorage {
   }
 
   async open(path: string): Promise<RandomAccessFile> {
-    return this.openFile(this.resolvePath(path));
+    try {
+      return await this.openFile(this.resolvePath(path));
+    } catch (error) {
+      if (error instanceof LanceError) throw error;
+      const code = nodeErrorCode(error) === 'ENOENT' ? 'NOT_FOUND' : 'IO_FAILURE';
+      throw new LanceError(code, `Cannot open Lance storage path ${path}`, { cause: error });
+    }
   }
 
   async deleteIfExists(path: string): Promise<boolean> {
-    const target = this.resolvePath(path);
     try {
+      const target = await this.writableTarget(path, false);
+      if (target === undefined) return false;
       await unlink(target);
+      await syncDirectory(dirname(target));
       return true;
     } catch (error) {
+      if (error instanceof LanceError) throw error;
       if (nodeErrorCode(error) === 'ENOENT') return false;
       throw new LanceError('IO_FAILURE', 'Cannot remove Lance storage path ' + path, { cause: error });
     }
@@ -327,12 +477,16 @@ export class NodeLanceStorage implements LanceWritableStorage {
     expectedContents: Uint8Array,
     replacementContents?: Uint8Array,
   ): Promise<boolean> {
-    const target = this.resolvePath(path);
-    const directory = dirname(target);
     try {
+      const target = await this.writableTarget(path, false);
+      if (target === undefined) return false;
+      const directory = dirname(target);
       return await this.withMutationLock(target, async () => {
         let current: Uint8Array;
         try {
+          if ((await lstat(target)).isSymbolicLink()) {
+            throw new LanceError('UNSUPPORTED_FEATURE', 'Cannot mutate a symbolic link');
+          }
           current = await readFile(target);
         } catch (error) {
           if (nodeErrorCode(error) === 'ENOENT') return false;
@@ -341,6 +495,7 @@ export class NodeLanceStorage implements LanceWritableStorage {
         if (!equalBytes(current, expectedContents)) return false;
         if (replacementContents === undefined) {
           await unlink(target);
+          await syncDirectory(directory);
           return true;
         }
 
@@ -354,6 +509,7 @@ export class NodeLanceStorage implements LanceWritableStorage {
             await handle.close();
           }
           await rename(temporary, target);
+          await syncDirectory(directory);
           return true;
         } finally {
           await unlink(temporary).catch(() => undefined);
@@ -366,7 +522,13 @@ export class NodeLanceStorage implements LanceWritableStorage {
   }
 
   async openBasePath(basePath: string, path: string): Promise<RandomAccessFile> {
-    return this.openFile(this.resolveBasePath(basePath, path));
+    try {
+      return await this.openFile(this.resolveBasePath(basePath, path));
+    } catch (error) {
+      if (error instanceof LanceError) throw error;
+      const code = nodeErrorCode(error) === 'ENOENT' ? 'NOT_FOUND' : 'IO_FAILURE';
+      throw new LanceError(code, 'Cannot open Lance base path', { cause: error });
+    }
   }
 
   async openExternalBlob(uri: string): Promise<RandomAccessFile> {
@@ -395,11 +557,11 @@ export class NodeLanceStorage implements LanceWritableStorage {
   }
 
   async writeIfAbsent(path: string, contents: Uint8Array): Promise<boolean> {
-    const target = this.resolvePath(path);
-    const directory = dirname(target);
-    const temporary = resolve(directory, `.${basename(target)}.${randomUUID()}.tmp`);
+    let temporary: string | undefined;
     try {
-      await mkdir(directory, { recursive: true });
+      const target = (await this.writableTarget(path, true))!;
+      const directory = dirname(target);
+      temporary = resolve(directory, `.${basename(target)}.${randomUUID()}.tmp`);
       const handle = await open(temporary, 'wx');
       try {
         await handle.writeFile(contents);
@@ -409,24 +571,26 @@ export class NodeLanceStorage implements LanceWritableStorage {
       }
       try {
         await link(temporary, target);
+        await syncDirectory(directory);
         return true;
       } catch (error) {
         if (nodeErrorCode(error) === 'EEXIST') return false;
         throw error;
       }
     } catch (error) {
+      if (error instanceof LanceError) throw error;
       throw new LanceError('IO_FAILURE', `Cannot atomically write Lance storage path ${path}`, { cause: error });
     } finally {
-      await unlink(temporary).catch(() => undefined);
+      if (temporary !== undefined) await unlink(temporary).catch(() => undefined);
     }
   }
 
   async writeIfAbsentStream(path: string, produce: LanceStorageStreamProducer): Promise<boolean> {
-    const target = this.resolvePath(path);
-    const directory = dirname(target);
-    const temporary = resolve(directory, `.${basename(target)}.${randomUUID()}.tmp`);
+    let temporary: string | undefined;
     try {
-      await mkdir(directory, { recursive: true });
+      const target = (await this.writableTarget(path, true))!;
+      const directory = dirname(target);
+      temporary = resolve(directory, `.${basename(target)}.${randomUUID()}.tmp`);
       const handle = await open(temporary, 'wx');
       try {
         let bytesWritten = 0n;
@@ -453,6 +617,7 @@ export class NodeLanceStorage implements LanceWritableStorage {
       }
       try {
         await link(temporary, target);
+        await syncDirectory(directory);
         return true;
       } catch (error) {
         if (nodeErrorCode(error) === 'EEXIST') return false;
@@ -462,7 +627,7 @@ export class NodeLanceStorage implements LanceWritableStorage {
       if (error instanceof LanceError) throw error;
       throw new LanceError('IO_FAILURE', `Cannot atomically stream Lance storage path ${path}`, { cause: error });
     } finally {
-      await unlink(temporary).catch(() => undefined);
+      if (temporary !== undefined) await unlink(temporary).catch(() => undefined);
     }
   }
 }

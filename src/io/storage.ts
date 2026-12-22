@@ -5,6 +5,8 @@ export interface LanceStorage {
   getRootUri?(): string;
   /** Lists file paths relative to the storage root, under the supplied prefix. */
   list(prefix: string): Promise<readonly string[]>;
+  /** Lists immediate directories under a prefix without traversing their contents. */
+  listDirectories?(prefix: string): Promise<readonly string[]>;
   /** Lists file paths recursively under a prefix; an empty prefix lists the root. */
   listRecursive?(prefix: string): Promise<readonly string[]>;
   /** Opens a path relative to the storage root for random byte-range reads. */

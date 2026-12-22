@@ -19,7 +19,7 @@ test('validates SQL references, grouping, and join key types', async () => {
     const cases = [
       ['SELECT id @ 1 FROM docs', 'INVALID_ARGUMENT', /unsupported character/],
       ['SELECT missing.id FROM docs', 'INVALID_ARGUMENT', /unknown table qualifier/],
-      ['SELECT docs.id FROM docs d JOIN events docs ON d.id = docs.id', 'INVALID_ARGUMENT', /ambiguous table qualifier/],
+      ['SELECT d.id FROM docs d JOIN events d ON d.id = d.id', 'INVALID_ARGUMENT', /ambiguous table qualifier/],
       ['SELECT id FROM docs d JOIN events e ON d.id = e.id', 'INVALID_ARGUMENT', /ambiguous field/],
       ['SELECT name, COUNT(*) FROM docs GROUP BY id', 'INVALID_ARGUMENT', /non-grouped field/],
       ['SELECT id, COUNT(*) FROM docs GROUP BY id ORDER BY name', 'INVALID_ARGUMENT', /ORDER BY references non-grouped field/],
@@ -38,6 +38,8 @@ test('validates SQL references, grouping, and join key types', async () => {
     for (const [sql, lanceCode, message] of cases) {
       await assert.rejects(() => engine.query(sql), { lanceCode, message }, sql);
     }
+    const aliased = await engine.query('SELECT docs.id FROM docs d JOIN events docs ON d.id = docs.id');
+    assert.deepEqual([...aliased.getChildAt(0)], [1, 2]);
     await assert.rejects(() => engine.query('SELECT id FROM docs', { batchSize: 0 }), { lanceCode: 'INVALID_ARGUMENT' });
   } finally {
     await rm(directory, { recursive: true, force: true });

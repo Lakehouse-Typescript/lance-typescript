@@ -315,11 +315,11 @@ test('rebases deletes across appends and merges concurrent deletion vectors', as
   });
 });
 
-test('rejects append rebasing across an incompatible deletion', async () => {
+test('rebases append across a concurrent deletion', async () => {
   await withStorage(async (storage) => {
     const raced = raceAtPublish(storage, (base) => deleteLanceRows(base, [{ fragmentId: 0n, rowOffsets: [0] }]));
-    await assert.rejects(() => appendLanceDataset(raced, table([3])), { lanceCode: 'CONFLICT' });
-    assert.deepEqual(await ids(await LanceDataset.open(storage)), [2]);
+    const result = await appendLanceDataset(raced, table([3]));
+    assert.deepEqual(await ids(result), [2, 3]);
   });
 });
 
@@ -342,8 +342,8 @@ test('rebases row updates across appends and independent deletions', async () =>
 test('rejects row updates when their target changes or retries are exhausted', async () => {
   const selection = [{ fragmentId: 0n, rowOffsets: [0], rows: table([10]) }];
   for (const [concurrent, options, message] of [
-    [(base) => deleteLanceRows(base, [{ fragmentId: 0n, rowOffsets: [0] }]), {}, /deleted during a concurrent commit/u],
-    [(base) => replaceLanceColumns(base, [{ fragmentId: 0n, rows: table([3, 4]) }]), {}, /cannot automatically rebase/u],
+    [(base) => deleteLanceRows(base, [{ fragmentId: 0n, rowOffsets: [0] }]), {}, /deleted during a concurrent commit|source fragment changed/u],
+    [(base) => replaceLanceColumns(base, [{ fragmentId: 0n, rows: table([3, 4]) }]), {}, /source fragment changed/u],
     [(base) => appendLanceDataset(base, table([3])), { maxCommitRetries: 0 }, /retry limit/u],
   ]) {
     await withStorage(async (storage) => {

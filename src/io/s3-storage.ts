@@ -169,6 +169,7 @@ export class S3LanceStorage implements LanceWritableStorage {
     this.storage = new ObjectStoreLanceStorage({
       rootUri,
       list: (uri, path) => this.listObjects(uri, path, false),
+      listDirectories: (uri, path) => this.listObjects(uri, path, false, true),
       listRecursive: (uri, path) => this.listObjects(uri, path, true),
       getSize: (location) => this.getObjectSize(location),
       readRange: (location, offset, length, requestOptions) =>
@@ -187,6 +188,10 @@ export class S3LanceStorage implements LanceWritableStorage {
 
   list(prefix: string): Promise<readonly string[]> {
     return this.storage.list(prefix);
+  }
+
+  listDirectories(prefix: string): Promise<readonly string[]> {
+    return this.storage.listDirectories!(prefix);
   }
 
   listRecursive(prefix: string): Promise<readonly string[]> {
@@ -233,6 +238,7 @@ export class S3LanceStorage implements LanceWritableStorage {
     rootUri: string,
     path: string,
     recursive: boolean,
+    directories = false,
   ): Promise<readonly string[]> {
     const root = parseS3Uri(rootUri);
     const rootPrefix = root.key.replace(/\/+$/u, '');
@@ -247,21 +253,29 @@ export class S3LanceStorage implements LanceWritableStorage {
         page = await this.client.send(new ListObjectsV2Command({
           Bucket: root.bucket,
           Prefix: requestPrefix,
+          ...(recursive ? {} : { Delimiter: '/' }),
           ...(continuationToken === undefined ? {} : { ContinuationToken: continuationToken }),
           ...(this.expectedBucketOwner === undefined ? {} : { ExpectedBucketOwner: this.expectedBucketOwner }),
         }));
       } catch (error) {
         throw ioFailure('Cannot list S3 Lance objects', error);
       }
-      for (const object of page.Contents ?? []) {
-        const key = object.Key;
+      const keys = directories
+        ? [...(page.CommonPrefixes ?? []).map((entry) => entry.Prefix), ...(page.Contents ?? []).map((entry) => entry.Key)]
+        : (page.Contents ?? []).map((entry) => entry.Key);
+      for (const key of keys) {
         if (key === undefined || !key.startsWith(requestPrefix)) continue;
         const relativeToRoot = rootPrefix === '' ? key : key.slice(rootPrefix.length + 1);
-        if (relativeToRoot.endsWith('/')) continue;
         const afterPrefix = normalizedPrefix === ''
           ? relativeToRoot
           : relativeToRoot.slice(normalizedPrefix.length + 1);
         if (afterPrefix.length === 0) continue;
+        if (directories) {
+          const separator = afterPrefix.indexOf('/');
+          if (separator > 0) objects.push((normalizedPrefix === '' ? '' : normalizedPrefix + '/') + afterPrefix.slice(0, separator));
+          continue;
+        }
+        if (relativeToRoot.endsWith('/')) continue;
         if (recursive || !afterPrefix.includes('/')) objects.push(relativeToRoot);
       }
       continuationToken = page.IsTruncated ? page.NextContinuationToken : undefined;
@@ -269,7 +283,7 @@ export class S3LanceStorage implements LanceWritableStorage {
         throw new LanceError('IO_FAILURE', 'S3 object listing omitted its continuation token');
       }
     } while (continuationToken !== undefined);
-    return objects.sort();
+    return [...new Set(objects)].sort();
   }
 
   private async getObjectSize(location: ObjectStoreLanceLocation): Promise<bigint> {

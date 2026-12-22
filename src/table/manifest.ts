@@ -133,6 +133,9 @@ export interface LanceManifestFragmentTree {
 
 export interface LanceManifest {
   readonly version: bigint;
+  readonly timestamp?: { readonly seconds: bigint; readonly nanos: number };
+  readonly writerVersion?: { readonly library: string; readonly version: string };
+  readonly branch?: string;
   readonly fields: readonly LanceFieldDescriptor[];
   readonly schemaMetadata: ReadonlyMap<string, Uint8Array>;
   readonly fragments: readonly LanceManifestFragment[];
@@ -177,6 +180,15 @@ const KNOWN_READER_FEATURE_FLAGS = [
   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 16, 19, 20, 23, 24,
 ].reduce((flags, bit) => flags | (1n << BigInt(bit)), 0n);
 const UNSUPPORTED_READER_FEATURE_FLAGS = 1n << 9n;
+const KNOWN_WRITER_FEATURE_FLAGS = KNOWN_READER_FEATURE_FLAGS |
+  (1n << 15n) | (1n << 17n) | (1n << 25n) | (1n << 26n);
+
+export function assertLanceWritableManifest(manifest: Pick<LanceManifest, 'writerFeatureFlags'>): void {
+  const unsupported = manifest.writerFeatureFlags & (~KNOWN_WRITER_FEATURE_FLAGS | UNSUPPORTED_READER_FEATURE_FLAGS);
+  if (unsupported !== 0n) {
+    throw new LanceError('UNSUPPORTED_FEATURE', `Lance manifest requires unsupported writer feature flags 0x${unsupported.toString(16)}`);
+  }
+}
 
 function validateReaderFeatureFlags(flags: bigint): void {
   const unknown = flags & ~KNOWN_READER_FEATURE_FLAGS;
@@ -966,6 +978,32 @@ export function parseLanceManifest(bytes: Uint8Array): LanceManifest {
   let maxAllocatedFieldId: number | undefined;
   let transactionFile: string | undefined;
   let transactionSectionPosition: bigint | undefined;
+  const timestampField = singleField(fields, 7, 'manifest timestamp');
+  let timestamp: LanceManifest['timestamp'];
+  if (timestampField !== undefined) {
+    const parts = readProtoFields(asBytes(timestampField, 'manifest timestamp'));
+    const seconds = singleField(parts, 1, 'timestamp seconds');
+    const nanos = singleField(parts, 2, 'timestamp nanos');
+    const nanoseconds = nanos === undefined ? 0n : asInteger(nanos, 'timestamp nanos');
+    if (nanoseconds >= 1_000_000_000n) corrupt('Lance manifest timestamp nanos are out of range');
+    timestamp = {
+      seconds: seconds === undefined ? 0n : BigInt.asIntN(64, asInteger(seconds, 'timestamp seconds')),
+      nanos: Number(nanoseconds),
+    };
+  }
+  const writerField = singleField(fields, 13, 'manifest writer version');
+  let writerVersion: LanceManifest['writerVersion'];
+  if (writerField !== undefined) {
+    const parts = readProtoFields(asBytes(writerField, 'manifest writer version'));
+    const library = singleField(parts, 1, 'writer library');
+    const version = singleField(parts, 2, 'writer version');
+    writerVersion = {
+      library: library === undefined ? '' : asString(library, 'writer library'),
+      version: version === undefined ? '' : asString(version, 'writer version'),
+    };
+  }
+  const branchField = singleField(fields, 20, 'manifest branch');
+  const branch = branchField === undefined ? undefined : asString(branchField, 'manifest branch');
   const schemaFields: LanceFieldDescriptor[] = [];
   const fragments: LanceManifestFragment[] = [];
   const basePaths: LanceManifestBasePath[] = [];
@@ -1104,6 +1142,9 @@ export function parseLanceManifest(bytes: Uint8Array): LanceManifest {
   const fragmentTreePresent = fragmentTree !== undefined;
   const manifest: LanceManifest = {
     version,
+    ...(timestamp === undefined ? {} : { timestamp }),
+    ...(writerVersion === undefined ? {} : { writerVersion }),
+    ...(branch === undefined ? {} : { branch }),
     fields: schemaFields,
     schemaMetadata,
     fragments,

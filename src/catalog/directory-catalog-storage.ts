@@ -21,6 +21,11 @@ export function scopedDirectoryCatalogStorage(
     async list(path) {
       return (await storage.list(toRootPath(path))).map(fromRootPath);
     },
+    ...(storage.listDirectories === undefined ? {} : {
+      async listDirectories(path: string) {
+        return (await storage.listDirectories!(toRootPath(path))).map(fromRootPath);
+      },
+    }),
     ...(storage.listRecursive === undefined ? {} : {
       async listRecursive(path: string) {
         return (await storage.listRecursive!(toRootPath(path))).map(fromRootPath);
@@ -64,8 +69,9 @@ export function directoryCatalogTableUri(storage: LanceWritableStorage, location
     );
   }
   try {
+    new URL(rootUri);
     const baseUri = rootUri.endsWith('/') ? rootUri : rootUri + '/';
-    return new URL(location, baseUri).href;
+    return baseUri + location.split('/').map(encodeURIComponent).join('/');
   } catch (error) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'The storage adapter root URI is invalid', { cause: error });
   }

@@ -100,7 +100,7 @@ SOFTWARE.
 Tantivy stop-word lists
 -----------------------
 Adapted from Tantivy 0.24.2 and the Snowball project in
-lance-tokenizer 13.0.0. See https://github.com/lance-format/lance.
+lance-tokenizer 15.0.0. See https://github.com/lance-format/lance.
 License: BSD-3-Clause, with the Snowball notice above.
 
 stop-words 0.10.0 language data

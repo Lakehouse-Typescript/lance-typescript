@@ -632,17 +632,18 @@ function numericVector(value: unknown, dimension: number, itemType: string): rea
     throw new LanceError('CORRUPT_FILE', 'IVF_FLAT vector has an invalid shape or element type');
   }
   if (itemType === 'lance.bfloat16') {
-    return value.map((item) => {
+    const vector = value.map((item) => {
       if (!(item instanceof Uint8Array) || item.byteLength !== 2) {
         throw new LanceError('CORRUPT_FILE', 'BFloat16 vector contains an invalid two-byte value');
       }
       return bfloat16ToNumber(new DataView(item.buffer, item.byteOffset, 2).getUint16(0, true));
     });
+    return vector.every(Number.isFinite) ? vector : undefined;
   }
   if (value.some((item) => typeof item !== 'number')) {
     throw new LanceError('CORRUPT_FILE', 'IVF_FLAT vector has an invalid shape or element type');
   }
-  return value as number[];
+  return (value as number[]).every(Number.isFinite) ? value as number[] : undefined;
 }
 
 function uint32Number(value: unknown, label: string): number {

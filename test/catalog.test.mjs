@@ -112,18 +112,18 @@ test('sends REST catalog requests with typed responses and Arrow bodies', async 
     ['table/analytics%24events/rename', { transaction_id: 'tx3' }],
   ]);
   const catalog = new LanceRestCatalog('https://catalog.example/api/', {
-    apiKey: 'key', authToken: 'token', context: { tenant: 'one' },
+    apiKey: 'key', authToken: 'token', context: { 'header.X-Tenant': 'one' },
     fetch: async (input, init) => {
       const url = new URL(input);
       const route = url.pathname.replace('/api/v1/', '');
       requests.push({ route, url, init });
       assert.equal(init.headers.get('x-api-key'), 'key');
       assert.equal(init.headers.get('authorization'), 'Bearer token');
-      assert.equal(init.headers.get('x-lance-ctx-tenant'), 'one');
+      assert.equal(init.headers.get('x-tenant'), 'one');
       assert.equal(init.redirect, 'error');
       assert.ok(replies.has(route), route);
       const response = replies.get(route);
-      if (response === null) return new Response(null, { status: 404 });
+      if (response === null) return new Response(JSON.stringify({ code: 1 }), { status: 404 });
       return new Response(typeof response === 'string' ? response : JSON.stringify(response), { status: 200 });
     },
   });

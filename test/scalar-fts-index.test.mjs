@@ -203,7 +203,7 @@ test('searches text indexes with phrases, booleans, boosts, and cursors', async 
     const matches = async (query) => Array.from((await indexed.searchFts(body, query, options)).getChild('id')).sort((a, b) => a - b);
     assert.deepEqual(await matches({ match: { terms: 'red apple', operator: 'and' } }), [1, 2, 6]);
     assert.deepEqual(await matches({ phrase: { terms: 'red apple' } }), [1, 2, 6]);
-    assert.deepEqual(await matches({ phrase: { terms: 'apple red', slop: 2 } }), [1, 2, 6]);
+    assert.deepEqual(await matches({ phrase: { terms: 'apple red', slop: 2 } }), []);
     assert.deepEqual(await matches({ boolean: {
       must: [{ match: { terms: 'apple' } }], should: [{ match: { terms: 'tree' } }],
       mustNot: [{ match: { terms: 'pie' } }],

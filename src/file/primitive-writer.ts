@@ -2645,6 +2645,11 @@ function encodeScalar(value: LancePrimitiveValue, logicalType: string): Uint8Arr
   }
   if (logicalType.startsWith('decimal:')) {
     if (typeof value !== 'bigint') throw new LanceError('INVALID_ARGUMENT', 'Decimal fields require bigint unscaled values');
+    const decimal = parseLanceDecimalType(logicalType, 'INVALID_ARGUMENT')!;
+    const precisionLimit = 10n ** BigInt(decimal.precision);
+    if (value <= -precisionLimit || value >= precisionLimit) {
+      throw new LanceError('INVALID_ARGUMENT', `${logicalType} value exceeds its declared precision`);
+    }
     const bits = BigInt(width * 8);
     const minimum = -(1n << (bits - 1n));
     const maximum = (1n << (bits - 1n)) - 1n;
@@ -2942,7 +2947,8 @@ function encodeMiniBlockRlePageCandidates(
   const metadataWordBytes = hasLargeChunk ? 4 : 2;
   const candidates: { readonly encoding: Uint8Array; readonly buffers: readonly Uint8Array[] }[] = [];
 
-  for (const runLengthBits of [8, 16, 32] as const) {
+  // The stable MiniBlock reader requires u8 run lengths. Long runs are split.
+  for (const runLengthBits of [8] as readonly (8 | 16 | 32)[]) {
     const runLengthWidth = runLengthBits / 8;
     const maxRunLength = runLengthBits === 32 ? 0xffff_ffff : (2 ** runLengthBits) - 1;
     const chunks: Uint8Array[] = [];
@@ -3150,7 +3156,7 @@ function encodeMiniBlockRleValueBufferCandidates(
     if (value !== null) flatValues.set(encodeScalar(value, logicalType), index * valueWidth);
   }
   const candidates: { readonly valueEncoding: Uint8Array; readonly valueBuffers: readonly Uint8Array[] }[] = [];
-  for (const runLengthBits of [8, 16, 32] as const) {
+  for (const runLengthBits of [8] as readonly (8 | 16 | 32)[]) {
     const maxRunLength = runLengthBits === 32 ? 0xffff_ffff : (2 ** runLengthBits) - 1;
     const runValues: Uint8Array[] = [];
     const runLengths: number[] = [];

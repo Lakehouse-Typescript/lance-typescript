@@ -27,6 +27,8 @@ export interface ObjectStoreLanceStorageOptions {
   readonly rootUri: string;
   /** Lists object keys relative to the root, including the supplied prefix. */
   readonly list: ObjectStoreLanceList;
+  /** Lists immediate directory prefixes relative to the root. */
+  readonly listDirectories?: ObjectStoreLanceList;
   /** Lists object keys recursively when the backing service provides that operation. */
   readonly listRecursive?: ObjectStoreLanceList;
   /** Reads an object's size for the supplied root, base-path, or absolute-URI location. */
@@ -108,6 +110,7 @@ export class ObjectStoreLanceStorage implements LanceWritableStorage {
   private readonly readObjectRange: ObjectStoreLanceReadRange;
   private readonly createObjectIfAbsent: ObjectStoreLanceStorageOptions['writeIfAbsent'];
   readonly listRecursive?: NonNullable<LanceStorage['listRecursive']>;
+  readonly listDirectories?: NonNullable<LanceStorage['listDirectories']>;
   readonly writeIfAbsentStream?: NonNullable<LanceWritableStorage['writeIfAbsentStream']>;
   readonly mutateIfUnchanged?: NonNullable<LanceWritableStorage['mutateIfUnchanged']>;
   readonly deleteIfExists?: NonNullable<LanceWritableStorage['deleteIfExists']>;
@@ -125,6 +128,13 @@ export class ObjectStoreLanceStorage implements LanceWritableStorage {
     this.getObjectSize = options.getSize;
     this.readObjectRange = options.readRange;
     this.createObjectIfAbsent = options.writeIfAbsent;
+    if (options.listDirectories !== undefined) {
+      this.listDirectories = async (prefix) => {
+        const normalized = relativeObjectPath(prefix, true);
+        return runObjectStoreOperation('Cannot list object-store Lance directories', async () =>
+          this.validateListedObjects(await options.listDirectories!(this.rootUri, normalized), normalized));
+      };
+    }
     if (options.writeIfAbsentStream !== undefined) {
       this.writeIfAbsentStream = async (path, produce) =>
         runObjectStoreOperation('Cannot stream-create an object-store Lance path', () =>

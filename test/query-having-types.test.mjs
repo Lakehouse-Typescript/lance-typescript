@@ -55,7 +55,7 @@ for (const width of [128, 256]) {
         ['amount < -1.20', [1]], ['amount = 0', [2]], ['amount = NULL', []],
         ['day >= 2', [3]], ['2 <= day', [3]], ['day = -1', [1]], ['day < -1', []],
         ['stamp = 9007199254740993', [3]], ["label > 'a'", [2, 3]], ['flag = TRUE', [1, 3]],
-        ['fraction > 1', [2]], ['NOT (fraction > 1)', [1]],
+        ['fraction > 1', [2, 3]], ['NOT (fraction > 1)', [1]],
         ['amount IS NULL OR (flag = FALSE AND day = 0)', [2, 4]],
       ]) assert.deepEqual(await ids(condition), expected, condition);
       for (const condition of [

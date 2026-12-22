@@ -189,6 +189,43 @@ export class LanceDirectoryCatalogV1 {
     request: LanceDirectoryCatalogListTablesRequest = {},
   ): Promise<LanceDirectoryCatalogListTablesResponse> {
     requireRootNamespace(request.id);
+    const cursor = pageCursor(request.pageToken);
+    if (request.limit !== undefined && (!Number.isSafeInteger(request.limit) || request.limit < 1)) {
+      invalidArgument('ListTables limit must be a positive safe integer');
+    }
+    if (this.storage.listDirectories !== undefined) {
+      const directories = await this.storage.listDirectories('');
+      const candidates = [...new Set(directories.filter((directory) =>
+        !directory.includes('/') && directory.endsWith(TABLE_DIRECTORY_SUFFIX) &&
+        directory.length > TABLE_DIRECTORY_SUFFIX.length,
+      ))].map((directory) => directory.slice(0, -TABLE_DIRECTORY_SUFFIX.length))
+        .filter((name) => cursor === undefined || name > cursor).sort();
+      const names: string[] = [];
+      const isTable = async (name: string): Promise<boolean> => {
+        const directory = this.tableDirectory(name);
+        const [rootFiles, versions] = await Promise.all([
+          this.storage.list(directory), this.storage.list(directory + '/_versions'),
+        ]);
+        if (rootFiles.includes(directory + '/' + DEREGISTERED_MARKER)) return false;
+        if (request.includeDeclared !== false && (rootFiles.length > 0 || versions.length > 0)) return true;
+        if (versions.length > 0 || rootFiles.some((path) => path !== directory + '/' + RESERVED_MARKER)) return true;
+        if (this.storage.listRecursive === undefined) return false;
+        const files = await this.storage.listRecursive(directory);
+        const status = tableStatus(directory, files);
+        return status.exists && (request.includeDeclared !== false || status.hasData);
+      };
+      for (let start = 0; start < candidates.length; start += 16) {
+        const batch = candidates.slice(start, start + 16);
+        const matches = await Promise.all(batch.map(isTable));
+        for (let index = 0; index < batch.length; index += 1) {
+          if (matches[index]) names.push(batch[index]!);
+        }
+        if (request.limit !== undefined && names.length > request.limit) break;
+      }
+      if (request.limit === undefined || names.length <= request.limit) return { tables: names };
+      const tables = names.slice(0, request.limit);
+      return { tables, pageToken: 'v1:' + encodeURIComponent(tables[tables.length - 1]!) };
+    }
     const allPaths = await this.listFiles('');
     const tablePaths = new Map<string, string[]>();
     for (const path of allPaths) {
@@ -211,12 +248,7 @@ export class LanceDirectoryCatalogV1 {
       .map(([name]) => name)
       .sort();
 
-    const cursor = pageCursor(request.pageToken);
     if (cursor !== undefined) names = names.filter((name) => name > cursor);
-    if (request.limit !== undefined &&
-        (!Number.isSafeInteger(request.limit) || request.limit < 1)) {
-      invalidArgument('ListTables limit must be a positive safe integer');
-    }
     if (request.limit === undefined || names.length <= request.limit) {
       return { tables: names };
     }

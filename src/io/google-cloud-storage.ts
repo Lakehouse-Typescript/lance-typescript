@@ -1,4 +1,5 @@
 import { LanceError } from '../errors.js';
+import { immediateDirectoryPaths } from './list-directories.js';
 import { ObjectStoreLanceStorage, type ObjectStoreLanceLocation } from './object-store-storage.js';
 import type { LanceStorageStreamProducer, LanceWritableStorage } from './storage.js';
 import type { Writable } from 'node:stream';
@@ -53,6 +54,7 @@ interface GoogleCloudStorageBucketLike {
     readonly prefix?: string;
     readonly delimiter?: string;
     readonly autoPaginate?: boolean;
+    readonly pageToken?: string;
   }): Promise<readonly [readonly GoogleCloudStorageFileLike[], ...unknown[]]>;
   file(name: string, options?: GoogleCloudStorageFileOptions): GoogleCloudStorageFileLike;
 }
@@ -241,6 +243,7 @@ export class GoogleCloudStorageLanceStorage implements LanceWritableStorage {
     this.storage = new ObjectStoreLanceStorage({
       rootUri,
       list: (uri, path) => this.listObjects(uri, path, false),
+      listDirectories: (uri, path) => this.listDirectoryPaths(uri, path),
       listRecursive: (uri, path) => this.listObjects(uri, path, true),
       getSize: (location) => this.getObjectSize(location),
       readRange: (location, offset, length, requestOptions) =>
@@ -259,6 +262,10 @@ export class GoogleCloudStorageLanceStorage implements LanceWritableStorage {
 
   list(prefix: string): Promise<readonly string[]> {
     return this.storage.list(prefix);
+  }
+
+  listDirectories(prefix: string): Promise<readonly string[]> {
+    return this.storage.listDirectories!(prefix);
   }
 
   listRecursive(prefix: string): Promise<readonly string[]> {
@@ -313,6 +320,41 @@ export class GoogleCloudStorageLanceStorage implements LanceWritableStorage {
       throw new LanceError('INVALID_ARGUMENT', 'Google Cloud Storage client returned an invalid bucket');
     }
     return result as GoogleCloudStorageBucketLike;
+  }
+
+  private async listDirectoryPaths(rootUri: string, path: string): Promise<readonly string[]> {
+    const root = parseGoogleCloudStorageUri(rootUri);
+    const rootPrefix = root.key.replace(/\/+$/u, '');
+    const normalized = normalizeObjectPath(path, true);
+    const requestedKey = normalized === '' ? rootPrefix : joinObjectKey(rootPrefix, normalized);
+    const prefix = requestedKey === '' ? '' : requestedKey + '/';
+    const keys: string[] = [];
+    let pageToken: string | undefined;
+    try {
+      do {
+        const [files, , response] = await this.bucketFor(root.bucket).getFiles({
+          prefix, delimiter: '/', autoPaginate: false, ...(pageToken === undefined ? {} : { pageToken }),
+        });
+        if (response === undefined) {
+          const all = await this.listObjects(rootUri, path, true);
+          return immediateDirectoryPaths(all, normalized);
+        }
+        const page = response as { prefixes?: readonly string[]; nextPageToken?: string };
+        for (const key of [...(page.prefixes ?? []), ...files.map((file) => (file as unknown as { name?: string }).name)]) {
+          if (typeof key === 'string' && key.startsWith(prefix)) {
+            keys.push(rootPrefix === '' ? key : key.slice(rootPrefix.length + 1));
+          }
+        }
+        if (pageToken !== undefined && pageToken === page.nextPageToken) {
+          throw new LanceError('IO_FAILURE', 'Google Cloud Storage repeated a directory listing page token');
+        }
+        pageToken = page.nextPageToken;
+      } while (pageToken !== undefined);
+    } catch (error) {
+      if (error instanceof LanceError) throw error;
+      throw ioFailure('Cannot list Google Cloud Storage Lance directories', error);
+    }
+    return immediateDirectoryPaths(keys, normalized);
   }
 
   private async listObjects(rootUri: string, path: string, recursive: boolean): Promise<readonly string[]> {

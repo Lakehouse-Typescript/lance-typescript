@@ -773,7 +773,7 @@ export class LanceV1FileReader {
       this.signal,
     );
     const isText = logicalType === 'string' || logicalType === 'large_string';
-    const decoder = isText ? new TextDecoder('utf-8', { fatal: true }) : undefined;
+    const decoder = isText ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }) : undefined;
     const values: LancePrimitiveValue[] = [];
     for (let index = 0; index < count; index += 1) {
       const start = offsets[index]!;

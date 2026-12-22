@@ -22,14 +22,14 @@ for (const Float of [Float32, Float64]) {
       ), (row) => row.id);
       const cases = [
         ['x.a = x.b', [2, 4, 7, 8]],
-        ['x.a <> x.b', [3, 5]],
-        ['x.a > x.b', [3]],
-        ['x.a >= x.b', [2, 3, 4, 7, 8]],
+        ['x.a <> x.b', [1, 3, 5]],
+        ['x.a > x.b', [1, 3]],
+        ['x.a >= x.b', [1, 2, 3, 4, 7, 8]],
         ['x.a < x.b', [5]],
         ['x.a <= x.b', [2, 4, 5, 7, 8]],
-        ['NOT (x.a = x.b)', [3, 5]],
+        ['NOT (x.a = x.b)', [1, 3, 5]],
         ['x.a = x.b OR x.a IS NULL', [2, 4, 6, 7, 8]],
-        ['NOT (x.a = 1) AND (x.a = x.b OR x.a <> x.b)', [3, 4, 5, 7, 8]],
+        ['NOT (x.a = 1) AND (x.a = x.b OR x.a <> x.b)', [1, 3, 4, 5, 7, 8]],
         ['x.a IN (1, 2, NULL) AND x.a >= x.b', [2, 3]],
         ['NOT (x.a IN (1, 2, NULL)) AND x.a < x.b', []],
       ];

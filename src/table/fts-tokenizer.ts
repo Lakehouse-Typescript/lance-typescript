@@ -63,8 +63,9 @@ interface SourceChar {
 }
 
 const encoder = new TextEncoder();
-const identifierCharacter = /^[\p{L}\p{N}_]$/u;
-const alphanumericCharacter = /^[\p{L}\p{N}]$/u;
+const identifierCharacter = /^[\p{Alphabetic}\p{N}_]$/u;
+const alphanumericCharacter = /^[\p{Alphabetic}\p{N}]$/u;
+const wordMark = /^\p{M}$/u;
 const asciiWhitespaceCharacter = /^[\t\n\v\f\r ]$/u;
 const LANGUAGES: readonly LanceFtsLanguage[] = [
   'Arabic', 'Danish', 'Dutch', 'English', 'Finnish', 'French', 'German', 'Greek', 'Hungarian',
@@ -179,12 +180,13 @@ function scanDelimitedTokens(
   text: string,
   chars: readonly SourceChar[],
   isDelimiter: (value: string) => boolean,
+  isContinuation?: (value: string) => boolean,
 ): SourceToken[] {
   const result: SourceToken[] = [];
   let start: SourceChar | undefined;
   let previous: SourceChar | undefined;
   for (const current of chars) {
-    if (isDelimiter(current.text)) {
+    if (isDelimiter(current.text) && !(start !== undefined && isContinuation?.(current.text))) {
       if (start !== undefined && previous !== undefined) {
         result.push({
           text: text.slice(start.start, previous.end),
@@ -425,7 +427,7 @@ export function tokenizeLanceBaseText(
   const chars = sourceCharacters(text);
   let tokens: SourceToken[];
   if (baseTokenizer === 'simple') {
-    tokens = scanDelimitedTokens(text, chars, (char) => !alphanumericCharacter.test(char));
+    tokens = scanDelimitedTokens(text, chars, (char) => !alphanumericCharacter.test(char), (char) => wordMark.test(char));
   } else if (baseTokenizer === 'whitespace') {
     tokens = scanDelimitedTokens(text, chars, (char) => asciiWhitespaceCharacter.test(char));
   } else if (baseTokenizer === 'raw') {

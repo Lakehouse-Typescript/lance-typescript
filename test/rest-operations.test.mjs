@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { inspect } from 'node:util';
 import { test } from 'node:test';
 import { Int32, tableFromArrays, tableFromIPC, tableToIPC, vectorFromArray } from 'apache-arrow';
 import { LanceRestCatalog } from '../dist/index.js';
@@ -6,6 +7,57 @@ import { LanceRestCatalog } from '../dist/index.js';
 const id = ['analytics', 'events'];
 const data = tableFromArrays({ id: vectorFromArray([1, 2], new Int32()) });
 const version = { version: '9', manifest_path: 'versions/9', manifest_size: '128', e_tag: 'etag' };
+
+test('uses namespace wire fields for credentials, properties and query vectors', async () => {
+  const calls = [];
+  const client = new LanceRestCatalog('https://catalog.example', {
+    apiKey: 'private-key', authToken: 'private-token', context: { 'header.X-Trace': 'trace' },
+    fetch: async (input, init) => {
+      const url = new URL(input);
+      const body = typeof init.body === 'string' ? JSON.parse(init.body) : init.body;
+      calls.push({ url, body, headers: init.headers });
+      if (url.pathname.endsWith('/query')) return new Response(tableToIPC(data, 'file'));
+      return new Response(JSON.stringify({ location: 'events.lance', storage_options: { token: 'vended' }, properties: { owner: 'data' } }));
+    },
+  });
+  assert.doesNotMatch(inspect(client), /private-key|private-token/);
+  assert.deepEqual(await client.describeTable({ id, vendCredentials: true, branch: 'feature' }), {
+    location: 'events.lance', properties: { owner: 'data' }, storageOptions: { token: 'vended' },
+  });
+  assert.deepEqual(calls.at(-1).body, { vend_credentials: true, branch: 'feature' });
+  assert.equal(calls.at(-1).headers.get('x-trace'), 'trace');
+  assert.deepEqual(await client.declareTable({ id, vendCredentials: true, properties: { owner: 'data' } }), {
+    location: 'events.lance', properties: { owner: 'data' }, storageOptions: { token: 'vended' },
+  });
+  assert.deepEqual(calls.at(-1).body, { vend_credentials: true, properties: { owner: 'data' } });
+  await client.createTable({ id, data, properties: { label: 'naïve ✓' }, storageOptions: { region: 'eu' } });
+  assert.deepEqual(JSON.parse(calls.at(-1).url.searchParams.get('properties')), { label: 'naïve ✓' });
+  assert.deepEqual(JSON.parse(calls.at(-1).url.searchParams.get('storage_options')), { region: 'eu' });
+  await client.queryTable({ id, vector: null, k: 2, filter: 'id > 1' });
+  assert.deepEqual(calls.at(-1).body.vector, { single_vector: [] });
+  await client.queryTable({ id, vector: { singleVector: new Float32Array([1, 2]) }, k: 2 });
+  assert.deepEqual(calls.at(-1).body.vector, { single_vector: [1, 2] });
+});
+
+test('preserves retry delays and recognizes only namespace 404s', async () => {
+  const missing = new LanceRestCatalog('https://catalog.example', { fetch: async () =>
+    new Response(JSON.stringify({ code: 1 }), { status: 404 }) });
+  assert.deepEqual(await missing.tableExists({ id }), { exists: false });
+  const proxy = new LanceRestCatalog('https://catalog.example', { fetch: async () => new Response('Not found', { status: 404 }) });
+  await assert.rejects(() => proxy.tableExists({ id }), { httpStatus: 404 });
+  const busy = new LanceRestCatalog('https://catalog.example', { fetch: async () =>
+    new Response('{}', { status: 429, headers: { 'retry-after': '7' } }) });
+  await assert.rejects(() => busy.describeTable({ id }), { httpStatus: 429, retryAfter: '7' });
+  assert.throws(() => new LanceRestCatalog('https://catalog.example', { timeoutMs: 0 }), { lanceCode: 'INVALID_ARGUMENT' });
+  const timed = new LanceRestCatalog('https://catalog.example', { timeoutMs: 10, fetch: async (_url, init) => {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(resolve, 1000);
+      init.signal.addEventListener('abort', () => { clearTimeout(timer); reject(init.signal.reason); }, { once: true });
+    });
+    return new Response('{}');
+  } });
+  await assert.rejects(() => timed.describeTable({ id }), { lanceCode: 'IO_FAILURE' });
+});
 
 function catalog(respond) {
   return new LanceRestCatalog('https://catalog.example', { fetch: async (input, init) => {
@@ -135,14 +187,16 @@ test('reads and updates versioned tables, tags, branches, and indexes', async ()
     calls.push({ route, body, url });
     if (route === 'update') return { updated_rows: '4', version: '10', transaction_id: 'tx', properties: { owner: 'data' } };
     if (route === 'list') {
-      if (url.pathname.includes('/tags/')) return { tags: { release: { version: '9', manifest_size: '128', branch: 'main' } }, page_token: 't' };
+      if (url.pathname.includes('/tags/')) return { tags: { release: { version: '9', manifestSize: '128', branch: 'main' } }, page_token: 't' };
       if (url.pathname.includes('/branches/')) return { branches: { feature: { parentBranch: 'main', parentVersion: '9', createAt: '123', manifestSize: '128', metadata: { owner: 'data' } } }, page_token: 'b' };
       return { indexes: [{ index_name: 'idx', index_uuid: 'uuid', columns: ['id'], status: 'ready', index_type: 'BTREE',
         type_url: 'type', num_indexed_rows: '8', num_unindexed_rows: '1', size_bytes: '128', num_segments: '2',
         created_at: 'today', index_version: '9', index_details: 'details' }], page_token: 'i' };
     }
     if (route === 'stats' && url.pathname.includes('/index/')) return { distance_type: 'l2', index_type: 'IVF', num_indexed_rows: '8', num_unindexed_rows: '1', num_indices: '2' };
-    if (route === 'stats') return { num_deleted_rows: 1, num_fragments: 3 };
+    if (route === 'stats') return { total_bytes: 100, num_rows: 8, num_indices: 2, fragment_stats: {
+      num_fragments: 3, num_small_fragments: 1, lengths: { min: 1, max: 4, mean: 2, p25: 1, p50: 3, p75: 4, p99: 4 },
+    } };
     if (route === 'create' && url.pathname.includes('/version/')) return { version, transaction_id: 'v9' };
     if (route === 'describe' && url.pathname.includes('/version/')) return { version };
     return { transaction_id: 'tx' };
@@ -157,7 +211,9 @@ test('reads and updates versioned tables, tags, branches, and indexes', async ()
   }], pageToken: 'i' });
   assert.deepEqual(await client.describeTableIndexStats({ id, indexName: 'idx', version: 9n }),
     { distanceType: 'l2', indexType: 'IVF', numIndexedRows: 8n, numUnindexedRows: 1n, numIndices: 2n });
-  assert.deepEqual(await client.getTableStats({ id }), { numDeletedRows: 1, numFragments: 3 });
+  assert.deepEqual(await client.getTableStats({ id }), { totalBytes: 100, numRows: 8, numIndices: 2, fragmentStats: {
+    numFragments: 3, numSmallFragments: 1, lengths: { min: 1, max: 4, mean: 2, p25: 1, p50: 3, p75: 4, p99: 4 },
+  } });
   assert.equal((await client.createTableVersion({ id, version: 9n, manifestPath: 'versions/9', manifestSize: 128n, namingScheme: 'V2' })).transactionId, 'v9');
   assert.equal((await client.describeTableVersion({ id, version: 9n })).version.version, 9n);
   assert.deepEqual(await client.dropTableIndex({ id, indexName: 'idx', branch: 'feature' }), { transactionId: 'tx' });
@@ -279,8 +335,10 @@ test('manages REST namespaces, table registrations, and version listings', async
   assert.deepEqual(await client.listTables({ id: ['analytics'], limit: 1, includeDeclared: true }), { tables: ['events'], pageToken: 'next' });
   assert.deepEqual(await client.listAllTables({ limit: 1, delimiter: '.' }), { tables: ['analytics.events'], pageToken: 'next' });
   assert.deepEqual(await client.dropNamespace({ id: ['analytics'], behavior: 'Cascade' }), {});
-  assert.deepEqual(await client.createTable({ id, data, location: 'events.lance', properties: { owner: 'data' } }),
+  assert.deepEqual(await client.createTable({ id, data, properties: { owner: 'data' } }),
     { location: 'events.lance', version: 9n, properties: { owner: 'data' }, storageOptions: { region: 'local' }, transactionId: 'tx' });
+  assert.deepEqual(JSON.parse(calls.at(-1).url.searchParams.get('properties')), { owner: 'data' });
+  await assert.rejects(() => client.createTable({ id, data, location: 'events.lance' }), { lanceCode: 'UNSUPPORTED_FEATURE' });
   assert.equal(tableFromIPC(calls.at(-1).body).numRows, 2);
   assert.deepEqual(await client.insertIntoTable({ id, data, branch: 'feature' }), { numInsertedRows: 2, version: 10n });
   assert.equal(calls.at(-1).url.searchParams.get('branch'), 'feature');

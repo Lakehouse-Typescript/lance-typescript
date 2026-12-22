@@ -61,7 +61,7 @@ test('preserves parsed manifest fields and validates fragment rewrite plans', as
     const rewritten = (await readLanceManifestFile(writeLanceManifestFile(next, { ...options,
       rewrittenFragmentGroups: [group([first, second], [replacement])],
     }))).manifest;
-    assert.deepEqual(rewritten.fragments.map((fragment) => fragment.id), [99n, third.id]);
+    assert.deepEqual(rewritten.fragments.map((fragment) => fragment.id), [third.id, 99n]);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 

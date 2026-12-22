@@ -98,7 +98,7 @@ export function asBytes(field: ProtoField, name: string): Uint8Array {
 
 export function asString(field: ProtoField, name: string): string {
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(asBytes(field, name));
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(asBytes(field, name));
   } catch (error) {
     if (error instanceof LanceError) {
       throw error;

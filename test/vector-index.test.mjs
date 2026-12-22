@@ -108,9 +108,11 @@ for (const [name, createIndex, options] of variants) {
       assert.equal(empty.numRows, 0);
       assert.deepEqual(empty.schema.fields.map((field) => field.name), ['id', '_distance', 'query_index']);
       await assert.rejects(() => indexed.searchVector(embedding, [1], search), { lanceCode: 'INVALID_ARGUMENT' });
-      await assert.rejects(() => indexed.searchVector(embedding, vectors[7], { ...search, metric: 'dot' }), {
-        lanceCode: 'INVALID_ARGUMENT',
-      });
+      const dotSearch = { ...search, metric: 'dot' };
+      const dotExact = await initial.searchVector(embedding, vectors[7], dotSearch);
+      const dotResult = await indexed.searchVector(embedding, vectors[7], dotSearch);
+      assert.deepEqual([...dotResult.getChild('id')], [...dotExact.getChild('id')]);
+      assert.deepEqual([...dotResult.getChild('_distance')], [...dotExact.getChild('_distance')]);
 
       await appendLanceDataset(storage, table.slice(0, 4));
       await deleteLanceRows(storage, [{ fragmentId: 0n, rowOffsets: [0] }]);

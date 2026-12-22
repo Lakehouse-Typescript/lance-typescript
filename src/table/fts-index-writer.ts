@@ -112,7 +112,7 @@ function encodeIndexDetails(
     encodeProtoUint(15, BigInt(formatVersion)),
   ];
   return concatBytes([
-    encodeProtoString(1, 'type.googleapis.com/lance.index.pb.InvertedIndexDetails'),
+    encodeProtoString(1, '/lance.table.InvertedIndexDetails'),
     encodeProtoBytes(2, concatBytes(fields)),
   ]);
 }
@@ -195,7 +195,7 @@ function buildSinglePartitionLanceFtsIndexSegment(
   const formatVersion: LanceFtsPostingFormatVersion = tokenizer.baseTokenizer === 'code' ? 3 : 2;
   const postingBlockSize = 128;
 
-  const documents = input.documents.map((document) => {
+  const allDocuments = input.documents.map((document) => {
     if (document.rowId < 0n || document.rowId > 0xffff_ffff_ffff_ffffn) {
       throw new LanceError('CORRUPT_FILE', 'FTS document row IDs must fit in uint64');
     }
@@ -208,6 +208,12 @@ function buildSinglePartitionLanceFtsIndexSegment(
     }
     return { rowId: document.rowId, tokens };
   }).sort((left, right) => left.rowId < right.rowId ? -1 : left.rowId > right.rowId ? 1 : 0);
+  for (let index = 1; index < allDocuments.length; index += 1) {
+    if (allDocuments[index - 1]!.rowId === allDocuments[index]!.rowId) {
+      throw new LanceError('CORRUPT_FILE', 'FTS document row IDs must be unique');
+    }
+  }
+  const documents = allDocuments.filter((document) => document.tokens.length > 0);
 
   let totalTokens = 0n;
   const tokenPostings = new Map<string, {

@@ -331,6 +331,7 @@ async function ensureImmutableFile(storage: LanceWritableStorage, path: string, 
 
 function cloneManifest(
   source: LanceManifest,
+  branch: string,
   targetRoot: string,
   sourceRoot: string,
   sourceRootBaseId: number,
@@ -345,6 +346,7 @@ function cloneManifest(
   return {
     ...source,
     version: 1n,
+    branch,
     fragments: source.fragments.map((fragment) => remapFragment(fragment, sourceRootBaseId)),
     basePaths: [
       { id: sourceRootBaseId, isDatasetRoot: true, path: sourceRoot },
@@ -497,6 +499,7 @@ export async function completeLanceBranch(
   }
   const cloned = cloneManifest(
     source.manifest,
+    branch,
     targetUri,
     sourceUri,
     baseIds.sourceRoot,

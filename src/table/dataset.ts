@@ -147,6 +147,7 @@ import {
   type LanceVectorSearchOptions,
 } from './vector-index-search.js';
 import {
+  isLanceInvertedIndexDetails,
   readLanceFtsIndex,
   type LanceFtsQuery,
   type LanceFtsSearchOptions,
@@ -8167,6 +8168,7 @@ export class LanceDataset {
 
     try {
       let visibleRowIndex = 0n;
+      let rowsSinceYield = 0;
       while (true) {
         options.signal?.throwIfAborted();
         const columns: LanceScanValue[][] = fields.map(() => []);
@@ -8175,6 +8177,10 @@ export class LanceDataset {
         let estimatedBytes = 0;
         let exhausted = false;
         while (rows < batchSize && (batchSizeBytes === undefined || rows === 0 || estimatedBytes < batchSizeBytes)) {
+          if (rowsSinceYield++ === 8192) {
+            rowsSinceYield = 0;
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          }
           options.signal?.throwIfAborted();
           const next = await Promise.all(iterators.map((iterator) => iterator.next()));
           if (next.every((result) => result.done)) {
@@ -8226,6 +8232,7 @@ export class LanceDataset {
   ): AsyncIterable<LanceScanBatchWithRowIndices> {
     const filter = options.filter ?? { kind: 'predicate' as const, predicate: options.predicate! };
     const leaves = lanceScalarPredicateExpressionLeaves(filter);
+    const membershipCache = new Map<LanceScalarPredicate, ReadonlySet<Exclude<LancePrimitiveValue, null>>>();
     const predicateFields = new Map<number, LanceManifest['fields'][number]>();
     for (const leaf of leaves) {
       const predicate = leaf.predicate;
@@ -8349,6 +8356,7 @@ export class LanceDataset {
       return candidates;
     };
     const candidateIntervals = new Map<bigint, readonly LanceCandidateInterval[]>();
+    let candidateRowsSinceYield = 0;
     for (const fragment of this.manifest.fragments) {
       const candidates = candidatesFor(filter, fragment.id, new Map());
       if (candidates !== undefined) candidateIntervals.set(fragment.id, candidates);
@@ -8420,6 +8428,7 @@ export class LanceDataset {
           filter,
           (fieldId) => selectedRows[readColumnByFieldId.get(fieldId)!]![row] as LancePrimitiveValue,
           (fieldId) => predicateFields.get(fieldId)!.logicalType,
+          membershipCache,
         )) continue;
         for (let column = 0; column < outputColumns.length; column += 1) {
           outputColumns[column]!.push(selectedRows[outputFieldIndices[column]!]![row]!);
@@ -8454,10 +8463,10 @@ export class LanceDataset {
         const column = await reader.readColumn(directColumn);
         if (column.pages.every((page) => (page.encoding.layout === 'mini-block' ||
             page.encoding.layout === 'planar') && page.numRows <= BigInt(reader.maxMaterializedPageRows))) {
-          const matches = filter.kind === 'predicate'
+          const matches = filter.kind === 'predicate' && filter.predicate.operator !== 'in'
             ? (value: LancePrimitiveValue) => matchesLanceScalarPredicate(value, filter.predicate, directField.logicalType)
             : (value: LancePrimitiveValue) => matchesLanceScalarPredicateExpression(
-              filter, () => value, () => directField.logicalType,
+              filter, () => value, () => directField.logicalType, membershipCache,
             );
           let rowIndex = 0n;
           let values: LanceScanValue[] = [];
@@ -8471,6 +8480,7 @@ export class LanceDataset {
               throw new LanceError('CORRUPT_FILE', 'Primitive page levels do not match its row count');
             }
             for (const item of decoded.items) {
+              if (rowIndex > 0n && rowIndex % 8192n === 0n) await new Promise<void>((resolve) => setTimeout(resolve, 0));
               options.signal?.throwIfAborted();
               if (item.repetitionLevel !== 0 || Array.isArray(item.value) ||
                   (item.value !== null && typeof item.value === 'object' && !(item.value instanceof Uint8Array))) {
@@ -8510,6 +8520,7 @@ export class LanceDataset {
       let outputRowIndices: bigint[] = [];
       try {
         while (true) {
+          if (rowIndex > 0n && rowIndex % 8192n === 0n) await new Promise<void>((resolve) => setTimeout(resolve, 0));
           options.signal?.throwIfAborted();
           const next = await Promise.all(iterators.map((iterator) => iterator.next()));
           if (next.every((result) => result.done)) break;
@@ -8520,6 +8531,7 @@ export class LanceDataset {
             filter,
             (fieldId) => next[readColumnByFieldId.get(fieldId)!]!.value as LancePrimitiveValue,
             (fieldId) => predicateFields.get(fieldId)!.logicalType,
+            membershipCache,
           )) {
             for (let column = 0; column < outputColumns.length; column += 1) {
               outputColumns[column]!.push(next[outputFieldIndices[column]!]!.value as LanceScanValue);
@@ -8582,6 +8594,10 @@ export class LanceDataset {
           deletedIndex += 1;
         }
         for (let physicalOffset = interval.start; physicalOffset < interval.end; physicalOffset += 1n) {
+          if (candidateRowsSinceYield++ === 8192) {
+            candidateRowsSinceYield = 0;
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          }
           options.signal?.throwIfAborted();
           if (deletedOffsets[deletedIndex] === physicalOffset) {
             deletedIndex += 1;
@@ -10442,10 +10458,10 @@ export class LanceDataset {
 
     const indexMetadata = [...this.indices]
       .filter((metadata) => metadata.datasetVersion <= this.version && metadata.fields.includes(fieldId) &&
-        metadata.details?.typeUrl.endsWith('lance.index.pb.InvertedIndexDetails') === true)
+        isLanceInvertedIndexDetails(metadata.details?.typeUrl))
       .sort((left, right) => left.datasetVersion > right.datasetVersion ? -1 :
         left.datasetVersion < right.datasetVersion ? 1 : 0)[0];
-    const indexSnapshotMatches = indexMetadata !== undefined && indexMetadata.datasetVersion + 1n === this.version;
+    const indexSnapshotMatches = indexMetadata !== undefined;
     const indexData = indexMetadata === undefined
       ? undefined
       : await readLanceFtsIndex(this.storage, this.manifest, indexMetadata, queryTexts, {
@@ -10487,7 +10503,7 @@ export class LanceDataset {
       if (node.kind === 'match') {
         return {
           kind: 'match',
-          terms: [...new Set(tokenizeLanceBaseText(node.terms, activeTokenizer).map((token) => token.text))],
+          terms: tokenizeLanceBaseText(node.terms, activeTokenizer).map((token) => token.text),
           operator: node.operator,
           boost: node.boost,
         };
@@ -10576,35 +10592,37 @@ export class LanceDataset {
         return false;
       }
 
-      const slots = terms.map((term, index) => ({
-        term,
-        positions: positions[index]!,
-        index,
-      })).sort((left, right) => left.positions.length - right.positions.length);
-      const usedByToken = new Map<string, Set<number>>();
-      const shifts: number[] = [];
-      const movementCost = (): number => {
-        const ordered = [...shifts].sort((left, right) => left - right);
-        const median = ordered[Math.floor(ordered.length / 2)]!;
-        return ordered.reduce((total, shift) => total + Math.abs(shift - median), 0);
+      const cursors = terms.map((term, index) => ({
+        queryPosition: term.position, positions: positions[index]!, index: 0,
+      })).sort((left, right) => left.queryPosition - right.queryPosition);
+      const relative = (index: number): number | undefined => {
+        const cursor = cursors[index]!;
+        const position = cursor.positions[cursor.index];
+        return position === undefined ? undefined : position - cursor.queryPosition;
       };
-      const visit = (slotIndex: number): boolean => {
-        if (slotIndex === slots.length) return movementCost() <= slop;
-        const slot = slots[slotIndex]!;
-        const used = usedByToken.get(slot.term.text) ?? new Set<number>();
-        usedByToken.set(slot.term.text, used);
-        for (let positionIndex = 0; positionIndex < slot.positions.length; positionIndex += 1) {
-          if (used.has(positionIndex)) continue;
-          used.add(positionIndex);
-          shifts.push(slot.positions[positionIndex]! - slot.term.position);
-          const matches = movementCost() <= slop && visit(slotIndex + 1);
-          shifts.pop();
-          used.delete(positionIndex);
-          if (matches) return true;
+      const advance = (index: number, target: number): void => {
+        const cursor = cursors[index]!;
+        let low = cursor.index + 1;
+        let high = cursor.positions.length;
+        while (low < high) {
+          const middle = Math.floor((low + high) / 2);
+          if (cursor.positions[middle]! - cursor.queryPosition < target) low = middle + 1;
+          else high = middle;
         }
-        return false;
+        cursor.index = low;
       };
-      return visit(0);
+      let index = 0;
+      while (index + 1 < cursors.length) {
+        const left = relative(index);
+        const right = relative(index + 1);
+        if (left === undefined || right === undefined) return false;
+        if (right < left) advance(index + 1, left);
+        else if (right > left + slop) {
+          advance(index, right - slop);
+          index = Math.max(0, index - 1);
+        } else index += 1;
+      }
+      return true;
     };
     const matchesQuery = (
       node: PreparedFtsQuery,
@@ -10631,6 +10649,7 @@ export class LanceDataset {
       termFrequencies: Map<string, number>,
       positionsByToken: Map<string, readonly number[]>,
     ): void => {
+      if (documentLength === 0) return;
       documentCount += 1n;
       totalTokens += BigInt(documentLength);
       for (const term of termFrequencies.keys()) {
@@ -10955,8 +10974,13 @@ export class LanceDataset {
       }
       if (indexedSearch === undefined) continue;
       if (options.metric !== undefined && options.metric !== indexedSearch.metric) {
-        throw new LanceError('INVALID_ARGUMENT', 'Vector search metric must match the selected IVF index');
+        continue;
       }
+      // Deleted or replaced graph nodes can exhaust the search budget. Scan the
+      // data when the index cannot supply k visible rows.
+      if (indexedSearch.candidates.length < k &&
+          ([...deletionVectors.values()].some((vector) => vector.cardinality > 0n) ||
+            overlayRowsByFragment.size > 0)) continue;
       indexedMetric = indexedSearch.metric;
       recheckCosine = indexedSearch.quantized && indexedMetric === 'cosine';
       refineQuantized = indexedSearch.quantized && options.refineFactor !== undefined;
@@ -10973,7 +10997,7 @@ export class LanceDataset {
       for (let dimension = 0; dimension < vectorType.dimension; dimension += 1) {
         const rawValue = row.get(dimension);
         const value = vectorType.itemType === 'lance.bfloat16' ? bfloat16BytesToNumber(rawValue) : rawValue;
-        if (typeof value !== 'number') return undefined;
+        if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
         vector.push(value);
       }
       return vector;
@@ -10984,12 +11008,12 @@ export class LanceDataset {
         const vector: number[] = [];
         for (const item of value) {
           const number = bfloat16BytesToNumber(item);
-          if (number === undefined) return undefined;
+          if (number === undefined || !Number.isFinite(number)) return undefined;
           vector.push(number);
         }
         return vector;
       }
-      for (const item of value) if (typeof item !== 'number') return undefined;
+      for (const item of value) if (typeof item !== 'number' || !Number.isFinite(item)) return undefined;
       return value as readonly number[];
     };
     const readMissingRows = async (

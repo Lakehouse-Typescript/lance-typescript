@@ -41,10 +41,13 @@ test('compacts selected adjacent fragments while preserving metadata, lineage, a
     const compacted = await compactLanceDataset(storage, {
       fragmentIds: [0n, 2n, 3n, 4n, 5n], targetRowsPerFragment: 5,
     });
-    assert.deepEqual(compacted.manifest.fragments.map((fragment) => fragment.id), [6n, 1n, 7n, 8n]);
+    assert.deepEqual(compacted.manifest.fragments.map((fragment) => fragment.id), [1n, 6n, 7n, 8n]);
     assert.deepEqual(compacted.manifest.fragments.map((fragment) => fragment.metadata.get('group')), ['a', 'a', 'b', 'c']);
-    assert.deepEqual(await column(compacted, 0), expectedIds);
-    for (const [index, id] of [-3, -4, -5].entries()) assert.deepEqual(await column(compacted, id), lineage[index]);
+    const compactedIds = await column(compacted, 0);
+    assert.deepEqual(compactedIds, [2, 3, 0, 4, 5, 6, 7, 10, 11]);
+    for (const [index, id] of [-3, -4, -5].entries()) {
+      assert.deepEqual(await column(compacted, id), compactedIds.map((value) => lineage[index][expectedIds.indexOf(value)]));
+    }
     for (const value of [0, 3, 6, 10, 11]) {
       const matches = [];
       for await (const batch of compacted.scanBatches([0], { predicate: { fieldId: 0, operator: 'eq', value } })) {
@@ -75,12 +78,12 @@ test('rebuilds index coverage when selected fragments mix indexed and appended d
     const original = ids(indexed);
     for (let start = 2; start < 8; start += 2) await appendLanceDataset(storage, table([start, start + 1]));
     const unindexed = await compactLanceDataset(storage, { fragmentIds: [1n, 2n], targetRowsPerFragment: 8 });
-    assert.deepEqual(unindexed.manifest.fragments.map((fragment) => fragment.id), [0n, 4n, 3n]);
+    assert.deepEqual(unindexed.manifest.fragments.map((fragment) => fragment.id), [0n, 3n, 4n]);
     assert.deepEqual(ids(unindexed), original);
-    const mixed = await compactLanceDataset(storage, { fragmentIds: [0n, 4n], targetRowsPerFragment: 8 });
-    assert.deepEqual(mixed.manifest.fragments.map((fragment) => fragment.id), [5n, 3n]);
+    const mixed = await compactLanceDataset(storage, { fragmentIds: [0n, 3n, 4n], targetRowsPerFragment: 8 });
+    assert.deepEqual(mixed.manifest.fragments.map((fragment) => fragment.id), [5n]);
     for (const [name, uuid] of ids(mixed)) assert.notEqual(uuid, original.get(name), name);
-    assert.deepEqual(await column(mixed, 0), [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert.deepEqual(await column(mixed, 0), [0, 1, 6, 7, 2, 3, 4, 5]);
     for (let value = 0; value < 8; value += 1) {
       const rows = [];
       for await (const batch of mixed.scanBatches([0], { predicate: { fieldId: 0, operator: 'eq', value } })) {

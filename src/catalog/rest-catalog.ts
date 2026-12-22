@@ -34,9 +34,11 @@ export interface LanceRestCatalogOptions {
   readonly apiKey?: string;
   readonly authToken?: string;
   readonly context?: Readonly<Record<string, string>>;
+  readonly legacyContextHeaders?: boolean;
   readonly headers?: HeadersInit;
   readonly fetch?: typeof fetch;
   readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
 }
 
 export interface LanceRestListAllTablesRequest {
@@ -57,6 +59,29 @@ export interface LanceRestCreateTableRequest {
   readonly mode?: string;
   readonly location?: string;
   readonly properties?: Readonly<Record<string, string>>;
+  readonly storageOptions?: Readonly<Record<string, string>>;
+}
+
+export interface LanceRestDescribeTableRequest extends LanceDirectoryCatalogDescribeTableRequest {
+  readonly vendCredentials?: boolean;
+  readonly branch?: string;
+  readonly tag?: string;
+}
+
+export interface LanceRestDescribeTableResponse extends LanceDirectoryCatalogDescribeTableResponse {
+  readonly storageOptions?: Readonly<Record<string, string>>;
+}
+
+export interface LanceRestDeclareTableRequest extends LanceDirectoryCatalogDeclareTableRequest {
+  readonly vendCredentials?: boolean;
+  readonly properties?: Readonly<Record<string, string>>;
+}
+
+export interface LanceRestDeclareTableResponse extends LanceDirectoryCatalogDeclareTableResponse {
+  readonly storageOptions?: Readonly<Record<string, string>>;
+  readonly properties?: Readonly<Record<string, string>> | null;
+  readonly transactionId?: string;
+  readonly managedVersioning?: boolean;
 }
 
 export interface LanceRestCreateTableResponse {
@@ -560,8 +585,14 @@ export interface LanceRestGetTableStatsRequest {
 }
 
 export interface LanceRestGetTableStatsResponse {
-  readonly numDeletedRows: number;
-  readonly numFragments: number;
+  readonly totalBytes: number;
+  readonly numRows: number;
+  readonly numIndices: number;
+  readonly fragmentStats: {
+    readonly numFragments: number;
+    readonly numSmallFragments: number;
+    readonly lengths: Readonly<Record<'min' | 'max' | 'mean' | 'p25' | 'p50' | 'p75' | 'p99', number>>;
+  };
 }
 
 export interface LanceRestUpdateTableSchemaMetadataRequest {
@@ -769,8 +800,8 @@ export interface LanceRestQueryColumns {
 }
 
 export type LanceRestQueryVector =
-  | { readonly singleVector: readonly number[]; readonly multiVector?: never }
-  | { readonly multiVector: readonly (readonly number[])[]; readonly singleVector?: never };
+  | { readonly singleVector: readonly number[] | Float32Array | Float64Array; readonly multiVector?: never }
+  | { readonly multiVector: readonly (readonly number[] | Float32Array | Float64Array)[]; readonly singleVector?: never };
 
 export type LanceRestFtsQuery =
   | { readonly match: LanceRestFtsMatch }
@@ -868,6 +899,7 @@ export interface LanceRestErrorDetails {
   readonly context?: Readonly<Record<string, string>>;
   readonly instance?: string;
   readonly cause?: unknown;
+  readonly retryAfter?: string;
 }
 
 /** Carries the remote HTTP and Lance Namespace error details. */
@@ -876,6 +908,7 @@ export class LanceRestError extends LanceError {
   readonly namespaceCode: number | undefined;
   readonly context: Readonly<Record<string, string>> | undefined;
   readonly instance: string | undefined;
+  readonly retryAfter: string | undefined;
 
   constructor(
     code: LanceErrorCode,
@@ -889,6 +922,7 @@ export class LanceRestError extends LanceError {
     this.namespaceCode = details.namespaceCode;
     this.context = details.context;
     this.instance = details.instance;
+    this.retryAfter = details.retryAfter;
   }
 }
 
@@ -1104,7 +1138,7 @@ function parseTableTagContents(value: unknown, tag: string): LanceRestTableTagCo
   const label = `ListTableTags tags.${tag}`;
   if (!isObject(value)) throw new LanceError('CORRUPT_FILE', `${label} must be an object`);
   const version = requiredBigIntCount(value.version, `${label}.version`);
-  const manifestSize = requiredBigIntCount(value.manifest_size, `${label}.manifest_size`);
+  const manifestSize = requiredBigIntCount(value.manifestSize, `${label}.manifestSize`);
   const branch = optionalString(value.branch, `${label}.branch`);
   return { version, manifestSize, ...(branch === undefined ? {} : { branch }) };
 }
@@ -1261,6 +1295,12 @@ function serializeRestJson(value: unknown): string {
     if (typeof entry === 'bigint') return entry.toString();
     if (typeof entry === 'string' || typeof entry === 'number' || typeof entry === 'boolean') {
       return JSON.stringify(entry) ?? 'null';
+    }
+    if (ArrayBuffer.isView(entry)) {
+      const values = entry instanceof DataView
+        ? new Uint8Array(entry.buffer, entry.byteOffset, entry.byteLength)
+        : entry as unknown as ArrayLike<unknown>;
+      return serialize(Array.from(values), inArray);
     }
     if (Array.isArray(entry)) {
       if (ancestors.has(entry)) invalidArgument('REST request body must not contain circular values');
@@ -1428,6 +1468,35 @@ function tableStats(value: unknown): LanceDirectoryCatalogTableBasicStats | unde
   return { numDeletedRows: deleted, numFragments: fragments };
 }
 
+function parseGetTableStats(value: JsonObject): LanceRestGetTableStatsResponse {
+  const count = (item: unknown, label: string): number => {
+    if (typeof item !== 'number' || !Number.isSafeInteger(item) || item < 0) {
+      throw new LanceError('CORRUPT_FILE', `GetTableStats ${label} must be a non-negative safe integer`);
+    }
+    return item;
+  };
+  const fragments = value.fragment_stats;
+  if (!isObject(fragments) || !isObject(fragments.lengths)) {
+    throw new LanceError('CORRUPT_FILE', 'GetTableStats fragment_stats is invalid');
+  }
+  const lengths = fragments.lengths;
+  return {
+    totalBytes: count(value.total_bytes, 'total_bytes'),
+    numRows: count(value.num_rows, 'num_rows'),
+    numIndices: count(value.num_indices, 'num_indices'),
+    fragmentStats: {
+      numFragments: count(fragments.num_fragments, 'num_fragments'),
+      numSmallFragments: count(fragments.num_small_fragments, 'num_small_fragments'),
+      lengths: {
+        min: count(lengths.min, 'lengths.min'), max: count(lengths.max, 'lengths.max'),
+        mean: count(lengths.mean, 'lengths.mean'), p25: count(lengths.p25, 'lengths.p25'),
+        p50: count(lengths.p50, 'lengths.p50'), p75: count(lengths.p75, 'lengths.p75'),
+        p99: count(lengths.p99, 'lengths.p99'),
+      },
+    },
+  };
+}
+
 function validateJsonSchema(value: unknown): LanceJsonArrowSchema | undefined {
   if (value === undefined || value === null) return undefined;
   if (!isObject(value) || !Array.isArray(value.fields)) {
@@ -1492,7 +1561,7 @@ function restQueryTableBody(request: Omit<LanceRestQueryTableRequest, 'id'>): Js
 
   let vector: unknown;
   if (request.vector === null) {
-    vector = null;
+    vector = { single_vector: [] };
   } else if ('singleVector' in request.vector) {
     if (request.vector.multiVector !== undefined) invalidArgument('QueryTable vector accepts one vector form');
     vector = { single_vector: request.vector.singleVector };
@@ -1677,9 +1746,10 @@ function addQueryValues(url: URL, key: string, values: readonly string[]): void 
 export class LanceRestCatalog implements LanceTableVersionNamespace {
   private readonly baseUrl: string;
   private readonly delimiter: string;
-  private readonly headers: Headers;
+  readonly #headers: Headers;
   private readonly fetchImpl: typeof fetch;
   private readonly signal: AbortSignal | undefined;
+  private readonly timeoutMs: number | undefined;
 
   constructor(baseUrl: string, options: LanceRestCatalogOptions = {}) {
     this.baseUrl = normalizeBaseUrl(baseUrl);
@@ -1696,12 +1766,17 @@ export class LanceRestCatalog implements LanceTableVersionNamespace {
     }
     this.fetchImpl = fetchImpl;
     this.signal = options.signal;
-    this.headers = new Headers(options.headers);
-    this.headers.set('accept', 'application/json');
-    if (options.apiKey !== undefined) this.headers.set('x-api-key', options.apiKey);
-    if (options.authToken !== undefined) this.headers.set('authorization', `Bearer ${options.authToken}`);
+    if (options.timeoutMs !== undefined && (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > 2_147_483_647)) {
+      invalidArgument('REST catalog timeoutMs must be a positive integer within the timer range');
+    }
+    this.timeoutMs = options.timeoutMs;
+    this.#headers = new Headers(options.headers);
+    this.#headers.set('accept', 'application/json');
+    if (options.apiKey !== undefined) this.#headers.set('x-api-key', options.apiKey);
+    if (options.authToken !== undefined) this.#headers.set('authorization', `Bearer ${options.authToken}`);
     for (const [key, value] of Object.entries(options.context ?? {})) {
-      this.headers.set(`x-lance-ctx-${key}`, value);
+      if (key.startsWith('header.')) this.#headers.set(key.slice('header.'.length), value);
+      else if (options.legacyContextHeaders === true) this.#headers.set(`x-lance-ctx-${key}`, value);
     }
   }
 
@@ -1717,14 +1792,17 @@ export class LanceRestCatalog implements LanceTableVersionNamespace {
     body?: unknown,
     options: RestRequestOptions = {},
   ): Promise<Response> {
-    const headers = new Headers(this.headers);
+    const headers = new Headers(this.#headers);
     for (const [key, value] of new Headers(options.headers)) headers.set(key, value);
     headers.set('accept', options.accept ?? 'application/json');
+    const timeout = this.timeoutMs === undefined ? undefined : AbortSignal.timeout(this.timeoutMs);
+    const signal = timeout === undefined ? this.signal : this.signal === undefined
+      ? timeout : AbortSignal.any([this.signal, timeout]);
     const init: RequestInit = {
       method,
       headers,
       redirect: 'error',
-      ...(this.signal === undefined ? {} : { signal: this.signal }),
+      ...(signal === undefined ? {} : { signal }),
     };
     if (body !== undefined) {
       headers.set('content-type', options.contentType ?? 'application/json');
@@ -1736,8 +1814,10 @@ export class LanceRestCatalog implements LanceTableVersionNamespace {
     } catch (error) {
       throw new LanceRestError('IO_FAILURE', 'REST catalog request failed before receiving a response', 0, { cause: error });
     }
-    if (!response.ok && !(options.allowNotFound === true && response.status === 404)) {
-      throw await this.remoteError(response);
+    if (!response.ok) {
+      const error = await this.remoteError(response);
+      if (!(options.allowNotFound === true && response.status === 404 &&
+        error.namespaceCode !== undefined && [1, 4, 11, 22].includes(error.namespaceCode))) throw error;
     }
     return response;
   }
@@ -1767,6 +1847,7 @@ export class LanceRestCatalog implements LanceTableVersionNamespace {
         ...(namespaceCode === undefined ? {} : { namespaceCode }),
         ...(context === undefined ? {} : { context }),
         ...(typeof payload.instance === 'string' ? { instance: payload.instance } : {}),
+        ...(response.headers.get('retry-after') === null ? {} : { retryAfter: response.headers.get('retry-after')! }),
       },
     );
   }
@@ -1902,17 +1983,16 @@ export class LanceRestCatalog implements LanceTableVersionNamespace {
   }
 
   async createTable(request: LanceRestCreateTableRequest): Promise<LanceRestCreateTableResponse> {
+    if (request.location !== undefined) {
+      throw new LanceError('UNSUPPORTED_FEATURE', 'REST CreateTable does not support a location; declare the table first');
+    }
     const url = this.tableUrl(request.id, 'create');
     addQuery(url, 'mode', request.mode);
-    const headers = new Headers();
-    if (request.location !== undefined) headers.set('x-lance-table-location', request.location);
-    if (request.properties !== undefined) {
-      headers.set('x-lance-table-properties', JSON.stringify(request.properties));
-    }
+    if (request.properties !== undefined) addQuery(url, 'properties', JSON.stringify(request.properties));
+    if (request.storageOptions !== undefined) addQuery(url, 'storage_options', JSON.stringify(request.storageOptions));
     const response = await this.request('POST', url, tableToIPC(request.data, 'stream'), {
       bodyFormat: 'raw',
       contentType: 'application/vnd.apache.arrow.stream',
-      headers,
     });
     const value = await this.readObject(response, 'CreateTable');
     const location = optionalString(value.location, 'CreateTable location');
@@ -2417,9 +2497,7 @@ export class LanceRestCatalog implements LanceTableVersionNamespace {
       ...(request.branch === undefined ? {} : { branch: request.branch }),
     });
     const value = await this.readObject(response, 'GetTableStats');
-    const stats = tableStats(value);
-    if (stats === undefined) throw new LanceError('CORRUPT_FILE', 'GetTableStats returned no statistics');
-    return stats;
+    return parseGetTableStats(value);
   }
 
   async renameTable(request: LanceRestRenameTableRequest): Promise<LanceRestRenameTableResponse> {
@@ -2889,14 +2967,17 @@ export class LanceRestCatalog implements LanceTableVersionNamespace {
   }
 
   async describeTable(
-    request: LanceDirectoryCatalogDescribeTableRequest,
-  ): Promise<LanceDirectoryCatalogDescribeTableResponse> {
+    request: LanceRestDescribeTableRequest,
+  ): Promise<LanceRestDescribeTableResponse> {
     const url = this.tableUrl(request.id, 'describe');
     addQuery(url, 'with_table_uri', request.withTableUri);
     addQuery(url, 'load_detailed_metadata', request.loadDetailedMetadata);
     addQuery(url, 'check_declared', request.checkDeclared);
     const response = await this.request('POST', url, {
       ...(request.version === undefined ? {} : { version: versionAsJsonNumber(request.version) }),
+      ...(request.vendCredentials === undefined ? {} : { vend_credentials: request.vendCredentials }),
+      ...(request.branch === undefined ? {} : { branch: request.branch }),
+      ...(request.tag === undefined ? {} : { tag: request.tag }),
     });
     const value = await this.readObject(response, 'DescribeTable');
     const location = optionalString(value.location, 'DescribeTable location');
@@ -2914,6 +2995,7 @@ export class LanceRestCatalog implements LanceTableVersionNamespace {
     const schema = validateJsonSchema(value.schema);
     const managedVersioning = optionalBoolean(value.managed_versioning, 'DescribeTable managed_versioning');
     const isOnlyDeclared = optionalBoolean(value.is_only_declared, 'DescribeTable is_only_declared');
+    const storageOptions = stringMap(value.storage_options, 'DescribeTable storage_options');
     return {
       location,
       ...(tableUri === undefined ? {} : { tableUri }),
@@ -2926,18 +3008,31 @@ export class LanceRestCatalog implements LanceTableVersionNamespace {
       ...(properties === undefined ? {} : { properties }),
       ...(managedVersioning === undefined ? {} : { managedVersioning }),
       ...(isOnlyDeclared === undefined ? {} : { isOnlyDeclared }),
+      ...(storageOptions === undefined || storageOptions === null ? {} : { storageOptions }),
     };
   }
 
   async declareTable(
-    request: LanceDirectoryCatalogDeclareTableRequest,
-  ): Promise<LanceDirectoryCatalogDeclareTableResponse> {
+    request: LanceRestDeclareTableRequest,
+  ): Promise<LanceRestDeclareTableResponse> {
     const response = await this.request('POST', this.tableUrl(request.id, 'declare'), {
       ...(request.location === undefined ? {} : { location: request.location }),
+      ...(request.vendCredentials === undefined ? {} : { vend_credentials: request.vendCredentials }),
+      ...(request.properties === undefined ? {} : { properties: request.properties }),
     });
     const value = await this.readObject(response, 'DeclareTable');
     const location = optionalString(value.location, 'DeclareTable location') ?? request.location;
-    return location === undefined ? {} : { location };
+    const storageOptions = stringMap(value.storage_options, 'DeclareTable storage_options');
+    const properties = stringMap(value.properties, 'DeclareTable properties');
+    const transactionId = optionalString(value.transaction_id, 'DeclareTable transaction_id');
+    const managedVersioning = optionalBoolean(value.managed_versioning, 'DeclareTable managed_versioning');
+    return {
+      ...(location === undefined ? {} : { location }),
+      ...(storageOptions === undefined || storageOptions === null ? {} : { storageOptions }),
+      ...(properties === undefined ? {} : { properties }),
+      ...(transactionId === undefined ? {} : { transactionId }),
+      ...(managedVersioning === undefined ? {} : { managedVersioning }),
+    };
   }
 
   async dropTable(request: LanceRestDropTableRequest): Promise<LanceRestDropTableResponse> {

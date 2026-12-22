@@ -1,5 +1,6 @@
 import { PassThrough } from 'node:stream';
 import { LanceError } from '../errors.js';
+import { immediateDirectoryPaths } from './list-directories.js';
 import { ObjectStoreLanceStorage, type ObjectStoreLanceLocation } from './object-store-storage.js';
 import type { LanceStorageStreamProducer, LanceWritableStorage } from './storage.js';
 
@@ -58,10 +59,12 @@ interface AzureBlockBlobClientLike extends AzureBlobClientLike {
 
 interface AzureBlobItemLike {
   readonly name?: string;
+  readonly kind?: string;
 }
 
 interface AzureBlobContainerClientLike {
   listBlobsFlat(options?: { readonly prefix?: string }): AsyncIterable<AzureBlobItemLike>;
+  listBlobsByHierarchy?(delimiter: string, options?: { readonly prefix?: string }): AsyncIterable<AzureBlobItemLike>;
   getBlobClient(blobName: string): AzureBlobClientLike;
   getBlockBlobClient(blobName: string): AzureBlockBlobClientLike;
 }
@@ -289,6 +292,7 @@ export class AzureBlobLanceStorage implements LanceWritableStorage {
     this.storage = new ObjectStoreLanceStorage({
       rootUri: azureInternalRootUri(containerName, prefix),
       list: (uri, path) => this.listObjects(uri, path, false),
+      listDirectories: (uri, path) => this.listDirectoryPaths(uri, path),
       listRecursive: (uri, path) => this.listObjects(uri, path, true),
       getSize: (location) => this.getObjectSize(location),
       readRange: (location, offset, length, requestOptions) =>
@@ -307,6 +311,10 @@ export class AzureBlobLanceStorage implements LanceWritableStorage {
 
   list(prefix: string): Promise<readonly string[]> {
     return this.storage.list(prefix);
+  }
+
+  listDirectories(prefix: string): Promise<readonly string[]> {
+    return this.storage.listDirectories!(prefix);
   }
 
   listRecursive(prefix: string): Promise<readonly string[]> {
@@ -368,6 +376,29 @@ export class AzureBlobLanceStorage implements LanceWritableStorage {
     return this.containerFor(reference.container).getBlockBlobClient(reference.key);
   }
 
+  private async listDirectoryPaths(rootUri: string, path: string): Promise<readonly string[]> {
+    const root = parseAzureUri(rootUri, this.endpoint, true);
+    const rootPrefix = root.key.replace(/\/+$/u, '');
+    const normalized = normalizeObjectPath(path, true);
+    const requestedKey = normalized === '' ? rootPrefix : joinObjectKey(rootPrefix, normalized);
+    const prefix = requestedKey === '' ? '' : requestedKey + '/';
+    const container = this.containerFor(root.container);
+    if (container.listBlobsByHierarchy === undefined) {
+      return immediateDirectoryPaths(await this.listObjects(rootUri, path, true), normalized);
+    }
+    const keys: string[] = [];
+    try {
+      for await (const item of container.listBlobsByHierarchy('/', { prefix })) {
+        if (typeof item.name === 'string' && item.name.startsWith(prefix)) {
+          keys.push(rootPrefix === '' ? item.name : item.name.slice(rootPrefix.length + 1));
+        }
+      }
+    } catch (error) {
+      throw ioFailure('Cannot list Azure Blob Lance directories', error);
+    }
+    return immediateDirectoryPaths(keys, normalized);
+  }
+
   private async listObjects(
     rootUri: string,
     path: string,
@@ -380,7 +411,12 @@ export class AzureBlobLanceStorage implements LanceWritableStorage {
     const requestPrefix = requestedKey === '' ? '' : `${requestedKey.replace(/\/+$/u, '')}/`;
     const objects: string[] = [];
     try {
-      for await (const blob of this.containerFor(root.container).listBlobsFlat({ prefix: requestPrefix })) {
+      const container = this.containerFor(root.container);
+      const listing = !recursive && container.listBlobsByHierarchy !== undefined
+        ? container.listBlobsByHierarchy('/', { prefix: requestPrefix })
+        : container.listBlobsFlat({ prefix: requestPrefix });
+      for await (const blob of listing) {
+        if (blob.kind === 'prefix') continue;
         const key = blob.name;
         if (typeof key !== 'string' || !key.startsWith(requestPrefix)) continue;
         const relativeToRoot = rootPrefix === '' ? key : key.slice(rootPrefix.length + 1);

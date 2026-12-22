@@ -1,5 +1,6 @@
 import { LanceError } from '../errors.js';
 import type { LancePrimitiveValue } from '../file/primitive-reader.js';
+import { decodeFloat16, encodeFloat16 } from '../file/float16.js';
 
 export type LanceNonNullPrimitiveValue = Exclude<LancePrimitiveValue, null>;
 
@@ -112,13 +113,22 @@ function compareBytes(left: Uint8Array, right: Uint8Array): number {
   return left.byteLength === right.byteLength ? 0 : left.byteLength < right.byteLength ? -1 : 1;
 }
 
-function compareValues(
+function normalizeFloat(value: number, logicalType: string): number {
+  if (logicalType === 'float16' || logicalType === 'halffloat') return decodeFloat16(encodeFloat16(value));
+  if (logicalType === 'float' || logicalType === 'float32') return Math.fround(value);
+  return value;
+}
+
+export function compareLanceScalarValues(
   left: LanceNonNullPrimitiveValue,
   right: LanceNonNullPrimitiveValue,
   logicalType: string,
 ): number | undefined {
   if (typeof left === 'number' && typeof right === 'number') {
-    if (Number.isNaN(left) || Number.isNaN(right)) return undefined;
+    left = normalizeFloat(left, logicalType);
+    right = normalizeFloat(right, logicalType);
+    if (Number.isNaN(left)) return Number.isNaN(right) ? 0 : 1;
+    if (Number.isNaN(right)) return -1;
     return left === right ? 0 : left < right ? -1 : 1;
   }
   if (typeof left === 'bigint' && typeof right === 'bigint') {
@@ -141,12 +151,12 @@ function matchesValue(
   if (predicate.operator === 'isNotNull') return value !== null;
   if (value === null) return false;
   if (predicate.operator === 'in') {
-    return predicate.values.some((candidate) => compareValues(value, candidate, logicalType) === 0);
+    return predicate.values.some((candidate) => compareLanceScalarValues(value, candidate, logicalType) === 0);
   }
   if (!('value' in predicate)) {
     throw new LanceError('INVALID_ARGUMENT', 'Scalar predicate operator requires a comparison value');
   }
-  const comparison = compareValues(value, predicate.value, logicalType);
+  const comparison = compareLanceScalarValues(value, predicate.value, logicalType);
   if (comparison === undefined) return false;
   if (predicate.operator === 'eq') return comparison === 0;
   if (predicate.operator === 'lt') return comparison < 0;
@@ -206,20 +216,31 @@ function predicateTruthValue(
   predicate: LanceScalarPredicate,
   logicalType: string,
   inListContainsNull = false,
+  membershipCache?: Map<LanceScalarPredicate, ReadonlySet<LanceNonNullPrimitiveValue>>,
 ): SqlTruthValue {
   if (predicate.operator === 'isNull') return value === null;
   if (predicate.operator === 'isNotNull') return value !== null;
+  if (predicate.operator === 'in' && predicate.values.length === 0 && !inListContainsNull) return false;
   if (value === null) return undefined;
   if (predicate.operator === 'in') {
+    if (membershipCache !== undefined && predicate.values.length > 32 && !(value instanceof Uint8Array)) {
+      let members = membershipCache.get(predicate);
+      if (members === undefined) {
+        members = new Set(predicate.values.map((item) => typeof item === 'number' ? normalizeFloat(item, logicalType) : item));
+        membershipCache.set(predicate, members);
+      }
+      const normalized = typeof value === 'number' ? normalizeFloat(value, logicalType) : value;
+      return members.has(normalized) ? true : inListContainsNull ? undefined : false;
+    }
     for (const candidate of predicate.values) {
-      if (compareValues(value, candidate, logicalType) === 0) return true;
+      if (compareLanceScalarValues(value, candidate, logicalType) === 0) return true;
     }
     return inListContainsNull ? undefined : false;
   }
   if (!('value' in predicate)) {
     throw new LanceError('INVALID_ARGUMENT', 'Scalar predicate operator requires a comparison value');
   }
-  const comparison = compareValues(value, predicate.value, logicalType);
+  const comparison = compareLanceScalarValues(value, predicate.value, logicalType);
   if (comparison === undefined) return undefined;
   if (predicate.operator === 'eq') return comparison === 0;
   if (predicate.operator === 'lt') return comparison < 0;
@@ -233,6 +254,7 @@ export function matchesLanceScalarPredicateExpression(
   expression: LanceScalarPredicateExpression,
   valueForField: (fieldId: number) => LancePrimitiveValue,
   logicalTypeForField: (fieldId: number) => string,
+  membershipCache?: Map<LanceScalarPredicate, ReadonlySet<LanceNonNullPrimitiveValue>>,
 ): boolean {
   const evaluate = (node: LanceScalarPredicateExpression): SqlTruthValue => {
     if (node.kind === 'predicate') {
@@ -241,6 +263,7 @@ export function matchesLanceScalarPredicateExpression(
         node.predicate,
         logicalTypeForField(node.predicate.fieldId),
         node.inListContainsNull === true,
+        membershipCache,
       );
     }
     if (node.kind === 'not') {
@@ -278,7 +301,7 @@ export function lanceZoneMayMatch(
   if (zone.min === null || zone.max === null) return true;
   let boundsOrder: number | undefined;
   try {
-    boundsOrder = compareValues(
+    boundsOrder = compareLanceScalarValues(
       zone.min as LanceNonNullPrimitiveValue,
       zone.max as LanceNonNullPrimitiveValue,
       logicalType,
@@ -289,14 +312,14 @@ export function lanceZoneMayMatch(
   if (boundsOrder === undefined || boundsOrder > 0) return true;
   if (predicate.operator === 'in') {
     return predicate.values.some((value) => {
-      const lower = compareValues(zone.min as LanceNonNullPrimitiveValue, value, logicalType);
-      const upper = compareValues(zone.max as LanceNonNullPrimitiveValue, value, logicalType);
+      const lower = compareLanceScalarValues(zone.min as LanceNonNullPrimitiveValue, value, logicalType);
+      const upper = compareLanceScalarValues(zone.max as LanceNonNullPrimitiveValue, value, logicalType);
       return lower !== undefined && upper !== undefined && lower <= 0 && upper >= 0;
     });
   }
   if (!('value' in predicate)) return true;
-  const lower = compareValues(zone.min as LanceNonNullPrimitiveValue, predicate.value, logicalType);
-  const upper = compareValues(zone.max as LanceNonNullPrimitiveValue, predicate.value, logicalType);
+  const lower = compareLanceScalarValues(zone.min as LanceNonNullPrimitiveValue, predicate.value, logicalType);
+  const upper = compareLanceScalarValues(zone.max as LanceNonNullPrimitiveValue, predicate.value, logicalType);
   if (lower === undefined || upper === undefined) return false;
   if (predicate.operator === 'eq') return lower <= 0 && upper >= 0;
   if (predicate.operator === 'lt') return lower < 0;

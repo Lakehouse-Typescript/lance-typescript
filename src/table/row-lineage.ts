@@ -297,23 +297,17 @@ export function parseLanceRowDatasetVersionSequence(
       corrupt('Lance row version run must contain one span and version');
     }
     const span = parseU64Segment(asBytes(spanFields[0]!, 'row version span'));
-    const range = span.contiguousRange();
-    if (range === undefined || range.end - range.start !== span.length) {
-      corrupt('Lance row version run span must cover consecutive row positions');
-    }
     return {
-      start: range.start,
-      end: range.end,
+      length: span.length,
       version: requireU64(asInteger(versionFields[0]!, 'row version'), 'row version'),
     };
   });
   let length = 0n;
-  for (const run of runs) {
-    if (run.end <= run.start || run.start !== length) {
-      corrupt('Lance row version runs must be non-empty and cover rows in order');
-    }
-    length = run.end;
-  }
+  const indexedRuns = runs.map((run) => {
+    length += run.length;
+    if (length > MAX_U64) corrupt('Lance row version sequence exceeds uint64 length');
+    return { end: length, version: run.version };
+  });
   if (expectedRows !== undefined && length !== expectedRows) {
     corrupt('Lance row version sequence length does not match fragment physical rows');
   }
@@ -322,14 +316,14 @@ export function parseLanceRowDatasetVersionSequence(
     valueAt(index) {
       const target = sequenceIndex(index, length);
       let low = 0;
-      let high = runs.length;
+      let high = indexedRuns.length;
       while (low < high) {
         const middle = (low + high) >>> 1;
-        if (runs[middle]!.end <= target) low = middle + 1;
+        if (indexedRuns[middle]!.end <= target) low = middle + 1;
         else high = middle;
       }
-      const run = runs[low];
-      if (run === undefined || target < run.start) {
+      const run = indexedRuns[low];
+      if (run === undefined) {
         corrupt('Lance row version sequence does not cover a row position');
       }
       return run.version;
@@ -419,7 +413,7 @@ export function writeLanceRowDatasetVersionSequence(values: readonly bigint[]): 
     assertWritableU64(version, 'row version');
     let end = start + 1;
     while (end < values.length && values[end] === version) end += 1;
-    chunks.push(encodeProtoBytes(1, encodeRowVersionRun(BigInt(start), BigInt(end), version)));
+    chunks.push(encodeProtoBytes(1, encodeRowVersionRun(0n, BigInt(end - start), version)));
     start = end;
   }
   return concatBytes(chunks);

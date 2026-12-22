@@ -49,7 +49,7 @@ test('round-trips version runs and validates sequence bounds', () => {
   assert.throws(() => parseLanceRowIdSequence(writeLanceRowIdSequence([1n])).valueAt(-1), { lanceCode: 'INVALID_ARGUMENT' });
 });
 
-test('validates consecutive row-version spans in every encoded form', () => {
+test('counts row-version spans in every encoded form', () => {
   const range = concatBytes([encodeProtoUint(1, 0n), encodeProtoUint(2, 4n)]);
   const array = (values) => {
     const bytes = new Uint8Array(values.length * 8);
@@ -67,9 +67,9 @@ test('validates consecutive row-version spans in every encoded form', () => {
     const contiguous = encodeProtoBytes(kind, array([0, 1, 2, 3]));
     assert.deepEqual(values(parseLanceRowDatasetVersionSequence(run(contiguous), 4n)), [7n, 7n, 7n, 7n]);
   }
-  for (const segment of [span(2, array([1])), span(3, Uint8Array.of(13)), encodeProtoBytes(5, array([0, 2]))]) {
-    assert.throws(() => parseLanceRowDatasetVersionSequence(run(segment)),
-      { lanceCode: 'CORRUPT_FILE', message: /consecutive row positions/u });
+  for (const [segment, count] of [[span(2, array([1])), 3], [span(3, Uint8Array.of(13)), 3],
+    [encodeProtoBytes(5, array([9, 2])), 2]]) {
+    assert.deepEqual(values(parseLanceRowDatasetVersionSequence(run(segment), BigInt(count))), Array(count).fill(7n));
   }
 });
 
@@ -117,8 +117,8 @@ test('rejects inconsistent row-lineage encodings', () => {
   const span = (start, end) => encodeProtoBytes(1, concatBytes([
     encodeProtoUint(1, start), encodeProtoUint(2, end),
   ]));
-  for (const bytes of [run(span(0n, 2n)), run(span(1n, 2n), 1n),
-    concatBytes([run(span(0n, 2n), 1n), run(span(3n, 4n), 2n)])]) {
-    assert.throws(() => parseLanceRowDatasetVersionSequence(bytes), { lanceCode: 'CORRUPT_FILE' });
-  }
+  assert.throws(() => parseLanceRowDatasetVersionSequence(run(span(0n, 2n))), { lanceCode: 'CORRUPT_FILE' });
+  const runs = concatBytes([run(span(7n, 9n), 1n), run(span(3n, 4n), 2n)]);
+  assert.deepEqual(values(parseLanceRowDatasetVersionSequence(runs, 3n)), [1n, 1n, 2n]);
+  assert.throws(() => parseLanceRowDatasetVersionSequence(runs, 4n), { lanceCode: 'CORRUPT_FILE' });
 });

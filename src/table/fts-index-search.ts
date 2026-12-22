@@ -7,6 +7,7 @@ import type { LanceManifest } from './manifest.js';
 import { translateLanceIndexRowAddress, type LanceIndexMetadata } from './index-section.js';
 import type { LanceStorage } from '../io/storage.js';
 import { parseLanceRoaringDeletionVector } from './deletion-vector.js';
+import { lookupLanceFtsToken } from './fts-fst.js';
 import {
   decodeLanceFtsPositionBlocks,
   decodeLanceFtsPostingList,
@@ -89,6 +90,11 @@ interface PostingRange {
 
 const DECODER = new TextDecoder('utf-8', { fatal: true });
 const UINT32_MAX = 0xffff_ffffn;
+
+export function isLanceInvertedIndexDetails(typeUrl: string | undefined): boolean {
+  return typeUrl !== undefined && (typeUrl.endsWith('lance.table.InvertedIndexDetails') ||
+    typeUrl.endsWith('lance.index.pb.InvertedIndexDetails'));
+}
 
 function uuidPath(uuid: Uint8Array): string {
   if (uuid.byteLength !== 16) throw new LanceError('CORRUPT_FILE', 'FTS index UUID must contain 16 bytes');
@@ -173,6 +179,9 @@ function parseTokenizer(value: string): LanceFtsIndexSearchData['tokenizer'] {
     if (typeof value !== 'boolean') throw new LanceError('CORRUPT_FILE', `FTS tokenizer parameter ${key} must be a boolean`);
     return value;
   };
+  for (const key of ['split_identifiers', 'split_on_numerics', 'preserve_original', 'index_operators']) {
+    if (params[key] !== undefined) booleanParam(key, false);
+  }
   const uintParam = (value: unknown, label: string): number | undefined => {
     if (value === undefined) return undefined;
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > 0xffff_ffff) {
@@ -195,7 +204,7 @@ function parseTokenizer(value: string): LanceFtsIndexSearchData['tokenizer'] {
     throw new LanceError('CORRUPT_FILE', `FTS tokenizer language ${String(language)} is not supported`);
   }
   const customStopWords = params.custom_stop_words;
-  if (customStopWords !== undefined &&
+  if (customStopWords !== undefined && customStopWords !== null &&
       (!Array.isArray(customStopWords) || customStopWords.some((word) => typeof word !== 'string'))) {
     throw new LanceError('CORRUPT_FILE', 'FTS tokenizer custom_stop_words must be an array of strings');
   }
@@ -204,7 +213,7 @@ function parseTokenizer(value: string): LanceFtsIndexSearchData['tokenizer'] {
     language,
     ...(params.stem === undefined ? {} : { stem: booleanParam('stem', false) }),
     ...(params.remove_stop_words === undefined ? {} : { removeStopWords: booleanParam('remove_stop_words', false) }),
-    ...(customStopWords === undefined ? {} : { customStopWords: customStopWords as string[] }),
+    ...(customStopWords === undefined || customStopWords === null ? {} : { customStopWords: customStopWords as string[] }),
     ...(maxTokenLength === null ? { maxTokenLength: null } :
       maxTokenLength === undefined ? {} : { maxTokenLength: maxTokenLength as number }),
     lowerCase: booleanParam('lower_case', true),
@@ -218,14 +227,14 @@ function parseTokenizer(value: string): LanceFtsIndexSearchData['tokenizer'] {
     ...(baseTokenizer !== 'ngram' || parsedPrefixOnly === undefined ? {} : {
       prefixOnly: parsedPrefixOnly,
     }),
-    ...(params.split_identifiers === undefined ? {} : { splitIdentifiers: booleanParam('split_identifiers', false) }),
-    ...(codeOption('split_on_numerics', true) === undefined ? {} : {
+    ...(baseTokenizer !== 'code' || params.split_identifiers === undefined ? {} : { splitIdentifiers: booleanParam('split_identifiers', false) }),
+    ...(baseTokenizer !== 'code' || codeOption('split_on_numerics', true) === undefined ? {} : {
       splitOnNumerics: codeOption('split_on_numerics', true)!,
     }),
-    ...(codeOption('preserve_original', true) === undefined ? {} : {
+    ...(baseTokenizer !== 'code' || codeOption('preserve_original', true) === undefined ? {} : {
       preserveOriginal: codeOption('preserve_original', true)!,
     }),
-    ...(params.index_operators === undefined ? {} : { indexOperators: booleanParam('index_operators', false) }),
+    ...(baseTokenizer !== 'code' || params.index_operators === undefined ? {} : { indexOperators: booleanParam('index_operators', false) }),
   });
 }
 
@@ -673,6 +682,8 @@ async function readModernPartition(
   includePositions: boolean,
   formatVersion: LanceFtsPostingFormatVersion,
   blockSize: 128 | 256,
+  tokenSetFormat: 'arrow' | 'fst',
+  positionsCodec: 'varint_doc_delta_v2' | 'packed_delta_v1',
   options: ReadFtsIndexOptions,
 ): Promise<{
   readonly documentLengths: Map<bigint, number>;
@@ -684,6 +695,20 @@ async function readModernPartition(
   const docsPath = requiredIndexFile(metadata, `${prefix}_docs.lance`);
   const invertPath = requiredIndexFile(metadata, `${prefix}_invert.lance`);
   const tokenData = await withReader(storage, manifest, metadata, tokenPath, options, async (reader) => {
+    if (tokenSetFormat === 'fst') {
+      if (reader.numRows !== 1n) throw new LanceError('CORRUPT_FILE', 'FTS finite state dictionary must contain one row');
+      const payload = (await readPrimitiveColumn(reader, '_token_fst_bytes', 'large_binary'))[0];
+      const tokenCount = uint32Value((await readPrimitiveColumn(reader, '_token_next_id', 'uint32'))[0], 'FTS token count');
+      if (!(payload instanceof Uint8Array)) throw new LanceError('CORRUPT_FILE', 'FTS finite state dictionary is not binary');
+      const idByToken = new Map<string, number>();
+      for (const token of queryTerms) {
+        const id = lookupLanceFtsToken(payload, token);
+        if (id === undefined) continue;
+        if (id >= tokenCount) throw new LanceError('CORRUPT_FILE', 'FTS token ID exceeds the dictionary size');
+        idByToken.set(token, id);
+      }
+      return { idByToken, tokenCount };
+    }
     const tokens = await readPrimitiveColumn(reader, '_token', 'string');
     const tokenIds = await readPrimitiveColumn(reader, '_token_id', 'uint32');
     if (tokens.length !== tokenIds.length || tokens.length > UINT32_MAX) {
@@ -704,7 +729,7 @@ async function readModernPartition(
     for (let tokenId = 0; tokenId < tokens.length; tokenId += 1) {
       if (!tokenById.has(tokenId)) throw new LanceError('CORRUPT_FILE', 'FTS token IDs are not contiguous');
     }
-    return { idByToken, tokenById };
+    return { idByToken, tokenCount: tokenById.size };
   });
 
   const docs = await withReader(storage, manifest, metadata, docsPath, options, async (reader) => {
@@ -742,7 +767,7 @@ async function readModernPartition(
   }
 
   await withReader(storage, manifest, metadata, invertPath, options, async (reader) => {
-    if (reader.numRows !== BigInt(tokenData.tokenById.size)) {
+    if (reader.numRows !== BigInt(tokenData.tokenCount)) {
       throw new LanceError('CORRUPT_FILE', 'FTS posting rows do not match the token dictionary');
     }
     const storedFormatVersion = requiredSchemaText(reader.schema.metadata, 'format_version');
@@ -753,7 +778,7 @@ async function readModernPartition(
       throw new LanceError('CORRUPT_FILE', 'FTS posting schema metadata does not match its index metadata');
     }
     if (withPosition && (requiredSchemaText(reader.schema.metadata, 'positions_layout') !== 'shared_stream_v2' ||
-        requiredSchemaText(reader.schema.metadata, 'positions_codec') !== 'varint_doc_delta_v2')) {
+        requiredSchemaText(reader.schema.metadata, 'positions_codec') !== positionsCodec)) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'FTS shared positions use an unsupported layout or codec');
     }
     const postingLists = await readLargeBinaryLists(
@@ -812,6 +837,7 @@ async function readModernPartition(
           positionOffsets[tokenId]!,
           decoded.map((posting) => posting.frequency),
           blockSize,
+          positionsCodec,
         );
         const tokenPositions = new Map<bigint, readonly number[]>();
         for (let index = 0; index < decoded.length; index += 1) {
@@ -837,7 +863,7 @@ export async function readLanceFtsV1Index(
   queryTexts: readonly string[],
   options: ReadFtsIndexOptions = {},
 ): Promise<LanceFtsIndexSearchData> {
-  if (!indexMetadata.details?.typeUrl.endsWith('lance.index.pb.InvertedIndexDetails')) {
+  if (!isLanceInvertedIndexDetails(indexMetadata.details?.typeUrl)) {
     throw new LanceError('INVALID_ARGUMENT', 'Index metadata is not a Lance inverted index');
   }
   if (indexMetadata.indexVersion !== 0 || indexMetadata.indexFeatureFlags !== 0n) {
@@ -928,7 +954,7 @@ export async function readLanceFtsIndex(
   queryTexts: readonly string[],
   options: ReadFtsIndexOptions = {},
 ): Promise<LanceFtsIndexSearchData> {
-  if (!indexMetadata.details?.typeUrl.endsWith('lance.index.pb.InvertedIndexDetails')) {
+  if (!isLanceInvertedIndexDetails(indexMetadata.details?.typeUrl)) {
     throw new LanceError('INVALID_ARGUMENT', 'Index metadata is not a Lance inverted index');
   }
   if (indexMetadata.indexFeatureFlags !== 0n) {
@@ -945,11 +971,12 @@ export async function readLanceFtsIndex(
   if (formatText !== '2' && formatText !== '3') {
     throw new LanceError('UNSUPPORTED_FEATURE', `FTS posting format version ${formatText} is not supported`);
   }
-  const expectedIndexVersion = formatText === '3' ? 3 : 0;
-  if (indexMetadata.indexVersion !== expectedIndexVersion) {
+  const validIndexVersions = formatText === '3' ? [3] : [0, 2];
+  if (!validIndexVersions.includes(indexMetadata.indexVersion)) {
     throw new LanceError('CORRUPT_FILE', 'FTS index version does not match its posting format version');
   }
-  if (requiredSchemaText(fileMetadata.values, 'token_set_format') !== 'arrow' ||
+  const tokenSetFormat = requiredSchemaText(fileMetadata.values, 'token_set_format');
+  if ((tokenSetFormat !== 'arrow' && tokenSetFormat !== 'fst') ||
       requiredSchemaText(fileMetadata.values, 'posting_tail_codec') !== 'varint_delta_v1') {
     throw new LanceError('UNSUPPORTED_FEATURE', 'This FTS index does not use a supported token or posting format');
   }
@@ -967,8 +994,11 @@ export async function readLanceFtsIndex(
   if (typeof withPosition !== 'boolean') {
     throw new LanceError('CORRUPT_FILE', 'FTS tokenizer parameter with_position must be a boolean');
   }
-  if (withPosition && (requiredSchemaText(fileMetadata.values, 'positions_layout') !== 'shared_stream_v2' ||
-      requiredSchemaText(fileMetadata.values, 'positions_codec') !== 'varint_doc_delta_v2')) {
+  if (withPosition && requiredSchemaText(fileMetadata.values, 'positions_layout') !== 'shared_stream_v2') {
+    throw new LanceError('UNSUPPORTED_FEATURE', 'FTS shared positions use an unsupported layout or codec');
+  }
+  const positionsCodec = withPosition ? requiredSchemaText(fileMetadata.values, 'positions_codec') : 'varint_doc_delta_v2';
+  if (positionsCodec !== 'varint_doc_delta_v2' && positionsCodec !== 'packed_delta_v1') {
     throw new LanceError('UNSUPPORTED_FEATURE', 'FTS shared positions use an unsupported layout or codec');
   }
   const tokenizer = parseTokenizer(paramsText);
@@ -991,6 +1021,8 @@ export async function readLanceFtsIndex(
       options.includePositions ?? false,
       formatVersion,
       blockSize,
+      tokenSetFormat,
+      positionsCodec,
       options,
     );
     for (const [rowId, length] of data.documentLengths) {
