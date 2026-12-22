@@ -1852,27 +1852,29 @@ console.log(await dataset.countRows(), await updated.countRows());
 
 ~~~ts
 import { LanceRestCatalog } from 'lance-typescript';
-import { tableFromArrays } from 'apache-arrow';
+import { Field, FixedSizeList, Float32, tableFromArrays, vectorFromArray } from 'apache-arrow';
 
 const authToken = process.env.LANCE_CATALOG_TOKEN;
 const catalog = new LanceRestCatalog('https://catalog.example.com', {
   ...(authToken === undefined ? {} : { authToken }),
-  context: { trace_id: 'batch-42' },
+  context: { 'header.X-Trace-Id': 'batch-42' },
 });
 
-const input = tableFromArrays({
-  event_id: [1],
-  title: ['New event'],
-  embedding: [[0.1, 0.2, 0.3]],
+const vectorType = new FixedSizeList(3, new Field('item', new Float32(), true));
+const eventRows = (id: number, title: string, embedding: readonly number[]) => tableFromArrays({
+  event_id: [id],
+  title: [title],
+  embedding: vectorFromArray([embedding], vectorType),
 });
+const input = eventRows(1, 'New event', [0.1, 0.2, 0.3]);
 await catalog.createTable({ id: ['analytics', 'events'], data: input });
 await catalog.insertIntoTable({
   id: ['analytics', 'events'],
-  data: tableFromArrays({ event_id: [2], title: ['Follow-up'], embedding: [[0.2, 0.1, 0.4]] }),
+  data: eventRows(2, 'Follow-up', [0.2, 0.1, 0.4]),
 });
 const mergeResult = await catalog.mergeInsertIntoTable({
   id: ['analytics', 'events'],
-  data: tableFromArrays({ event_id: [2], title: ['Updated follow-up'], embedding: [[0.2, 0.1, 0.4]] }),
+  data: eventRows(2, 'Updated follow-up', [0.2, 0.1, 0.4]),
   whenMatchedUpdateAll: true,
   whenNotMatchedInsertAll: true,
   on: ['event_id'],
@@ -1937,7 +1939,7 @@ const results = await catalog.queryTable({
   vector: { singleVector: [0.1, 0.2, 0.3] },
   vectorColumn: 'embedding',
   k: 10,
-  columns: { columnNames: ['event_id', 'title'] },
+  columns: { columnNames: ['event_id', 'event_title'] },
 });
 const plan = await catalog.explainTableQueryPlan({
   id: ['analytics', 'events'],
