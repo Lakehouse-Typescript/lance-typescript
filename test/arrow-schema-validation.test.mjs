@@ -15,8 +15,8 @@ const json = (name) => new Map([['ARROW:extension:name', name]]);
 test('validates Arrow schemas before accessing storage', async () => {
   const sorted = map([key(), value(new Int32())], false, true);
   const cases = [
-    [new Struct([]), 'UNSUPPORTED_FEATURE', /Struct creation requires/],
-    [new Struct([field('empty', new Struct([]))]), 'UNSUPPORTED_FEATURE', /Struct creation requires/],
+    [new Struct([]), 'UNSUPPORTED_FEATURE', /Empty Arrow Struct/],
+    [new Struct([field('empty', new Struct([]))]), 'UNSUPPORTED_FEATURE', /Empty Arrow Struct/],
     [tensor(new Utf8()), 'UNSUPPORTED_FEATURE', /FixedSizeList creation requires/],
     [list(tensor(new Utf8())), 'UNSUPPORTED_FEATURE', /FixedSizeList creation requires/],
     [new IntervalDayTime(), 'UNSUPPORTED_FEATURE', /does not support Interval/],

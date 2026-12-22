@@ -24,7 +24,7 @@ function check(fields, code, message, minor = 3) {
 test('validates nested Struct and List schema shapes', () => {
   const cases = [
     [[field(0, 'int32'), field(1, 'int32', 'leaf', 0)], 'INVALID_ARGUMENT', /cannot have children/],
-    [[struct(0, -1)], 'UNSUPPORTED_FEATURE', /at least one primitive child/],
+    [[struct(0, -1)], 'UNSUPPORTED_FEATURE', /Empty Struct fields/],
     [[struct(0, -1), field(1, 'unknown', 'parent', 0)], 'UNSUPPORTED_FEATURE', /nested Structs/],
     [[field(0, 'unknown', 'parent')], 'UNSUPPORTED_FEATURE', /root fields/],
     [[field(0, 'unknown', 'repeated')], 'UNSUPPORTED_FEATURE', /list container/],
@@ -76,6 +76,6 @@ test('validates Map entries, keys, values, and nested list shapes', () => {
   check([root, entries, k, { ...v, name: 'wrong' }], 'UNSUPPORTED_FEATURE', /non-nullable primitive key/);
   check([root, entries, k, value(3, 1, 'unknown', 'parent')], 'UNSUPPORTED_FEATURE', /Map values support/);
   check([root, entries, k, value(3, 1, 'list', 'repeated')], 'UNSUPPORTED_FEATURE', /exactly one child/);
-  check([root, entries, k, value(3, 1, 'struct', 'parent')], 'UNSUPPORTED_FEATURE', /at least one primitive child/);
+  check([root, entries, k, value(3, 1, 'struct', 'parent')], 'UNSUPPORTED_FEATURE', /Empty Struct fields/);
   check([list(0, -1), map(1, 0)], 'UNSUPPORTED_FEATURE', /Lists of Maps require/);
 });
