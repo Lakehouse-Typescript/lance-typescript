@@ -20,6 +20,7 @@ import {
   type LanceFtsBaseTokenizer,
   type LanceFtsTokenizerOptions,
 } from './fts-tokenizer.js';
+import type { LanceScalarPredicate, LanceScalarPredicateExpression } from './scalar-predicate.js';
 
 export interface LanceFtsMatchQuery {
   readonly terms: string;
@@ -53,6 +54,8 @@ export interface LanceFtsPhraseQuery {
 export interface LanceFtsSearchOptions {
   readonly k?: number;
   readonly fieldIds?: readonly number[];
+  readonly predicate?: LanceScalarPredicate;
+  readonly filter?: LanceScalarPredicateExpression;
   readonly signal?: AbortSignal;
 }
 

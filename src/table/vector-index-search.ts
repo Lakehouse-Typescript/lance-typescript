@@ -18,8 +18,10 @@ import type { LanceIndexMetadata } from './index-section.js';
 import { projectLancePcaVector, type LancePcaModel } from './vector-pca.js';
 import { lanceCosineDistance, normalizeLanceVector } from './vector-math.js';
 import { canSkipPqDistance, createPqDistanceLookup } from './vector-pq-lookup.js';
+import type { LanceScalarPredicate, LanceScalarPredicateExpression } from './scalar-predicate.js';
 
 export type LanceVectorMetric = 'l2' | 'cosine' | 'dot';
+export type LanceVectorQuery = readonly number[] | Float32Array | Float64Array;
 
 export interface LanceVectorSearchOptions {
   readonly k?: number;
@@ -28,6 +30,8 @@ export interface LanceVectorSearchOptions {
   readonly refineFactor?: number;
   readonly metric?: LanceVectorMetric;
   readonly fieldIds?: readonly number[];
+  readonly predicate?: LanceScalarPredicate;
+  readonly filter?: LanceScalarPredicateExpression;
   readonly signal?: AbortSignal;
 }
 

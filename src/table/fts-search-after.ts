@@ -22,6 +22,7 @@ export interface LanceFtsSearchFingerprintInput {
   readonly fieldId: number;
   readonly query: unknown;
   readonly fieldIds: readonly number[];
+  readonly filter?: unknown;
 }
 
 function encodeBase64Url(bytes: Uint8Array): string {
@@ -74,13 +75,24 @@ export function compareLanceFtsSearchOrder(
 }
 
 export async function fingerprintLanceFtsSearch(input: LanceFtsSearchFingerprintInput): Promise<string> {
-  const value = JSON.stringify({
-    manifestPath: input.manifestPath,
-    datasetVersion: input.datasetVersion.toString(),
-    fieldId: input.fieldId,
-    query: input.query,
-    fieldIds: input.fieldIds,
-  });
+  let value: string;
+  try {
+    value = JSON.stringify({
+      manifestPath: input.manifestPath,
+      datasetVersion: input.datasetVersion.toString(),
+      fieldId: input.fieldId,
+      query: input.query,
+      fieldIds: input.fieldIds,
+      filter: input.filter,
+    }, (_key, item: unknown) => {
+      if (typeof item === 'bigint') return { bigint: item.toString() };
+      if (typeof item === 'number' && !Number.isFinite(item)) return { number: String(item) };
+      if (item instanceof Uint8Array) return { bytes: [...item] };
+      return item;
+    });
+  } catch (error) {
+    throw new LanceError('INVALID_ARGUMENT', 'FTS search filter cannot be serialized', { cause: error });
+  }
   const cryptoApi = globalThis.crypto;
   if (cryptoApi?.subtle === undefined) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'FTS search cursors require Web Crypto SHA-256 support');

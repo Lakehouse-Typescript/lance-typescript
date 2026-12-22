@@ -230,6 +230,18 @@ Rows retain input query order, and each query's rows use the same ranking as
 `searchVector`. The result table includes the selected fields, `_distance`, and
 `query_index`. An empty query array returns an empty table with that schema.
 
+Vector queries also accept `Float32Array` and `Float64Array`. Use `predicate`
+or `filter` to restrict rows before ranking, following the same scalar rules as
+`scanBatches`.
+
+```ts
+const matches = await dataset.searchVector(embedding.id, new Float32Array([0.12, 0.34, 0.56]), {
+  k: 10,
+  fieldIds: [title.id],
+  predicate: { fieldId: title.id, operator: 'eq', value: 'Lance' },
+});
+```
+
 The search supports floating-point and `lance.bfloat16` FixedSizeList vectors.
 It uses compatible V3 IVF_FLAT, IVF_PQ, IVF_SQ, IVF_RQ, IVF_HNSW_FLAT,
 IVF_HNSW_PQ, or IVF_HNSW_SQ indexes, plus V4 IVF_RQ indexes with a PCA
@@ -249,8 +261,9 @@ Live vector rows updated through enabled data overlays are rescored from their
 current values during indexed search.
 The default `k` is 10; `nprobes` defaults to 20. HNSW queries can set `ef` to
 tune graph exploration; its default is `max(256, k + floor(k / 2))`, capped
-by the selected partition size. The default metric is L2 and can be set to `l2`,
-`cosine`, or `dot`.
+by the selected partition size. The default metric comes from the index when
+available and is L2 for a full scan. Set it to `l2`, `cosine`, or `dot` to choose
+a metric explicitly.
 Cosine search scales finite vectors across the Float64 range. Zero-norm vectors
 have an undefined (`NaN`) cosine distance.
 Arrow schemas represent `lance.bfloat16` vector items as `FixedSizeBinary(2)`
@@ -451,7 +464,9 @@ ranking, return projected Arrow rows with `_score`, and include uncovered or
 updated rows from the current snapshot. `searchFtsPage` returns a page and an
 opaque `nextCursor` for the next request. Pages are ordered by score descending,
 then physical row address ascending, and cursors are bound to the dataset
-snapshot, query, and projected fields.
+snapshot, query, filter, and projected fields. Use `predicate` or `filter` to
+restrict text results before ranking. BM25 scores continue to use the full
+snapshot's document statistics.
 
 ## Build an IVF_FLAT vector index
 
@@ -1414,6 +1429,8 @@ base paths unchanged. Set
 to a source fragment requires a new operation against the latest snapshot.
 Failed attempts discard their unreferenced staged files when storage supports
 deletion. Files are retained when publication cannot be verified.
+After a process interruption, use retention-aware storage maintenance to
+reclaim orphaned files after checking references across versions and branches.
 
 `deleteLanceRows` marks physical row offsets as deleted and publishes a new
 table version. Selections identify a fragment and its row offsets. Offsets may
