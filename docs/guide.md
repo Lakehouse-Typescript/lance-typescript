@@ -268,20 +268,24 @@ floating-point expressions and division return Float64 values. The query
 engine supports INNER and LEFT equality joins over top-level scalar keys with
 qualified field references. Joins use in-memory hash matching on the columns
 needed by each input. It also supports the comparisons `=`, `!=`, `<>`, `<`,
-`<=`, `>`, `>=`, `IN` and `NOT IN` value lists and scalar-field subqueries,
+`<=`, `>`, `>=`, `BETWEEN`, `NOT BETWEEN`, `IN` and `NOT IN` value lists and scalar-field subqueries,
 scalar comparisons against single-field subqueries (including correlated
 subqueries), `EXISTS` and `NOT EXISTS` subqueries with correlated top-level
 scalar field comparisons in their `WHERE` clauses, `IS NULL` and `IS NOT NULL`,
 and Boolean `AND`, `OR`, and `NOT` expressions with parentheses. SQL filters
 use SQL null semantics, and simple scalar predicates use the dataset's
-index-aware scan path. `ORDER BY` supports
-top-level scalar fields, `ASC`/`DESC`, and `NULLS FIRST`/`NULLS LAST`;
+index-aware scan path. Date and timestamp fields accept ISO strings or typed
+`DATE` and `TIMESTAMP` literals. Timestamps accept offsets and up to nine
+fractional digits. Unzoned literals use UTC. `ORDER BY` supports top-level
+scalar fields, expressions, output aliases, `ASC`/`DESC`, and `NULLS FIRST`/`NULLS LAST`;
 default null placement follows DataFusion. Grouped queries support scalar
 `GROUP BY` keys, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, and boolean comparisons in
-`HAVING`. `COUNT` returns UInt64, `AVG` returns Float64, and `SUM` returns the
-checked Int64/UInt64 type for integer inputs and Float64 for floating-point
-inputs. Grouped queries can order by their group keys. Queries also support
-`LIMIT` and `OFFSET`.
+`HAVING`. `COUNT` returns UInt64. For integer and floating-point inputs, `AVG`
+returns Float64 and `SUM` returns checked Int64/UInt64 or Float64 values.
+Decimal `SUM` and `AVG` on fields preserve exact decimal values and
+widen the result precision. Decimal averages round half away from zero.
+Grouped queries can order by group keys or aggregate expressions. Queries also
+support `LIMIT` and `OFFSET`.
 
 ```ts
 import { LanceQueryEngine } from 'lance-typescript';
@@ -870,7 +874,7 @@ selected-page reads beneath non-nullable Struct ancestors. Lance 2.0 List
 projections also read selected offset and child pages, including nested
 primitive Lists and recursive all-valid Struct items with primitive leaves
 under non-nullable Struct ancestors.
-Top-level Lance 2.3 Map values also support FixedSizeLists, including Arrow
+Top-level Lance 2.2 and 2.3 Map values also support FixedSizeLists, including Arrow
 `Null` items, and nested Lists ending in FixedSizeLists, preserving each
 FixedSizeList item field's nullability.
 
@@ -903,21 +907,21 @@ child columns, including nested primitive lists and recursive all-valid Struct
 items with primitive leaves. Struct fields are assembled from child columns or
 PackedStruct root columns into Arrow Struct vectors; Lance 2.0 `SimpleStruct`
 parent pages are validated during the scan. Stable Lance 2.1/2.2 MiniBlock
-pages support PackedStruct values with non-nullable primitive children. Lance 2.0
-PackedStruct values also preserve FixedSizeList child validity across nested
-dimensions. Stable
+pages support PackedStruct values with primitive children, including nullable
+schemas when the packed values contain no child nulls. Lance 2.0 PackedStruct
+values also preserve FixedSizeList item validity across nested dimensions. Stable
 Lance 2.2 FullZip pages also support
-fixed and variable-width scalar children, including nullable strings and binary
-values and FSST-compressed values. Unpacked Struct paths preserve nullable
+fixed and variable-width scalar children, including strings, binary values, and
+FSST-compressed values. Unpacked Struct paths preserve nullable
 parent validity across nested Structs and primitive child columns in stable
 Lance 2.1/2.2 pages. Stable Lance 2.2 Map fields with unordered primitive
 scalar keys and primitive, nested primitive-list, or recursive Struct values
 with primitive leaves, including Lists of recursive Struct items, are scanned
 as Arrow Map vectors. Scans preserve null and empty maps, nullable values,
 nullable Struct parents, and nested list values.
-Lance 2.3 Map values can use Arrow's Null type, preserving null-only value
+Lance 2.2 and 2.3 Map values can use Arrow's Null type, preserving null-only value
 columns.
-Top-level Lance 2.3 Map scans also assemble FixedSizeList values, including
+Top-level Lance 2.2 and 2.3 Map scans also assemble FixedSizeList values, including
 Arrow `Null` items, and nested Lists ending in FixedSizeLists as Arrow Map vectors.
 Maps with primitive scalar keys and values can also be nested beneath
 nullable or non-nullable Struct fields. Struct fields also scan nested primitive
@@ -1019,7 +1023,7 @@ optional General compression.
 RepDef-level streaming also reads nullable Struct parent levels from MiniBlock,
 Constant, and scalar FullZip pages.
 Stable Lance 2.1/2.2 PackedStruct pages preserve nullable root Struct rows with
-non-nullable primitive children. Lance 2.2 FullZip adds variable-width primitive
+primitive children whose packed values are valid. Lance 2.2 FullZip adds variable-width primitive
 children, FixedSizeList children with primitive or Arrow `Null` items, and
 recursively nested Structs.
 Lance 2.3 Planar PackedStruct pages preserve nullable root Struct rows while
@@ -1027,7 +1031,7 @@ packing recursively nested non-nullable Structs and primitive leaves. Primitive
 and Arrow `Null` FixedSizeList children retain nested dimensions and nullable
 item validity.
 Stable 2.2 FullZip pages also support fixed and variable-width scalar children,
-including nullable strings and binary values and FSST-compressed values. Supply runtime-specific
+including strings, binary values, and FSST-compressed values. Supply runtime-specific
 LZ4 or Zstandard callbacks through `compressionCodecs` to read compressed 2.0
 Flat and Binary buffers, stable MiniBlock chunks, dictionary values, flat
 value, repetition, or definition buffers, and FullZip General scalar values.
@@ -1180,8 +1184,9 @@ plain zipped values by complete serialized page size.
 Sparse positions can use Flat, Constant, Range, InlineBitpacking,
 OutOfLineBitpacking, MonotonicDelta, General(Flat), RLE, or Dictionary
 compression. Sparse primitive List scans support up to five List layers and
-FixedSizeList leaves. Lance 2.3 List pages also preserve Arrow `Null` leaves
-with sparse `None` value planes, so each list item remains null. Top-level primitive FixedSizeList scans support nested dimensions, nullable rows,
+FixedSizeList leaves. Lance 2.1 and 2.2 List pages preserve Arrow `Null` leaves
+with definition levels. Lance 2.3 List pages also preserve them with sparse `None`
+value planes. Top-level primitive FixedSizeList scans support nested dimensions, nullable rows,
 nullable scalar items, Arrow `Null` items, and value-plane descriptors in Chunked
 and fixed-width Zipped pages with nested child-validity bitmaps, ShiftedBitpacking
 leaves, and ALP leaves. Sparse Struct scans
@@ -1254,7 +1259,7 @@ primitive-list, recursive Struct, or List-of-Struct values with primitive
 leaves, including Arrow Null value columns.
 View arrays map to Lance's existing `string` and `binary` logical types; scans
 continue to return the standard Utf8 and Binary arrays.
-Top-level Lance 2.3 Map values also support FixedSizeLists and nested Lists ending in
+Top-level Lance 2.2 and 2.3 Map values also support FixedSizeLists and nested Lists ending in
 FixedSizeLists.
 Map fields with primitive scalar keys and values can also be nested under
 nullable or non-nullable Struct ancestors.
@@ -1385,14 +1390,16 @@ console.log(compacted.numFragments, await compacted.countRows());
 ```
 
 When replacement fragments are created, compaction publishes a fragment-ID
-reservation version followed by the rewrite version. Supported BTree v1,
-Bitmap v1, Bloom Filter v0, Zone Map v0/v1, IVF v3/v4, and FTS v0/v3 segments are rebuilt against
+reservation version followed by the rewrite version. Supported BTree v0/v1,
+Bitmap v0/v1, Bloom Filter v0, Zone Map v0/v1, IVF v1/v3/v4, and FTS v0/v2/v3 segments are rebuilt against
 the replacement fragments and committed with the rewrite. V4 IVF_RQ rebuilds
 reuse their stored PCA transform, and coverage for untouched fragments is
 retained. Index readers translate local fragment aliases for these index
 families, and retained segment files keep their alias metadata while rebuilt
-files use committed fragment IDs. External-base segments keep their locations,
-and scans serve rewritten fragments outside their coverage.
+files use committed fragment IDs. Compaction stops when it cannot preserve
+an affected index. Set `allowIndexCoverageLoss` to `true` to retain external-base
+segments at their locations and use scans for rewritten fragments outside their
+coverage. Unknown index feature flags remain protected.
 
 `deleteLanceRows` marks physical row offsets as deleted and publishes a new
 table version. Selections identify a fragment and its row offsets. Offsets may

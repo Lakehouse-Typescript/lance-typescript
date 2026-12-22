@@ -448,13 +448,13 @@ and random-access I/O primitives.
 - Repetition and definition level decoding for stable MiniBlocks, plus typed
   Arrow batch scans for primitives, nested primitive-list MiniBlocks, primitive
   FixedSizeList values, and Struct values assembled from child columns.
-- Stable Lance 2.1/2.2 PackedStruct reads for root Structs with non-nullable
+- Stable Lance 2.1/2.2 PackedStruct reads for root Structs with
   primitive children and nullable root rows, including fixed-width MiniBlock
   pages and Lance 2.2 FullZip pages with recursively nested VariablePackedStruct
   values, fixed or variable-width scalar values, nested FixedSizeList child
   fields with item validity, per-value General-compressed FixedSizeList frames,
   FSST decoding, and validated repetition offsets.
-- Lance 2.0 PackedStruct reads for root Structs with non-nullable fixed-width
+- Lance 2.0 PackedStruct reads for root Structs with fixed-width
   primitive and FixedSizeList children, including nested dimensions, row-major
   page buffers, per-layer FixedSizeList child validity, and typed table scans.
 - Stable PackedStruct writing for explicitly opted-in root Structs with
