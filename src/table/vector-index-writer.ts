@@ -988,20 +988,26 @@ function selectHnswNeighbors(
   candidates: readonly LanceHnswCandidate[],
   maximumConnections: number,
 ): number[] {
-  const selected: LanceHnswCandidate[] = [];
-  const deferred: LanceHnswCandidate[] = [];
-  for (const candidate of [...candidates].sort(compareHnswCandidates)) {
+  // Layer search and reverse-link pruning both supply unique, ranked IDs.
+  const selected: number[] = [];
+  const deferred: number[] = [];
+  for (const candidate of candidates) {
     if (selected.length === maximumConnections) break;
-    const diverse = selected.every((neighbor) =>
-      distance(candidate.id, neighbor.id) >= candidate.distance);
-    if (diverse) selected.push(candidate);
-    else deferred.push(candidate);
+    let diverse = true;
+    for (const neighbor of selected) {
+      if (!(distance(candidate.id, neighbor) >= candidate.distance)) {
+        diverse = false;
+        break;
+      }
+    }
+    if (diverse) selected.push(candidate.id);
+    else if (deferred.length < maximumConnections) deferred.push(candidate.id);
   }
-  for (const candidate of deferred) {
+  for (const id of deferred) {
     if (selected.length >= maximumConnections) break;
-    if (!selected.some((neighbor) => neighbor.id === candidate.id)) selected.push(candidate);
+    selected.push(id);
   }
-  return selected.map((candidate) => candidate.id);
+  return selected;
 }
 
 function connectHnswLevelZero(
@@ -1160,7 +1166,7 @@ function buildHnswPartitionGraph(
           const ranked = links.map((candidateId) => ({
             id: candidateId,
             distance: pairDistance(neighbor, candidateId),
-          }));
+          })).sort(compareHnswCandidates);
           nodes[neighbor]!.neighbors[currentLevel] = selectHnswNeighbors(
             pairDistance,
             ranked,

@@ -1,6 +1,6 @@
 {
   "name": "lance-typescript",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Read and write Lance lakehouse data in TypeScript.",
   "repository": {
     "type": "git",

@@ -1820,8 +1820,9 @@ async function readLanceIvfRqCandidates(input: {
 // so visibility, distances and query options are evaluated on every search.
 interface HnswPartition {
   levels: Map<number, readonly number[]>[];
-  vectors: Map<number, readonly number[]>;
-  weight: number;
+  vectors?: Map<number, readonly number[]>;
+  graphWeight: number;
+  vectorWeight: number;
 }
 
 const hnswCaches = new WeakMap<LanceStorage, WeakMap<LanceIndexMetadata, Map<number, HnswPartition>>>();
@@ -2067,7 +2068,7 @@ async function readLanceIvfHnswCandidates(input: {
       { length: partitionMetadata.levelOffsets.length - 1 },
       () => new Map<number, readonly number[]>(),
     );
-    let weight = vectorCount * (vectorType.dimension + 16);
+    let graphWeight = 0;
     if (!cachedPartition) {
       for (let level = 0; level < levelNeighbors.length; level += 1) {
         const start = partitionMetadata.levelOffsets[level]!;
@@ -2089,7 +2090,7 @@ async function readLanceIvfHnswCandidates(input: {
               new Set(neighborIds).size !== neighborIds.length) {
             throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} has invalid neighbors`);
           }
-          weight += 16 + neighborIds.length;
+          graphWeight += 16 + neighborIds.length;
           levelNeighbors[level]!.set(nodeId, neighborIds);
         }
         if (level === 0 && levelNeighbors[level]!.size !== vectorCount) {
@@ -2105,18 +2106,34 @@ async function readLanceIvfHnswCandidates(input: {
     if (!levelNeighbors[highestLevel]!.has(partitionMetadata.entryPoint)) {
       throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} entry point is missing from its graph`);
     }
+    // Keep validated graphs when a scan touches more vectors than the cache can hold.
+    // Detach vector maps rather than clearing them while another query is reading.
     const vectors = cachedPartition?.vectors ?? new Map<number, readonly number[]>();
-    // Budget in numeric slots, including an allowance for nodes and Map entries.
+    const entry = cachedPartition ?? {
+      levels: levelNeighbors,
+      graphWeight,
+      vectorWeight: indexType === 'IVF_HNSW_FLAT' ? vectorCount * (vectorType.dimension + 16) : 0,
+    };
     const budget = 4_000_000;
-    if ((cachedPartition?.weight ?? weight) <= budget) {
+    if (entry.graphWeight <= budget) {
+      if (entry.vectorWeight) entry.vectors = vectors;
       input.cache.delete(partition);
-      input.cache.set(partition, cachedPartition ?? { levels: levelNeighbors, vectors, weight });
+      input.cache.set(partition, entry);
       let total = 0;
-      for (const entry of input.cache.values()) total += entry.weight;
-      while (total > budget) {
-        const oldest = input.cache.keys().next().value!;
-        total -= input.cache.get(oldest)!.weight;
-        input.cache.delete(oldest);
+      for (const item of input.cache.values()) {
+        total += item.graphWeight + (item.vectors ? item.vectorWeight : 0);
+      }
+      for (const item of input.cache.values()) {
+        if (total <= budget) break;
+        if (item.vectors) {
+          total -= item.vectorWeight;
+          delete item.vectors;
+        }
+      }
+      for (const [id, item] of input.cache) {
+        if (total <= budget) break;
+        total -= item.graphWeight;
+        input.cache.delete(id);
       }
     }
     let transposedPqCodes: readonly (readonly number[])[] | undefined;

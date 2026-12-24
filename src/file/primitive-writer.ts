@@ -3116,33 +3116,28 @@ function encodeMiniBlockByteStreamSplitPage(
 }
 
 function encodeMiniBlockRleValueBufferCandidates(
-  values: readonly LancePrimitiveValue[],
+  flatValues: Uint8Array,
   logicalType: string,
 ): readonly {
   readonly valueEncoding: Uint8Array;
   readonly valueBuffers: readonly Uint8Array[];
 }[] {
   const valueBits = primitiveBitWidth(logicalType);
-  if (values.length === 0 || ![8, 16, 32, 64].includes(valueBits)) return [];
+  if (flatValues.length === 0 || ![8, 16, 32, 64].includes(valueBits)) return [];
   const valueWidth = valueBits / 8;
-  const flatValues = new Uint8Array(values.length * valueWidth);
-  for (let index = 0; index < values.length; index += 1) {
-    const value = values[index]!;
-    if (value !== null) flatValues.set(encodeScalar(value, logicalType), index * valueWidth);
-  }
   const candidates: { readonly valueEncoding: Uint8Array; readonly valueBuffers: readonly Uint8Array[] }[] = [];
   for (const runLengthBits of [8] as readonly (8 | 16 | 32)[]) {
     const maxRunLength = runLengthBits === 32 ? 0xffff_ffff : (2 ** runLengthBits) - 1;
     const runValues: Uint8Array[] = [];
     const runLengths: number[] = [];
-    for (let index = 0; index < values.length; index += 1) {
+    for (let index = 0; index < flatValues.length / valueWidth; index += 1) {
       const scalar = flatValues.subarray(index * valueWidth, (index + 1) * valueWidth);
       const previousRun = runValues.length - 1;
       if (previousRun >= 0 && runLengths[previousRun]! < maxRunLength &&
           bytesEqual(runValues[previousRun]!, scalar)) {
         runLengths[previousRun] = runLengths[previousRun]! + 1;
       } else {
-        runValues.push(scalar.slice());
+        runValues.push(scalar);
         runLengths.push(1);
       }
     }
@@ -4751,7 +4746,7 @@ function makeListMiniBlockPage(
 
   if (fixedSizeListData === undefined && !isVariableWidthType(childField.logicalType)) {
     const scalarValues = encodedValues as readonly LancePrimitiveValue[];
-    for (const candidate of encodeMiniBlockRleValueBufferCandidates(scalarValues, childField.logicalType)) {
+    for (const candidate of encodeMiniBlockRleValueBufferCandidates(primitiveValueBuffer!.bytes, childField.logicalType)) {
       addCandidate('rle', candidate.valueBuffers, candidate.valueEncoding);
     }
     const bssMode = planarByteStreamSplitMode(childField);
@@ -4759,7 +4754,9 @@ function makeListMiniBlockPage(
     if (bssMode === 'on' && valueBits !== 32 && valueBits !== 64) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Stable ByteStreamSplit writing requires 32- or 64-bit scalar values');
     }
-    const scalarBytes = scalarValues.map((item) => item === null ? null : encodeScalar(item, childField.logicalType));
+    const width = valueBits / 8;
+    const scalarBytes = bssMode === 'off' ? [] : scalarValues.map((item, index) =>
+      item === null ? null : primitiveValueBuffer!.bytes.subarray(index * width, (index + 1) * width));
     if (bssMode !== 'off' &&
         planarByteStreamSplitShouldUse(childField, scalarBytes, valueBits) && scalarBytes.length > 0) {
       const valueWidth = valueBits / 8;
