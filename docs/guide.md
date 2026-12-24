@@ -271,6 +271,37 @@ with the `ARROW:extension:name=lance.bfloat16` marker. Table writes and scans
 preserve the two stored bytes, and vector index training interprets them as
 BFloat16 values.
 
+### Tune IVF_FLAT recall and latency
+
+For a 32-partition IVF_FLAT index, `nprobes: 1` searches the closest partition,
+`nprobes: 8` searches a quarter of them, and `nprobes: 32` searches all of them.
+The default of 20 searches five eighths. Try the following local benchmark
+from the repository root after building the package.
+
+```sh
+node benchmarks/vector-search.mjs 40000 32 --recall
+```
+
+The arguments select 40,000 vectors and 32 dimensions. The benchmark warms
+each setting, rotates the search order, and runs the same 20 held-out queries
+at each probe count. It checks the full-probe results against an independent
+squared-L2 scan. The JSON output includes three measures.
+
+- `recallAt10` is the fraction of the 200 exact top-ten IDs retrieved across
+  the 20 queries. Each ID counts once per query.
+- `recallAt1` is the fraction of queries whose first result matches the exact
+  nearest neighbor.
+- `p50Ms` and `p95Ms` measure indexed search latency, including ID projection.
+  The benchmark reports index construction separately.
+
+For your own embeddings, use representative queries and a stable dataset
+version. Collect the exact top ten from a full scan before building the index,
+then repeat each query with the same metric, filters, and unique ID projection.
+For an existing IVF_FLAT index, probing every partition also gives a reference.
+Quantized indexes benefit from a separate full-vector baseline.
+Choose the smallest probe count that meets your recall target and check its
+p95 latency with a larger query sample. Repeat after substantial data changes.
+
 ## Run SQL queries
 
 Register a dataset by name and query it locally. The TypeScript query engine
@@ -2031,6 +2062,12 @@ IVF_PQ searches against a Python-built index and a TypeScript-built index.
 The check uses the same Python environment. Run
 `node benchmarks/vector-search.mjs 100000 128 --index` to measure exact search,
 index construction, indexed search, and recall on a deterministic dataset.
+
+Run `node benchmarks/vector-search.mjs 20000 64 --hnsw` to compare the first
+IVF_HNSW_FLAT search with the median of ten fresh queries on the same open
+dataset. The benchmark checks recall against an exact scan. Repeated searches
+reuse validated graph partitions and decoded vectors within a bounded cache.
+Each query applies its own visibility filters and computes fresh distances.
 
 ## Specification layers
 

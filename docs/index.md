@@ -9,6 +9,7 @@ to find a topic.
 - [Read a table](guide.md#read-a-table)
 - [Read a table over HTTP](guide.md#read-an-http-hosted-table)
 - [Search vectors](guide.md#search-vectors)
+- [Tune IVF_FLAT recall and latency](guide.md#tune-ivf_flat-recall-and-latency)
 - [Run SQL queries](guide.md#run-sql-queries)
 - [Read a Lance file](guide.md#read-a-lance-file)
 

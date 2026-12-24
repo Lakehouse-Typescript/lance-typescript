@@ -82,3 +82,22 @@ for (const [name, build, options] of [
     }
   });
 }
+
+test('one IVF_FLAT probe decodes only the selected partition', async (t) => {
+  const segment = buildLanceIvfFlatIndexSegment(base);
+  const metadata = parseLanceIndexSection(encodeProtoBytes(1, segment.metadata)).indices[0];
+  const reader = await LanceFileReader.open(segment.auxiliaryFileContents);
+  const addresses = await reader.readColumn(0);
+  const vectors = await reader.readColumn(1);
+  assert.equal(vectors.pages.length, base.numPartitions);
+  assert.deepEqual(addresses.pages.map((page) => page.numRows), vectors.pages.map((page) => page.numRows));
+  const decode = t.mock.method(LanceFileReader.prototype, 'decodeFixedSizeListPage');
+  const storage = { async open(path) {
+    return asRandomAccessFile(path.endsWith('auxiliary.idx') ? segment.auxiliaryFileContents : segment.indexFileContents);
+  } };
+  const found = await readLanceIvfFlatCandidates(storage, { fields: [field], basePaths: [] }, metadata,
+    0, rows[7].vector, 1, new LanceVectorTopK(1), {});
+  assert.equal(found.candidates[0].rowAddress, 7n);
+  assert.equal(decode.mock.callCount(), 1);
+  assert.ok(decode.mock.calls[0].arguments[2].numRows < reader.numRows);
+});

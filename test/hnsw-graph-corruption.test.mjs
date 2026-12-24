@@ -59,8 +59,26 @@ async function graphFixture(build, options) {
     return readLanceIvfFlatCandidates(storage, { fields: [field], basePaths: [] }, metadata,
       0, rows[5].vector, 2, new LanceVectorTopK(3));
   }
-  return { graphFile, search, ids, partitions };
+  const storage = { async open(path) {
+    return asRandomAccessFile(path.endsWith('auxiliary.idx') ? segment.auxiliaryFileContents : segment.indexFileContents);
+  } };
+  const query = (id, options) => readLanceIvfFlatCandidates(storage, { fields: [field], basePaths: [] },
+    metadata, 0, rows[id].vector, 2, new LanceVectorTopK(3), options);
+  return { graphFile, search, ids, partitions, query };
 }
+
+test('reuses validated HNSW graphs and evaluates visibility for each query', async (t) => {
+  const { query } = await graphFixture(buildLanceIvfFlatIndexSegment, {});
+  const decode = t.mock.method(LanceFileReader.prototype, 'decodePrimitivePage');
+  const graphReads = () => decode.mock.calls.filter((call) => call.arguments[3] === 'uint32').length;
+  assert.equal((await query(5)).candidates[0].rowAddress, 5n);
+  const reads = graphReads();
+  assert.ok(reads > 0);
+  assert.equal((await query(17)).candidates[0].rowAddress, 17n);
+  const filtered = await query(17, { includeRowAddress: (row) => row !== 17n });
+  assert.ok(filtered.candidates.every((candidate) => candidate.rowAddress !== 17n));
+  assert.equal(graphReads(), reads);
+});
 
 for (const [name, build, options] of [
   ['Flat', buildLanceIvfFlatIndexSegment, {}],

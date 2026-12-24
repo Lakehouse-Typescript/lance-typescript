@@ -6,11 +6,13 @@ import { performance } from 'node:perf_hooks';
 import {
   Field, FixedSizeList, Float32, Int32, makeData, makeVector, Schema, Table,
 } from 'apache-arrow';
-import { createLanceDataset, createLanceIvfPqIndex } from '../dist/index.js';
+import { createLanceDataset, createLanceIvfFlatIndex, createLanceIvfHnswFlatIndex, createLanceIvfPqIndex } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const rows = Number(process.argv[2] ?? 100_000);
-const dimension = Number(process.argv[3] ?? 128);
+const positional = process.argv.slice(2).filter((arg) => !arg.startsWith('--'));
+const rows = Number(positional[0] ?? 100_000);
+const dimension = Number(positional[1] ?? 128);
+const recall = process.argv.includes('--recall');
 const buildIndex = process.argv.includes('--index');
 if (!Number.isSafeInteger(rows) || rows < 256 ||
     !Number.isSafeInteger(dimension) || dimension < 16 || dimension % 16 !== 0) {
@@ -46,26 +48,64 @@ const table = new Table(new Schema([
   })),
 });
 
+function nearestIds(query) {
+  const nearest = [];
+  for (let row = 0; row < rows; row++) {
+    let distance = 0;
+    for (let column = 0; column < dimension; column++) {
+      const delta = data[row * dimension + column] - query[column];
+      distance += delta * delta;
+    }
+    if (nearest.length < 10 || distance < nearest.at(-1).distance) {
+      nearest.push({ row, distance });
+      nearest.sort((left, right) => left.distance - right.distance);
+      if (nearest.length > 10) nearest.pop();
+    }
+  }
+  return nearest.map(({ row }) => row);
+}
+
+async function measureRecall(storage) {
+  const numPartitions = 32;
+  const queries = Array.from({ length: 20 }, () => Float32Array.from({ length: dimension }, random));
+  const expected = queries.map(nearestIds);
+  const index = await timed(() => createLanceIvfFlatIndex(storage, 1, { numPartitions, maxIterations: 8 }));
+  const probes = [1, 8, 20, numPartitions];
+  const results = probes.map((nprobes) => ({ nprobes, hits: 0, first: 0, times: [] }));
+  const search = (q, nprobes) => index.result.searchVector(1, q, { k: 10, nprobes, fieldIds: [0] });
+  for (const nprobes of probes) await search(query, nprobes);
+  for (const [i, q] of queries.entries()) {
+    // Rotate the order so each probe count gets the same number of first runs.
+    for (let j = 0; j < results.length; j++) {
+      const result = results[(i + j) % results.length];
+      const start = performance.now();
+      const batch = await search(q, result.nprobes);
+      result.times.push(performance.now() - start);
+      const ids = Array.from(batch.getChild('id'));
+      assert.equal(new Set(ids).size, ids.length);
+      result.hits += ids.filter((id) => expected[i].includes(id)).length;
+      result.first += Number(ids[0] === expected[i][0]);
+      if (result.nprobes === numPartitions) assert.deepEqual(ids, expected[i]);
+    }
+  }
+  return {
+    numPartitions, queries: queries.length, buildMs: index.milliseconds,
+    searches: results.map(({ nprobes, hits, first, times }) => {
+      times.sort((a, b) => a - b);
+      return {
+        nprobes, recallAt10: hits / (queries.length * 10), recallAt1: first / queries.length,
+        p50Ms: times[Math.ceil(times.length * 0.5) - 1],
+        p95Ms: times[Math.ceil(times.length * 0.95) - 1],
+      };
+    }),
+  };
+}
+
 const directory = await mkdtemp(join(tmpdir(), 'lance-vector-benchmark-'));
 try {
   const storage = new NodeLanceStorage(directory);
   const write = await timed(() => createLanceDataset(storage, table));
-  const reference = await timed(() => {
-    const nearest = [];
-    for (let row = 0; row < rows; row++) {
-      let distance = 0;
-      for (let column = 0; column < dimension; column++) {
-        const delta = data[row * dimension + column] - query[column];
-        distance += delta * delta;
-      }
-      if (nearest.length < 10 || distance < nearest.at(-1).distance) {
-        nearest.push({ row, distance });
-        nearest.sort((left, right) => left.distance - right.distance);
-        if (nearest.length > 10) nearest.pop();
-      }
-    }
-    return nearest.map(({ row }) => row);
-  });
+  const reference = await timed(() => nearestIds(query));
   const exact = await timed(() => write.result.searchVector(1, [...query], {
     k: 10, fieldIds: [0],
   }));
@@ -90,6 +130,38 @@ try {
       searchMs: search.milliseconds,
       recallAt10: found.filter((id) => reference.result.includes(id)).length / 10,
     };
+  }
+  if (process.argv.includes('--hnsw')) {
+    const graphStorage = new NodeLanceStorage(join(directory, 'hnsw'));
+    await createLanceDataset(graphStorage, table);
+    const numPartitions = 16;
+    const index = await timed(() => createLanceIvfHnswFlatIndex(graphStorage, 1, {
+      numPartitions, maxIterations: 4,
+    }));
+    const times = [];
+    let hits = 0;
+    for (let i = 0; i < 11; i++) {
+      const q = i === 0 ? query : Float32Array.from({ length: dimension }, random);
+      const expected = nearestIds(q);
+      const search = await timed(() => index.result.searchVector(1, q, {
+        k: 10, nprobes: numPartitions, fieldIds: [0],
+      }));
+      const ids = Array.from(search.result.getChild('id'));
+      assert.equal(new Set(ids).size, 10);
+      hits += ids.filter((id) => expected.includes(id)).length;
+      times.push(search.milliseconds);
+    }
+    const [coldMs, ...warm] = times;
+    warm.sort((a, b) => a - b);
+    report.hnsw = {
+      numPartitions, buildMs: index.milliseconds, coldMs,
+      warmMedianMs: (warm[4] + warm[5]) / 2, recallAt10: hits / (times.length * 10),
+    };
+  }
+  if (recall) {
+    const flatStorage = new NodeLanceStorage(join(directory, 'flat'));
+    await createLanceDataset(flatStorage, table);
+    report.ivfFlat = await measureRecall(flatStorage);
   }
   console.log(JSON.stringify(report, null, 2));
 } finally {

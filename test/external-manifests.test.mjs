@@ -74,7 +74,17 @@ test('rejects inconsistent external manifest records and file versions', async (
       });
     }
     await assert.rejects(() => LanceDataset.open(storage, { externalManifestStore: store(undefined) }), {
-      lanceCode: 'CORRUPT_FILE', message: /no readable manifest versions/u,
+      lanceCode: 'NOT_FOUND', message: /no readable manifest versions/u,
     });
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('opening an absent local dataset reports NOT_FOUND', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'lance-absent-'));
+  try {
+    const storage = new NodeLanceStorage(join(directory, 'missing'));
+    await assert.rejects(LanceDataset.open(storage), { lanceCode: 'NOT_FOUND' });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

@@ -5413,7 +5413,7 @@ export class LanceDataset {
         : reference.tag === undefined
           ? `Lance branch ${reference.branch} has no manifest version ${reference.version}`
           : `Lance tag ${reference.tag} has no manifest version ${reference.version} on branch ${reference.branch}`;
-      throw new LanceError('CORRUPT_FILE', message);
+      throw new LanceError('NOT_FOUND', message);
     }
     const file = await storage.open(selected.path);
     try {
@@ -8091,6 +8091,21 @@ export class LanceDataset {
     for await (const result of this.scanBatchesInternal(fieldIds, options, false)) {
       yield result.batch;
     }
+  }
+
+  /** Read one fragment of this snapshot, applying its deletions and overlays. */
+  async *scanFragmentBatches(
+    fragmentId: bigint,
+    fieldIds: readonly number[],
+    options: ScanBatchesOptions = {},
+  ): AsyncIterable<RecordBatch> {
+    options.signal?.throwIfAborted();
+    const fragment = this.manifest.fragments.find(candidate => candidate.id === fragmentId);
+    if (!fragment) {
+      throw new LanceError('INVALID_ARGUMENT', 'Lance dataset has no fragment id ' + fragmentId);
+    }
+    const view = LanceDataset.createWriterView(this, { ...this.manifest, fragments: [fragment] });
+    yield* view.scanBatches(fieldIds, options);
   }
 
   /** Scans Arrow batches with each row's zero-based visible table index. */

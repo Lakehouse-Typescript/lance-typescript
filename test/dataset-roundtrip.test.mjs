@@ -22,6 +22,7 @@ import {
   appendLanceDataset,
   createLanceBranch,
   createLanceDataset,
+  deleteLanceRows,
   LanceFileReader,
   LanceDataset,
   listLanceBranches,
@@ -463,4 +464,29 @@ test('round-trips Maps inside Lists in Struct values in nested Maps', async () =
   } finally {
     await rm(temporaryDirectory, { recursive: true, force: true });
   }
+});
+
+test('fragment batches isolate snapshot data and respect deletions and predicates', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'lance-fragment-'));
+  t.after(() => rm(path, {recursive: true, force: true}));
+  const storage = new NodeLanceStorage(path);
+  const data = ids => new Table({id: vectorFromArray(ids, new Int32())});
+  const first = await createLanceDataset(storage, data([1, 2, 3]));
+  const appended = await appendLanceDataset(storage, data([4, 5]));
+  const [a, b] = appended.manifest.fragments;
+  await deleteLanceRows(storage, [{fragmentId: a.id, rowOffsets: [1]}]);
+  const latest = await LanceDataset.open(storage);
+  const fieldId = first.schema[0].id;
+  async function read(dataset, fragment, options = {}) {
+    const rows = [];
+    for await (const batch of dataset.scanFragmentBatches(fragment.id, [fieldId], {batchSize: 1, ...options})) {
+      rows.push(...batch.getChild('id'));
+    }
+    return rows;
+  }
+  assert.deepEqual(await read(first, a), [1, 2, 3]);
+  assert.deepEqual(await read(latest, a), [1, 3]);
+  assert.deepEqual(await read(latest, b, {predicate: {fieldId, operator: 'gt', value: 4}}), [5]);
+  await assert.rejects(read(first, b), /no fragment id/);
+  await assert.rejects(read(latest, a, {signal: AbortSignal.abort()}), {name: 'AbortError'});
 });

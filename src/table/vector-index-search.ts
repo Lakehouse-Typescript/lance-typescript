@@ -1816,7 +1816,26 @@ async function readLanceIvfRqCandidates(input: {
   return { metric, coveredFragments, candidates: topK.values(), quantized: true };
 }
 
+// An open dataset owns immutable index metadata. Keep only decoded data here,
+// so visibility, distances and query options are evaluated on every search.
+interface HnswPartition {
+  levels: Map<number, readonly number[]>[];
+  vectors: Map<number, readonly number[]>;
+  weight: number;
+}
+
+const hnswCaches = new WeakMap<LanceStorage, WeakMap<LanceIndexMetadata, Map<number, HnswPartition>>>();
+
+function hnswCache(storage: LanceStorage, metadata: LanceIndexMetadata) {
+  let indices = hnswCaches.get(storage);
+  if (!indices) hnswCaches.set(storage, indices = new WeakMap());
+  let partitions = indices.get(metadata);
+  if (!partitions) indices.set(metadata, partitions = new Map());
+  return partitions;
+}
+
 async function readLanceIvfHnswCandidates(input: {
+  readonly cache: Map<number, HnswPartition>;
   readonly indexType: 'IVF_HNSW_FLAT' | 'IVF_HNSW_PQ' | 'IVF_HNSW_SQ';
   readonly manifest: LanceManifest;
   readonly metadata: LanceIndexMetadata;
@@ -2043,37 +2062,42 @@ async function readLanceIvfHnswCandidates(input: {
     const graphStart = graphModel.offsets[partition]!;
     const vectorStart = auxiliaryPartitions.offsets[partition]!;
     const partitionMetadata = hnswPartitions[partition]!;
-    const levelNeighbors = Array.from(
+    const cachedPartition = input.cache.get(partition);
+    const levelNeighbors = cachedPartition?.levels ?? Array.from(
       { length: partitionMetadata.levelOffsets.length - 1 },
       () => new Map<number, readonly number[]>(),
     );
-    for (let level = 0; level < levelNeighbors.length; level += 1) {
-      const start = partitionMetadata.levelOffsets[level]!;
-      const end = partitionMetadata.levelOffsets[level + 1]!;
-      for (let localRow = start; localRow < end; localRow += 1) {
-        input.signal?.throwIfAborted();
-        const graphRow = graphStart + BigInt(localRow);
-        const nodeId = uint32Number(await graphVectorIdAt(graphRow), `${indexType} vector-id column`);
-        const rawNeighbors = await graphNeighborsAt(graphRow);
-        if (nodeId >= vectorCount || rawNeighbors === undefined || rawNeighbors === null) {
-          throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} contains an invalid graph row`);
+    let weight = vectorCount * (vectorType.dimension + 16);
+    if (!cachedPartition) {
+      for (let level = 0; level < levelNeighbors.length; level += 1) {
+        const start = partitionMetadata.levelOffsets[level]!;
+        const end = partitionMetadata.levelOffsets[level + 1]!;
+        for (let localRow = start; localRow < end; localRow += 1) {
+          input.signal?.throwIfAborted();
+          const graphRow = graphStart + BigInt(localRow);
+          const nodeId = uint32Number(await graphVectorIdAt(graphRow), `${indexType} vector-id column`);
+          const rawNeighbors = await graphNeighborsAt(graphRow);
+          if (nodeId >= vectorCount || rawNeighbors === undefined || rawNeighbors === null) {
+            throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} contains an invalid graph row`);
+          }
+          if (levelNeighbors[level]!.has(nodeId)) {
+            throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} repeats a node at level ${level}`);
+          }
+          const neighborIds = rawNeighbors.map((neighbor) =>
+            uint32Number(neighbor, `${indexType} neighbor list`));
+          if (neighborIds.some((neighbor) => neighbor >= vectorCount || neighbor === nodeId) ||
+              new Set(neighborIds).size !== neighborIds.length) {
+            throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} has invalid neighbors`);
+          }
+          weight += 16 + neighborIds.length;
+          levelNeighbors[level]!.set(nodeId, neighborIds);
         }
-        if (levelNeighbors[level]!.has(nodeId)) {
-          throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} repeats a node at level ${level}`);
+        if (level === 0 && levelNeighbors[level]!.size !== vectorCount) {
+          throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} level zero does not cover every vector`);
         }
-        const neighborIds = rawNeighbors.map((neighbor) =>
-          uint32Number(neighbor, `${indexType} neighbor list`));
-        if (neighborIds.some((neighbor) => neighbor >= vectorCount || neighbor === nodeId) ||
-            new Set(neighborIds).size !== neighborIds.length) {
-          throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} has invalid neighbors`);
+        if (level > 0 && [...levelNeighbors[level]!.keys()].some((id) => !levelNeighbors[level - 1]!.has(id))) {
+          throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} has inconsistent level membership`);
         }
-        levelNeighbors[level]!.set(nodeId, neighborIds);
-      }
-      if (level === 0 && levelNeighbors[level]!.size !== vectorCount) {
-        throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} level zero does not cover every vector`);
-      }
-      if (level > 0 && [...levelNeighbors[level]!.keys()].some((id) => !levelNeighbors[level - 1]!.has(id))) {
-        throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} has inconsistent level membership`);
       }
     }
     let highestLevel = levelNeighbors.length - 1;
@@ -2081,7 +2105,20 @@ async function readLanceIvfHnswCandidates(input: {
     if (!levelNeighbors[highestLevel]!.has(partitionMetadata.entryPoint)) {
       throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} entry point is missing from its graph`);
     }
-    const distanceCache = new Map<number, number>();
+    const vectors = cachedPartition?.vectors ?? new Map<number, readonly number[]>();
+    // Budget in numeric slots, including an allowance for nodes and Map entries.
+    const budget = 4_000_000;
+    if ((cachedPartition?.weight ?? weight) <= budget) {
+      input.cache.delete(partition);
+      input.cache.set(partition, cachedPartition ?? { levels: levelNeighbors, vectors, weight });
+      let total = 0;
+      for (const entry of input.cache.values()) total += entry.weight;
+      while (total > budget) {
+        const oldest = input.cache.keys().next().value!;
+        total -= input.cache.get(oldest)!.weight;
+        input.cache.delete(oldest);
+      }
+    }
     let transposedPqCodes: readonly (readonly number[])[] | undefined;
     if (pq?.transposed === true) {
       const packedRows: (readonly number[])[] = [];
@@ -2102,14 +2139,16 @@ async function readLanceIvfHnswCandidates(input: {
       );
     }
     const distanceAt = async (id: number): Promise<number> => {
-      const cached = distanceCache.get(id);
-      if (cached !== undefined) return cached;
       const row = vectorStart + BigInt(id);
       let distance: number;
       if (indexType === 'IVF_HNSW_FLAT') {
-        const vector = numericVector(await valueAtRow(row), vectorType.dimension, vectorType.itemType);
-        if (vector === undefined || vector.some((coordinate) => !Number.isFinite(coordinate))) {
-          throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} has an invalid vector`);
+        let vector = vectors.get(id);
+        if (!vector) {
+          vector = numericVector(await valueAtRow(row), vectorType.dimension, vectorType.itemType);
+          if (vector === undefined || vector.some((coordinate) => !Number.isFinite(coordinate))) {
+            throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} has an invalid vector`);
+          }
+          vectors.set(id, vector);
         }
         distance = lanceVectorDistance(query, vector, metric);
       } else if (pq !== undefined && pqCodebook !== undefined) {
@@ -2140,7 +2179,6 @@ async function readLanceIvfHnswCandidates(input: {
       } else {
         throw new LanceError('CORRUPT_FILE', `${indexType} quantizer metadata is invalid`);
       }
-      distanceCache.set(id, distance);
       return distance;
     };
     const candidates = await searchHnswPartition({
@@ -2298,6 +2336,7 @@ export async function readLanceIvfFlatCandidates(
 
     if (config.type === 'IVF_HNSW_FLAT' || config.type === 'IVF_HNSW_PQ' || config.type === 'IVF_HNSW_SQ') {
       return await readLanceIvfHnswCandidates({
+        cache: hnswCache(storage, metadata),
         indexType: config.type,
         manifest,
         metadata,

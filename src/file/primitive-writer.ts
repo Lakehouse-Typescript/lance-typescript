@@ -31,6 +31,7 @@ import {
   writeLanceFileToSink,
   type LanceBufferRange,
   type LanceFileChunkWriter,
+  type LancePageWriteInput,
   type WriteLanceFileInput,
 } from './writer.js';
 import { MAX_NESTED_REPEATED_FIELD_DEPTH } from '../structure-limits.js';
@@ -17029,6 +17030,26 @@ function preparePrimitiveLanceFileInput(input: WritePrimitiveLanceFileInput): Wr
     ...(input.globalBuffers === undefined ? {} : { globalBuffers: input.globalBuffers }),
     version,
   };
+}
+
+/** @internal Keep IVF row addresses and vectors independently readable per partition. */
+export function writePartitionedVectorFile(
+  input: Omit<WritePrimitiveLanceFileInput, 'columns'>,
+  partitions: Iterable<readonly LancePrimitiveColumnInput[]>,
+): Uint8Array {
+  const columns = input.schema.fields.map(() => ({ pages: [] as LancePageWriteInput[] }));
+  let numRows = 0n;
+  for (const partition of partitions) {
+    const part = preparePrimitiveLanceFileInput({ ...input, columns: partition });
+    for (const [index, column] of part.columns.entries()) {
+      if (column.buffers?.length || column.pagesFromBuffers) {
+        throw new LanceError('INTERNAL_ERROR', 'IVF_FLAT partitions require page-local buffers');
+      }
+      for (const page of column.pages) columns[index]!.pages.push({ ...page, priority: numRows });
+    }
+    numRows += part.numRows;
+  }
+  return writeLanceFile({ ...input, numRows, columns });
 }
 
 /** Write a Lance file containing primitive, Struct, FixedSizeList, List, and Map fields. */

@@ -3,7 +3,7 @@ import { LanceError } from '../errors.js';
 import type { LanceFieldDescriptor, LanceSchemaDescriptor } from '../file/descriptor.js';
 import { FIXED_SIZE_LIST_ITEM_NULLABILITY_METADATA_KEY } from '../file/fixed-size-list.js';
 import { encodeFloat16 } from '../file/float16.js';
-import { writePrimitiveLanceFile, type LancePrimitiveColumnValue } from '../file/primitive-writer.js';
+import { writePartitionedVectorFile, writePrimitiveLanceFile, type LancePrimitiveColumnValue } from '../file/primitive-writer.js';
 import { concatBytes, encodePackedUint64, encodeProtoBytes, encodeProtoInt32, encodeProtoString, encodeProtoUint } from '../protobuf/writer.js';
 import type { LanceVectorMetric } from './vector-index-search.js';
 import { lanceCosineDistance, normalizeLanceVector } from './vector-math.js';
@@ -822,22 +822,24 @@ export function buildLanceIvfFlatIndexSegment(
       ]))],
     ]),
   };
-  const rowAddresses = partitions.flatMap((partition) =>
-    partition.map((row) => row.rowAddress)) as LancePrimitiveColumnValue[];
-  const vectors = partitions.flatMap((partition) =>
-    partition.map((row) => vectorForStorage(row.vector, vectorType.itemType))) as LancePrimitiveColumnValue[];
-  const auxiliaryFileContents = writePrimitiveLanceFile({
+  const { itemType } = vectorType;
+  function* partitionColumns() {
+    for (const partition of partitions) {
+      if (partition.length === 0) continue;
+      yield [
+        { fieldId: 0, values: partition.map((row) => row.rowAddress) },
+        { fieldId: 1, values: partition.map((row) => vectorForStorage(row.vector, itemType)) },
+      ];
+    }
+  }
+  const auxiliaryFileContents = writePartitionedVectorFile({
     schema: auxiliarySchema,
-    columns: [
-      { fieldId: 0, values: rowAddresses },
-      { fieldId: 1, values: vectors },
-    ],
     globalBuffers: [concatBytes([
       encodePackedUint64(2, auxiliaryOffsets),
       encodePackedUint64(3, auxiliaryLengths),
     ])],
     version: { major: 2, minor: 2 },
-  });
+  }, partitionColumns());
 
   return {
     indexFileContents,
@@ -883,16 +885,16 @@ function vectorIndexDistance(
     const distance = lanceCosineDistance(left, right);
     return Number.isNaN(distance) ? 1 : distance;
   }
-  let dot = 0;
+  if (metric === 'dot') {
+    let dot = 0;
+    for (let index = 0; index < left.length; index += 1) dot += left[index]! * right[index]!;
+    return 1 - dot;
+  }
   let squaredDistance = 0;
   for (let index = 0; index < left.length; index += 1) {
-    const a = left[index]!;
-    const b = right[index]!;
-    dot += a * b;
-    const delta = a - b;
+    const delta = left[index]! - right[index]!;
     squaredDistance += delta * delta;
   }
-  if (metric === 'dot') return 1 - dot;
   return squaredDistance;
 }
 
@@ -916,36 +918,65 @@ function insertHnswCandidate(
   if (maximumSize !== undefined && queue.length > maximumSize) queue.pop();
 }
 
+function pushHnswCandidate(queue: LanceHnswCandidate[], candidate: LanceHnswCandidate): void {
+  let index = queue.length;
+  queue.push(candidate);
+  while (index > 0) {
+    const parent = (index - 1) >>> 1;
+    if (compareHnswCandidates(queue[parent]!, candidate) <= 0) break;
+    queue[index] = queue[parent]!;
+    index = parent;
+  }
+  queue[index] = candidate;
+}
+
+function popHnswCandidate(queue: LanceHnswCandidate[]): LanceHnswCandidate {
+  const first = queue[0]!;
+  const last = queue.pop()!;
+  if (queue.length === 0) return first;
+  let index = 0;
+  while (index * 2 + 1 < queue.length) {
+    let child = index * 2 + 1;
+    if (child + 1 < queue.length && compareHnswCandidates(queue[child + 1]!, queue[child]!) < 0) child++;
+    if (compareHnswCandidates(last, queue[child]!) <= 0) break;
+    queue[index] = queue[child]!;
+    index = child;
+  }
+  queue[index] = last;
+  return first;
+}
+
 function searchHnswLayer(
-  vectors: readonly (readonly number[])[],
+  distance: (left: number, right: number) => number,
   nodes: readonly LanceHnswNode[],
-  query: readonly number[],
+  query: number,
   entryPoint: number,
   level: number,
   effort: number,
-  metric: LanceVectorMetric,
+  visited: Uint32Array,
+  visitId: number,
 ): LanceHnswCandidate[] {
   const entry = {
     id: entryPoint,
-    distance: vectorIndexDistance(query, vectors[entryPoint]!, metric),
+    distance: distance(query, entryPoint),
   };
   const candidates = [entry];
   const results = [entry];
-  const visited = new Set([entryPoint]);
+  visited[entryPoint] = visitId;
   while (candidates.length > 0) {
-    const current = candidates.shift()!;
+    const current = popHnswCandidate(candidates);
     const worst = results[results.length - 1]!;
     if (results.length >= effort && compareHnswCandidates(current, worst) > 0) break;
     for (const neighbor of nodes[current.id]!.neighbors[level] ?? []) {
-      if (visited.has(neighbor)) continue;
-      visited.add(neighbor);
+      if (visited[neighbor] === visitId) continue;
+      visited[neighbor] = visitId;
       const candidate = {
         id: neighbor,
-        distance: vectorIndexDistance(query, vectors[neighbor]!, metric),
+        distance: distance(query, neighbor),
       };
       if (results.length >= effort &&
           compareHnswCandidates(candidate, results[results.length - 1]!) >= 0) continue;
-      insertHnswCandidate(candidates, candidate);
+      pushHnswCandidate(candidates, candidate);
       insertHnswCandidate(results, candidate, effort);
     }
   }
@@ -953,17 +984,17 @@ function searchHnswLayer(
 }
 
 function selectHnswNeighbors(
-  vectors: readonly (readonly number[])[],
+  distance: (left: number, right: number) => number,
   candidates: readonly LanceHnswCandidate[],
   maximumConnections: number,
-  metric: LanceVectorMetric,
 ): number[] {
   const selected: LanceHnswCandidate[] = [];
   const deferred: LanceHnswCandidate[] = [];
   for (const candidate of [...candidates].sort(compareHnswCandidates)) {
+    if (selected.length === maximumConnections) break;
     const diverse = selected.every((neighbor) =>
-      vectorIndexDistance(vectors[candidate.id]!, vectors[neighbor.id]!, metric) >= candidate.distance);
-    if (diverse && selected.length < maximumConnections) selected.push(candidate);
+      distance(candidate.id, neighbor.id) >= candidate.distance);
+    if (diverse) selected.push(candidate);
     else deferred.push(candidate);
   }
   for (const candidate of deferred) {
@@ -1031,7 +1062,38 @@ function buildHnswPartitionGraph(
       distanceRows: [],
     };
   }
+  // Pruning revisits the same pairs repeatedly. Store one triangle for small
+  // partitions and keep scratch space below 16 MiB for larger ones.
+  const pairs = vectors.length <= 2048
+    ? new Float64Array(vectors.length * (vectors.length - 1) / 2).fill(NaN)
+    : undefined;
+  // Larger partitions use a bounded direct-mapped cache. Keeping the pair
+  // identity alongside the distance makes collisions safe to evict.
+  const cacheKeys = pairs ? undefined : new Float64Array(1 << 20);
+  const cacheDistances = pairs ? undefined : new Float64Array(1 << 20);
+  const pairDistance = (left: number, right: number): number => {
+    if (left === right) return vectorIndexDistance(vectors[left]!, vectors[right]!, metric);
+    const high = Math.max(left, right);
+    const low = Math.min(left, right);
+    if (!pairs) {
+      const slot = (Math.imul(high, 0x9e3779b1) ^ Math.imul(low, 0x85ebca6b)) & ((1 << 20) - 1);
+      const key = high * vectors.length + low + 1;
+      if (cacheKeys![slot] === key) return cacheDistances![slot]!;
+      const result = vectorIndexDistance(vectors[left]!, vectors[right]!, metric);
+      cacheKeys![slot] = key;
+      cacheDistances![slot] = result;
+      return result;
+    }
+    const offset = high * (high - 1) / 2 + low;
+    const cached = pairs[offset]!;
+    if (!Number.isNaN(cached)) return cached;
+    const result = vectorIndexDistance(vectors[left]!, vectors[right]!, metric);
+    pairs[offset] = result;
+    return result;
+  };
   const random = seededRandom(seed);
+  const visited = new Uint32Array(vectors.length);
+  let visitId = 0;
   const nodes: LanceHnswNode[] = [];
   const levels: number[] = [];
   let entryPoint = 0;
@@ -1054,9 +1116,9 @@ function buildHnswPartitionGraph(
       let improved = true;
       while (improved) {
         improved = false;
-        let currentDistance = vectorIndexDistance(vectors[id]!, vectors[candidateEntry]!, metric);
+        let currentDistance = pairDistance(id, candidateEntry);
         for (const neighbor of nodes[candidateEntry]!.neighbors[currentLevel] ?? []) {
-          const distance = vectorIndexDistance(vectors[id]!, vectors[neighbor]!, metric);
+          const distance = pairDistance(id, neighbor);
           if (distance < currentDistance ||
               distance === currentDistance && neighbor < candidateEntry) {
             candidateEntry = neighbor;
@@ -1068,23 +1130,27 @@ function buildHnswPartitionGraph(
     }
 
     for (let currentLevel = Math.min(level, highestLevel); currentLevel >= 0; currentLevel -= 1) {
+      if (visitId === 0xffff_ffff) {
+        visited.fill(0);
+        visitId = 0;
+      }
       const candidates = searchHnswLayer(
-        vectors,
+        pairDistance,
         nodes,
-        vectors[id]!,
+        id,
         candidateEntry,
         currentLevel,
         params.constructionEf,
-        metric,
+        visited,
+        ++visitId,
       );
       const maximumConnections = currentLevel === 0
         ? params.maxConnections * 2
         : params.maxConnections;
       const selected = selectHnswNeighbors(
-        vectors,
+        pairDistance,
         candidates,
         params.maxConnections,
-        metric,
       );
       nodes[id]!.neighbors[currentLevel] = selected;
       for (const neighbor of selected) {
@@ -1093,13 +1159,12 @@ function buildHnswPartitionGraph(
         if (links.length > maximumConnections) {
           const ranked = links.map((candidateId) => ({
             id: candidateId,
-            distance: vectorIndexDistance(vectors[neighbor]!, vectors[candidateId]!, metric),
+            distance: pairDistance(neighbor, candidateId),
           }));
           nodes[neighbor]!.neighbors[currentLevel] = selectHnswNeighbors(
-            vectors,
+            pairDistance,
             ranked,
             maximumConnections,
-            metric,
           );
         }
       }
