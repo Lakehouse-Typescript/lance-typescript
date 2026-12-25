@@ -105,6 +105,30 @@ for (const [name, mutate, failurePhases] of mutations) {
   });
 }
 
+test('compaction finishes reservation cleanup before reopening the dataset for a retry', async () => {
+  await withDataset(async (storage) => {
+    await appendLanceDataset(storage, table([4]));
+    const failure = failingStorage(storage, phases.manifest);
+    const events = [];
+    const adapter = {
+      ...failure.adapter,
+      async deleteIfExists(path) {
+        await failure.adapter.deleteIfExists(path);
+        if (phases.transaction(path)) events.push('cleaned');
+      },
+      list(...args) {
+        if (failure.matched()) events.push('reopened');
+        return failure.adapter.list(...args);
+      },
+    };
+    await assert.rejects(() => compactLanceDataset(adapter, { targetRowsPerFragment: 10 }), {
+      lanceCode: 'CONFLICT',
+    });
+    assert.ok(events.includes('reopened'));
+    assert.equal(events[0], 'cleaned');
+  });
+});
+
 test('compaction cleans up a failed rewrite while retaining the reserved version', async () => {
   for (const [phase, occurrence, expectedVersion] of [
     ['transaction', 1, 2n], ['manifest', 1, 2n], ['data', 1, 3n],

@@ -7629,14 +7629,12 @@ async function compactLanceDatasetWithRebase(
       const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
       options.signal?.throwIfAborted();
       reserveMayBePublished = true;
-      if (!await publishLanceManifest(storage, reserveVersion, naming, reserveBytes, options)) {
-        reserveMayBePublished = false;
-        return retryCompaction(current.version);
-      }
-      reserved = await LanceDataset.open(storage, { ...openOptions, version: reserveVersion });
+      reserveMayBePublished = await publishLanceManifest(storage, reserveVersion, naming, reserveBytes, options);
     } finally {
       if (!reserveMayBePublished) await discardUnreferencedLanceFiles(storage, [`_transactions/${reserveFile}`]);
     }
+    if (!reserveMayBePublished) return retryCompaction(current.version);
+    reserved = await LanceDataset.open(storage, { ...openOptions, version: reserveVersion });
   }
 
   const descriptorIterators = new Map<number, AsyncIterator<LanceScanValue>>(
@@ -7650,7 +7648,7 @@ async function compactLanceDatasetWithRebase(
   const artifacts: string[] = [];
   let transactionFile: string | undefined;
   let committed: boolean | undefined = false;
-  let retryRewrite = false;
+  const rewriteVersion = reserved.version + 1n;
   let descriptorCursor = 0n;
   const advanceBlobDescriptors = async (rows: bigint): Promise<void> => {
     while (descriptorCursor < rows) {
@@ -7829,7 +7827,6 @@ async function compactLanceDatasetWithRebase(
       });
     }
 
-    const rewriteVersion = reserved.version + 1n;
     const finalFragments = manifestFragmentsAfterRewrite(reserved.manifest.fragments, rewriteGroups);
     const indexSection = await readIndexSectionBytes(storage, reserved, options.signal);
     const rewrittenIndexes = await rebuildIndexesForRewrite(
@@ -7892,23 +7889,17 @@ async function compactLanceDatasetWithRebase(
     options.signal?.throwIfAborted();
     committed = undefined;
     committed = await publishLanceManifest(storage, rewriteVersion, naming, manifestBytes, options);
-    if (!committed) {
-      retryRewrite = true;
-      throw new LanceError('CONFLICT', 'Lance fragment rewrite conflicted with a concurrent commit');
-    }
-    return openPublishedLanceDataset(storage, openOptions, rewriteVersion);
-  } catch (error) {
+  } finally {
     if (committed === false) {
       await discardUnreferencedLanceFiles(storage, artifacts);
       if (transactionFile !== undefined) {
         await discardUnreferencedLanceFiles(storage, [`_transactions/${transactionFile}`]);
       }
     }
-    if (retryRewrite) return retryCompaction(reserved.version);
-    throw error;
-  } finally {
     await Promise.allSettled([...descriptorIterators.values()].map(async (iterator) => iterator.return?.()));
   }
+  if (!committed) return retryCompaction(reserved.version);
+  return openPublishedLanceDataset(storage, openOptions, rewriteVersion);
 }
 
 /** Assign stable row IDs to every physical row in an existing table. */
