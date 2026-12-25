@@ -29,6 +29,10 @@
       "types": "./dist/error-catalog.d.ts",
       "default": "./dist/error-catalog.js"
     },
+    "./file": {
+      "types": "./dist/file-api.d.ts",
+      "default": "./dist/file-api.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"

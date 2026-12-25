@@ -54,6 +54,13 @@ and enforce it while expanding the data. The reader also checks the returned
 byte count. An oversized result raises `UNSUPPORTED_FEATURE` and a result
 shorter than its declared length raises `CORRUPT_FILE`.
 
+## Inspect a single file
+
+Use `lance-typescript/file` for `openLanceFile`, `openLanceV1File`,
+`parseLanceFileFooter` and `LANCE_FOOTER_SIZE`. The same entry point exports
+the random-access input types and file writers. Use `lance-typescript` for
+dataset creation, opening and scans.
+
 ## Development
 
 ```sh
