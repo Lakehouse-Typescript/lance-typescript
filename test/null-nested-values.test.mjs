@@ -3,19 +3,18 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, List, Map_, Null, Schema, Struct, Table, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { writePrimitiveLanceFile } from '../dist/file/primitive-writer.js';
 
-const list = (type) => new List(new Field('item', type, true));
-const map = (type) => new Map_(new Field('entries', new Struct([
-  new Field('key', new Int32(), false), new Field('value', type, true),
-]), false));
+const list = (type) => arrow.list(type, true);
+const map = (type) => ({ kind: 'map', child: arrow.field('entries', arrow.struct([
+  arrow.field('key', 'int32', false), arrow.field('value', type, true),
+]), false), keysSorted: false });
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -26,17 +25,17 @@ test('round-trips Null leaves below Lists, Maps, and Structs in stable and plana
   const directory = await mkdtemp(join(tmpdir(), 'lance-null-nested-'));
   try {
     const cases = [
-      [list(new Null()), [[], [null, null], null, [null]]],
-      [list(list(new Null())), [[[null, null], null, []], null, []]],
-      [map(new Null()), [new Map([[1, null], [2, null]]), null, new Map()]],
-      [list(new Struct([new Field('none', new Null(), true), new Field('number', new Int32(), true)])),
+      [list('null'), [[], [null, null], null, [null]]],
+      [list(list('null')), [[[null, null], null, []], null, []]],
+      [map('null'), [new Map([[1, null], [2, null]]), null, new Map()]],
+      [list(arrow.struct([arrow.field('none', 'null', true), arrow.field('number', 'int32', true)])),
         [[{ none: null, number: 1 }, null, { none: null, number: null }], null, []]],
     ];
     for (const minor of [1, 2, 3]) for (const [index, [type, values]] of cases.entries()) {
-      if (minor === 1 && type instanceof Map_) continue;
+      if (minor === 1 && type.kind === 'map') continue;
       const storage = new NodeLanceStorage(join(directory, `${minor}-${index}`));
-      const vector = vectorFromArray(values, type);
-      const input = new Table(new Schema([new Field('value', type, true)]), { value: vector });
+      const vector = arrow.vectorFromArray(values, type);
+      const input = arrow.tableFromArrays({ value: vector }, arrow.schema([arrow.field('value', type, true)]));
       await createLanceDataset(storage, input, { fileVersion: { major: 2, minor } });
       const dataset = await LanceDataset.open(storage, { enableUnstableFileVersion23: true });
       const expected = Array.from(vector, plain);

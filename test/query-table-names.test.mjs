@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { createLanceDataset, LanceQueryEngine } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -11,10 +11,10 @@ test('resolves registered table names without regard to case in every query scop
   const directory = await mkdtemp(join(tmpdir(), 'lance-table-names-'));
   try {
     const docs = await createLanceDataset(new NodeLanceStorage(join(directory, 'docs')), tableFromArrays({
-      id: vectorFromArray([1, 2, 3], new Int32()),
+      id: vectorFromArray([1, 2, 3], 'int32'),
     }));
     const events = await createLanceDataset(new NodeLanceStorage(join(directory, 'events')), tableFromArrays({
-      doc_id: vectorFromArray([1, 3], new Int32()),
+      doc_id: vectorFromArray([1, 3], 'int32'),
     }));
     const engine = new LanceQueryEngine().registerTable('DoCs', docs).registerTable('EvEnTs', events);
     const cases = [

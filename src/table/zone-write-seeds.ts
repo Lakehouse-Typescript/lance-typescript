@@ -1,15 +1,7 @@
 import {
-  Field as ArrowField,
-  Schema as ArrowSchema,
-  Table as ArrowTable,
-  Uint32,
-  Uint64,
-  tableFromIPC,
-  tableToIPC,
-  vectorFromArray,
-  type DataType as ArrowDataType,
-  type Vector as ArrowVector,
-} from 'apache-arrow';
+  field as makeField, schema as makeSchema, schemaEquals, tableFromArrays, tableFromIPC, tableToIPC, vectorFromArray,
+  type DataType as ArrowDataType, type Vector as ArrowVector,
+} from 'arrow-typescript';
 import { LanceError } from '../errors.js';
 import type { LancePrimitiveValue } from '../file/primitive-reader.js';
 import { arrowFieldType, makeArrowPrimitiveVector } from './dataset.js';
@@ -189,25 +181,25 @@ function buildSeedFile(
     metadata.set('seed_null_bitmap', hexEncode(writeLanceRoaringDeletionVector(nullOffsets)));
   }
   const arrowFields = [
-    new ArrowField('min', valueType, true),
-    new ArrowField('max', valueType, true),
-    new ArrowField('null_count', new Uint32(), false),
-    new ArrowField('nan_count', new Uint32(), false),
-    ...(formatVersion === 1 ? [new ArrowField('negative_nan_count', new Uint32(), false)] : []),
-    new ArrowField('zone_length', new Uint64(), false),
+    makeField('min', valueType, true),
+    makeField('max', valueType, true),
+    makeField('null_count', 'uint32', false),
+    makeField('nan_count', 'uint32', false),
+    ...(formatVersion === 1 ? [makeField('negative_nan_count', 'uint32', false)] : []),
+    makeField('zone_length', 'uint64', false),
   ];
-  const arrowSchema = new ArrowSchema(arrowFields, metadata);
+  const arrowSchema = makeSchema(arrowFields, Object.fromEntries(metadata));
   const columns: Record<string, ArrowVector> = {
     min: makeArrowPrimitiveVector(mins, field.logicalType),
     max: makeArrowPrimitiveVector(maxs, field.logicalType),
-    null_count: vectorFromArray(nullCounts, new Uint32()),
-    nan_count: vectorFromArray(nanCounts, new Uint32()),
+    null_count: vectorFromArray(nullCounts, 'uint32'),
+    nan_count: vectorFromArray(nanCounts, 'uint32'),
   };
   if (formatVersion === 1) {
-    columns.negative_nan_count = vectorFromArray(negativeNanCounts, new Uint32());
+    columns.negative_nan_count = vectorFromArray(negativeNanCounts, 'uint32');
   }
-  columns.zone_length = vectorFromArray(zoneLengths, new Uint64());
-  const table = new ArrowTable(arrowSchema, columns);
+  columns.zone_length = vectorFromArray(zoneLengths, 'uint64');
+  const table = tableFromArrays(columns, arrowSchema);
   return tableToIPC(table, 'file');
 }
 
@@ -275,28 +267,8 @@ function seedSchemaVersion(metadata: ReadonlyMap<string, string>): 0 | 1 {
   throw new LanceError('UNSUPPORTED_FEATURE', `Unsupported zone write seed version ${version}`);
 }
 
-function readSeedValue(vector: ArrowVector, index: number, logicalType: string, label: string): LancePrimitiveValue {
+function readSeedValue(vector: ArrowVector, index: number, _logicalType: string, label: string): LancePrimitiveValue {
   if (!vector.isValid(index)) return null;
-  if (logicalType === 'date32:day' || logicalType === 'date64:ms' ||
-      logicalType.startsWith('timestamp:') || logicalType.startsWith('decimal:')) {
-    let offset = index;
-    for (const chunk of vector.data) {
-      if (offset >= chunk.length) {
-        offset -= chunk.length;
-        continue;
-      }
-      if (logicalType.startsWith('decimal:')) {
-        const words = chunk.values as Uint32Array;
-        let value = 0n;
-        for (let word = chunk.stride - 1; word >= 0; word -= 1) {
-          value = (value << 32n) | BigInt(words[offset * chunk.stride + word]!);
-        }
-        return BigInt.asIntN(chunk.stride * 32, value);
-      }
-      return (chunk.values as Int32Array | BigInt64Array)[offset]!;
-    }
-    throw new LanceError('CORRUPT_FILE', `Zone write seed ${label} is outside its array`);
-  }
   const value: unknown = vector.get(index);
   if (value === null || typeof value === 'boolean' || typeof value === 'number' ||
       typeof value === 'bigint' || typeof value === 'string' || value instanceof Uint8Array) {
@@ -331,7 +303,7 @@ export async function readLanceZoneWriteSeeds(
   } catch (error) {
     throw new LanceError('CORRUPT_FILE', `Zone write seed buffer for ${field.name} is invalid`, { cause: error });
   }
-  const seedVersion = seedSchemaVersion(table.schema.metadata ?? new Map());
+  const seedVersion = seedSchemaVersion(new Map(Object.entries(table.schema.metadata)));
   const expectedNames = seedVersion === 1
     ? ['min', 'max', 'null_count', 'nan_count', 'negative_nan_count', 'zone_length']
     : ['min', 'max', 'null_count', 'nan_count', 'zone_length'];
@@ -340,10 +312,10 @@ export async function readLanceZoneWriteSeeds(
     throw new LanceError('CORRUPT_FILE', `Zone write seed schema for ${field.name} is invalid`);
   }
   const expectedValueType = arrowFieldType(field, reader.schema.fields);
-  const typeNames = seedVersion === 1
-    ? [expectedValueType.toString(), expectedValueType.toString(), 'Uint32', 'Uint32', 'Uint32', 'Uint64']
-    : [expectedValueType.toString(), expectedValueType.toString(), 'Uint32', 'Uint32', 'Uint64'];
-  if (table.schema.fields.some((candidate, index) => candidate.type.toString() !== typeNames[index] ||
+  const expectedTypes = seedVersion === 1
+    ? [expectedValueType, expectedValueType, 'uint32', 'uint32', 'uint32', 'uint64']
+    : [expectedValueType, expectedValueType, 'uint32', 'uint32', 'uint64'];
+  if (table.schema.fields.some((candidate, index) => !schemaEquals(candidate.type, expectedTypes[index]) ||
       candidate.nullable !== (index < 2))) {
     throw new LanceError('CORRUPT_FILE', `Zone write seed field types for ${field.name} are invalid`);
   }
@@ -400,7 +372,7 @@ export async function readLanceZoneWriteSeeds(
   if (coveredRows !== reader.numRows || (reader.numRows > 0n && zones.length === 0)) {
     throw new LanceError('CORRUPT_FILE', `Zone write seed coverage for ${field.name} does not match its data file`);
   }
-  const nullBitmap = table.schema.metadata?.get('seed_null_bitmap');
+  const nullBitmap = table.schema.metadata.seed_null_bitmap;
   if (nullBitmap !== undefined) {
     const bitmapBytes = parseSeedNullBitmap(nullBitmap);
     if (bitmapBytes.byteLength === 0) {
@@ -450,7 +422,7 @@ export async function readLanceZoneWriteSeedNullBitmap(
   } catch (error) {
     throw new LanceError('CORRUPT_FILE', `Zone write seed buffer for ${field.name} is invalid`, { cause: error });
   }
-  const encoded = table.schema.metadata?.get('seed_null_bitmap');
+  const encoded = table.schema.metadata.seed_null_bitmap;
   if (encoded === undefined) return totalNullCount === 0n ? new Uint8Array(0) : undefined;
   const bitmapBytes = parseSeedNullBitmap(encoded);
   const bitmap = bitmapBytes.byteLength === 0

@@ -3,29 +3,28 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Binary, Bool, Field, FixedSizeList, Float32, Int32, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { appendLanceDataset, createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') return Array.from(value, plain);
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, plain(item)]));
 }
 
 function input(minor, values) {
-  const fields = [new Field('number', new Int32(), false), new Field('flag', new Bool(), false)];
+  const fields = [arrow.field('number', 'int32', false), arrow.field('flag', 'bool', false)];
   if (minor >= 2) {
-    fields.push(new Field('text', new Utf8(), false), new Field('bytes', new Binary(), false));
-    fields.push(new Field('nested', new Struct([new Field('score', new Float32(), false)]), false));
+    fields.push(arrow.field('text', 'utf8', false), arrow.field('bytes', 'binary', false));
+    fields.push(arrow.field('nested', arrow.struct([arrow.field('score', 'float32', false)]), false));
   }
   if (minor === 3) {
-    fields.push(new Field('tensor', new FixedSizeList(3, new Field('item', new Int32(), true)), false));
+    fields.push(arrow.field('tensor', arrow.fixedSizeList('int32', 3, true), false));
   }
-  const type = new Struct(fields);
-  const root = new Field('packed', type, true, new Map([['lance-encoding:packed', 'true']]));
-  return new Table(new Schema([root]), { packed: vectorFromArray(values, type) });
+  const type = arrow.struct(fields);
+  const root = arrow.field('packed', type, true, Object.fromEntries([['lance-encoding:packed', 'true']]));
+  return arrow.tableFromArrays({ packed: arrow.vectorFromArray(values, type) }, arrow.schema([root]));
 }
 
 function row(minor, n) {

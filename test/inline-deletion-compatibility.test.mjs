@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { appendLanceDataset, createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { writeLanceRoaringDeletionVector } from '../dist/table/deletion-vector.js';
@@ -13,7 +13,7 @@ import { formatLanceManifestPath } from '../dist/table/version-path.js';
 
 const inlineFlag = 1n << 19n;
 const treeFlag = 1n << 12n;
-const table = (values) => tableFromArrays({ id: vectorFromArray(values, new Int32()) });
+const table = (values) => tableFromArrays({ id: vectorFromArray(values, 'int32') });
 
 async function values(dataset) {
   const result = [];
@@ -43,7 +43,7 @@ test('reads inline Roaring deletions independently of the file type', async () =
       const opened = await LanceDataset.open(storage, { version });
       assert.equal(await opened.countRows(), 2n);
       assert.deepEqual(await values(opened), [1, 3]);
-      assert.deepEqual(Array.from(await opened.take([1, 0], [0]), (row) => row.toJSON().id), [3, 1]);
+      assert.deepEqual(Array.from(await opened.take([1, 0], [0]), (row) => row.id), [3, 1]);
     }
     const appended = await appendLanceDataset(storage, table([4]));
     assert.deepEqual(await values(appended), [1, 3, 4]);

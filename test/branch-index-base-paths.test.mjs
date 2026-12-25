@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
-import { Int32, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import {
   createLanceBitmapIndex, createLanceBloomFilterIndex, createLanceBranch, createLanceBTreeIndex,
   createLanceDataset, createLanceZoneMapIndex, LanceDataset,
@@ -20,7 +20,7 @@ test('builds scalar indexes from shared branch data and reads shared Bloom param
     const root = join(directory, 'table');
     const storage = new NodeLanceStorage(root);
     await createLanceDataset(storage, tableFromArrays({
-      id: vectorFromArray([1, 2, 3], new Int32()), label: vectorFromArray(['one', null, 'three'], new Utf8()),
+      id: vectorFromArray([1, 2, 3], 'int32'), label: vectorFromArray(['one', null, 'three'], 'utf8'),
     }));
     const options = { numberOfItems: 4, probability: 0.01 };
     await createLanceBloomFilterIndex(storage, 0, options);

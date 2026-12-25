@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { LanceFileReader } from '../dist/file/reader.js';
@@ -43,7 +43,7 @@ for (const version of ['2.0', '2.2', 'legacy']) {
     const directory = await mkdtemp(join(tmpdir(), 'lance-native-leaf-'));
     try {
       const storage = new NodeLanceStorage(join(directory, 'table'));
-      const base = await createLanceDataset(storage, tableFromArrays({ id: vectorFromArray([1], new Int32()) }));
+      const base = await createLanceDataset(storage, tableFromArrays({ id: vectorFromArray([1], 'int32') }));
       let contents;
       let legacySchema;
       if (version === 'legacy') {

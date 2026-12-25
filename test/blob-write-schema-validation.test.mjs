@@ -3,22 +3,22 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Binary, Field, LargeBinary, Schema, Struct, Table, Uint64, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const data = new Field('data', new LargeBinary(), true);
-const uri = new Field('uri', new Utf8(), true);
-const position = new Field('position', new Uint64(), true);
-const size = new Field('size', new Uint64(), true);
+const data = arrow.field('data', 'largeBinary', true);
+const uri = arrow.field('uri', 'utf8', true);
+const position = arrow.field('position', 'uint64', true);
+const size = arrow.field('size', 'uint64', true);
 
 function input(children, value, metadata = [], schemaMetadata = []) {
-  const field = new Field('image', new Struct(children), true, new Map([
+  const field = arrow.field('image', arrow.struct(children), true, Object.fromEntries(new Map([
     ['ARROW:extension:name', 'lance.blob.v2'], ...metadata,
-  ]));
-  return new Table(new Schema([field], new Map(schemaMetadata)), {
-    image: vectorFromArray([value], field.type),
-  });
+  ])));
+  return arrow.tableFromArrays({
+    image: arrow.vectorFromArray([value], field.type),
+  }, arrow.schema([field], Object.fromEntries(schemaMetadata)));
 }
 
 test('validates Blob schemas, size thresholds, and placement options before writing', async () => {
@@ -30,9 +30,9 @@ test('validates Blob schemas, size thresholds, and placement options before writ
     [input([data], value), {}, /minimal or complete Blob v2 schema/u],
     [input([data, uri, position], value), {}, /minimal or complete Blob v2 schema/u],
     [input([uri, data], value), {}, /invalid data child/u],
-    [input([new Field('data', new Binary(), true), uri], value), {}, /invalid data child/u],
-    [input([new Field('data', new LargeBinary(), false), uri], value), {}, /invalid data child/u],
-    [input([data, new Field('uri', new Utf8(), false)], value), {}, /invalid uri child/u],
+    [input([arrow.field('data', 'binary', true), uri], value), {}, /invalid data child/u],
+    [input([arrow.field('data', 'largeBinary', false), uri], value), {}, /invalid data child/u],
+    [input([data, arrow.field('uri', 'utf8', false)], { ...value, uri: 'data.bin' }), {}, /invalid uri child/u],
     [input([data, uri, size, position], value), {}, /invalid position child/u],
     [input([data, uri], value, [[inline, '-1']]), {}, /invalid size threshold/u],
     [input([data, uri], value, [[inline, '9007199254740992']]), {}, /size threshold is out of range/u],

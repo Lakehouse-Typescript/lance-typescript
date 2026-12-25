@@ -3,27 +3,27 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, LargeList, List, Map_, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
 function shape(layers) {
-  let type = new Int32();
+  let type = 'int32';
   let make = (seed) => seed;
   for (const layer of [...layers].reverse()) {
     const childType = type;
     const child = make;
     if (layer === 'struct') {
-      type = new Struct([new Field('tag', new Utf8(), true), new Field('child', childType, true)]);
+      type = arrow.struct([arrow.field('tag', 'utf8', true), arrow.field('child', childType, true)]);
       make = (seed, varied) => ({ tag: varied ? null : `tag-${seed}`, child: child(seed + 1, varied) });
     } else if (layer === 'map') {
-      type = new Map_(new Field('entries', new Struct([
-        new Field('key', new Utf8(), false), new Field('value', childType, true),
-      ]), false));
+      type = ({ kind: 'map', child: arrow.field('entries', arrow.struct([
+        arrow.field('key', 'utf8', false), arrow.field('value', childType, true),
+      ]), false), keysSorted: false });
       make = (seed, varied) => new Map([['a', child(seed + 1, varied)], ['b', varied ? null : child(seed + 2, false)]]);
     } else {
-      const ListType = layer === 'large' ? LargeList : List;
-      type = new ListType(new Field('item', childType, true));
+      const listKind = layer === 'large' ? 'largeList' : 'list';
+      type = ({ kind: listKind, child: arrow.field('item', childType, true) });
       make = (seed, varied) => [child(seed + 1, varied), varied ? null : child(seed + 2, false)];
     }
   }
@@ -32,7 +32,6 @@ function shape(layers) {
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -54,9 +53,9 @@ for (const minor of [2, 3]) {
     try {
       for (const [index, path] of paths.entries()) {
         const { type, make } = shape(path);
-        const vector = vectorFromArray([make(1, false), null, make(10, true)], type);
+        const vector = arrow.vectorFromArray([make(1, false), null, make(10, true)], type);
         const expected = Array.from(vector, plain);
-        const table = new Table(new Schema([new Field('value', type, true)]), { value: vector });
+        const table = arrow.tableFromArrays({ value: vector }, arrow.schema([arrow.field('value', type, true)]));
         const storage = new NodeLanceStorage(join(directory, String(index)));
         await createLanceDataset(storage, table, { fileVersion: { major: 2, minor } });
         const dataset = await LanceDataset.open(storage, { enableUnstableFileVersion23: minor === 3 });

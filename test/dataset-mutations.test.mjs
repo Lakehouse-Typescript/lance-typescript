@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, Schema, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   addLanceColumns,
   appendLanceDataset,
@@ -29,18 +29,18 @@ import {
 import { NodeLanceStorage } from '../dist/node.js';
 
 function table(ids, labels) {
-  return tableFromArrays({ id: vectorFromArray(ids, new Int32()), label: vectorFromArray(labels, new Utf8()) });
+  return arrow.tableFromArrays({ id: arrow.vectorFromArray(ids, 'int32'), label: arrow.vectorFromArray(labels, 'utf8') });
 }
 
 function column(name, values) {
-  return tableFromArrays({ [name]: vectorFromArray(values, new Int32()) });
+  return arrow.tableFromArrays({ [name]: arrow.vectorFromArray(values, 'int32') });
 }
 
 async function readRows(dataset) {
   const ids = dataset.schema.filter((field) => field.parentId === -1).map((field) => field.id);
   const rows = [];
   for await (const batch of dataset.scanBatches(ids, { batchSize: 2 })) {
-    for (const row of batch) rows.push(row.toJSON());
+    for (const row of batch) rows.push(row);
   }
   return rows;
 }
@@ -102,7 +102,7 @@ test('backfills, replaces, and projects columns while preserving metadata', asyn
   await withStorage(async (storage) => {
     const original = await createLanceDataset(storage, table([1, 2], ['a', 'b']), { enableStableRowIds: true });
     await appendLanceDataset(storage, table([3], ['c']));
-    const added = await addLanceColumns(storage, new Schema([new Field('rank', new Int32(), true)]), {
+    const added = await addLanceColumns(storage, arrow.schema([arrow.field('rank', 'int32', true)]), {
       backfills: [{ fragmentId: 0n, rows: column('rank', [10, 20]) }],
     });
     assert.deepEqual(await readRows(added), [
@@ -133,7 +133,7 @@ test('backfills, replaces, and projects columns while preserving metadata', asyn
 test('materializes a previously absent nullable column during replacement', async () => {
   await withStorage(async (storage) => {
     await createLanceDataset(storage, table([1, 2], ['a', 'b']));
-    const added = await addLanceColumns(storage, new Schema([new Field('rank', new Int32(), true)]));
+    const added = await addLanceColumns(storage, arrow.schema([arrow.field('rank', 'int32', true)]));
     assert.deepEqual((await readRows(added)).map((row) => row.rank), [null, null]);
     const replaced = await replaceLanceColumns(storage, [{ fragmentId: 0n, rows: column('rank', [10, 20]) }]);
     assert.equal(replaced.manifest.fragments[0].files.length, 2);

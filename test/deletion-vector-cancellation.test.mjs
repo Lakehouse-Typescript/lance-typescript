@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, Table, Uint32, tableFromArrays, tableToIPC, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, tableToIPC, vectorFromArray } from 'arrow-typescript';
 import { createLanceDataset, deleteLanceRows, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { writeLanceRoaringDeletionVector } from '../dist/table/deletion-vector.js';
@@ -13,7 +13,7 @@ test('honors cancellation for empty, inline, and stored deletion vectors', async
   try {
     const storage = new NodeLanceStorage(directory);
     const original = await createLanceDataset(storage, tableFromArrays({
-      id: vectorFromArray([1, 2, 3], new Int32()),
+      id: vectorFromArray([1, 2, 3], 'int32'),
     }));
     const fragment = original.manifest.fragments[0];
     const inline = LanceDataset.createWriterView(original, {
@@ -25,7 +25,7 @@ test('honors cancellation for empty, inline, and stored deletion vectors', async
     });
     const arrowPath = '_deletions/arrow.arrow';
     assert.equal(await storage.writeIfAbsent(arrowPath,
-      tableToIPC(new Table({ offset: vectorFromArray([1], new Uint32()) }), 'file')), true);
+      tableToIPC(tableFromArrays({ offset: vectorFromArray([1], 'uint32') }), 'file')), true);
     const arrow = LanceDataset.createWriterView(original, {
       ...original.manifest,
       fragments: [{ ...fragment, deletionFile: {

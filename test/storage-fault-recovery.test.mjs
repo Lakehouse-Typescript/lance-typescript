@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
-import { Field, FixedSizeList, Float32, Int32, Schema, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   addLanceColumns, appendLanceDataset, compactLanceDataset, createLanceBitmapIndex,
   createLanceBloomFilterIndex, createLanceBTreeIndex, createLanceDataset, createLanceFtsIndex,
@@ -11,7 +11,7 @@ import {
 } from '../dist/index.js';
 import { asRandomAccessFile } from '../dist/io/random-access-file.js';
 
-const table = (values, name = 'id') => tableFromArrays({ [name]: vectorFromArray(values, new Int32()) });
+const table = (values, name = 'id') => arrow.tableFromArrays({ [name]: arrow.vectorFromArray(values, 'int32') });
 
 function memory(initial = new Map(), failAt = -1, streamed = true) {
   const files = new Map(initial);
@@ -105,7 +105,7 @@ const mutations = [
   ['append', (s) => appendLanceDataset(s, table([6]))],
   ['delete', (s) => deleteLanceRows(s, [{ fragmentId: 0n, rowOffsets: [1] }])],
   ['update', (s) => updateLanceRows(s, [{ fragmentId: 0n, rowOffsets: [1], rows: table([9]) }])],
-  ['add columns', (s) => addLanceColumns(s, new Schema([new Field('rank', new Int32(), true)]),
+  ['add columns', (s) => addLanceColumns(s, arrow.schema([arrow.field('rank', 'int32', true)]),
     { backfills: [{ fragmentId: 0n, rows: table([10, 20, 30], 'rank') }] })],
   ['replace columns', (s) => replaceLanceColumns(s, [{ fragmentId: 0n, rows: table([4, 5, 6]) }])],
   ['project schema', (s) => projectLanceSchema(s, { renames: [{ fieldId: 0, name: 'key' }] })],
@@ -149,11 +149,11 @@ for (const [name, mutate] of mutations) {
 }
 
 test('acknowledges a published index and retains its files when the response is lost', async () => {
-  const data = tableFromArrays({
-    id: vectorFromArray([1, 2, 3, 4], new Int32()),
-    text: vectorFromArray(['red apple', 'green pear', 'red pear', null], new Utf8()),
-    vector: vectorFromArray([[1, 2], [2, 3], [3, 4], [4, 5]],
-      new FixedSizeList(2, new Field('item', new Float32(), true))),
+  const data = arrow.tableFromArrays({
+    id: arrow.vectorFromArray([1, 2, 3, 4], 'int32'),
+    text: arrow.vectorFromArray(['red apple', 'green pear', 'red pear', null], 'utf8'),
+    vector: arrow.vectorFromArray([[1, 2], [2, 3], [3, 4], [4, 5]],
+      arrow.fixedSizeList('float32', 2, true)),
   });
   const indexes = [
     ['BTree', (s) => createLanceBTreeIndex(s, 0)],

@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { createLanceDataset, LanceDataset, LanceDirectoryCatalogV2 } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -16,7 +16,7 @@ async function withCatalog(run) {
     const storage = new NodeLanceStorage(root);
     const tableStorage = new NodeLanceStorage(join(root, location));
     await createLanceDataset(tableStorage, tableFromArrays({
-      id: vectorFromArray([1, 2], new Int32()),
+      id: vectorFromArray([1, 2], 'int32'),
     }));
     const catalog = new LanceDirectoryCatalogV2(storage, options);
     await catalog.createNamespace({ id: ['team'] });

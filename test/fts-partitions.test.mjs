@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { createLanceDataset, createLanceFtsIndex } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { readLanceFtsIndex } from '../dist/table/fts-index-search.js';
@@ -16,8 +16,8 @@ for (const baseTokenizer of ['simple', 'code']) {
       const storage = new NodeLanceStorage(join(directory, 'table'));
       const texts = ['red apple red', 'green apple', null, '', 'red pear', 'apple tree', 'red apple'];
       const dataset = await createLanceDataset(storage, tableFromArrays({
-        id: vectorFromArray(texts.map((_, index) => index), new Int32()),
-        text: vectorFromArray(texts, new Utf8()),
+        id: vectorFromArray(texts.map((_, index) => index), 'int32'),
+        text: vectorFromArray(texts, 'utf8'),
       }));
       const indexed = await createLanceFtsIndex(storage, 1, {
         targetPartitionBytes: 600, withPosition: true,

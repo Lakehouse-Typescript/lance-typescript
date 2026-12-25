@@ -1,16 +1,8 @@
 import {
-  Field as ArrowField,
-  List,
-  RecordBatch,
-  Schema as ArrowSchema,
-  Struct,
-  Table,
-  Utf8,
-  makeData,
-  vectorFromArray,
-  type DataType as ArrowDataType,
+  field as makeField, schema as makeSchema, RecordBatch, Table, vectorFromArray,
+  type Schema as ArrowSchema, type DataType as ArrowDataType,
   type Vector as ArrowVector,
-} from 'apache-arrow';
+} from 'arrow-typescript';
 import { LanceError } from '../errors.js';
 import type { LanceWritableStorage } from '../io/storage.js';
 import {
@@ -277,17 +269,17 @@ function parseProperties(metadata: string | undefined): Readonly<Record<string, 
 }
 
 function manifestArrowSchema(): ArrowSchema {
-  return new ArrowSchema([
-    new ArrowField(
+  return makeSchema([
+    makeField(
       'object_id',
-      new Utf8(),
+      'utf8',
       false,
-      new Map([[MANIFEST_PRIMARY_KEY_POSITION, '0']]),
+      { [MANIFEST_PRIMARY_KEY_POSITION]: '0' },
     ),
-    new ArrowField('object_type', new Utf8(), false),
-    new ArrowField('location', new Utf8(), true),
-    new ArrowField('metadata', new Utf8(), true),
-    new ArrowField('base_objects', new List(new ArrowField('object_id', new Utf8(), true)), true),
+    makeField('object_type', 'utf8', false),
+    makeField('location', 'utf8', true),
+    makeField('metadata', 'utf8', true),
+    makeField('base_objects', { kind: 'list', child: makeField('object_id', 'utf8', true) }, true),
   ]);
 }
 
@@ -312,14 +304,14 @@ function manifestArrowSchemaFor(dataset?: LanceDataset): ArrowSchema {
       throw new LanceError('CORRUPT_FILE', `Directory Catalog manifest is missing the ${name} column`);
     }
   }
-  return new ArrowSchema(
-    roots.map((field) => new ArrowField(
+  return makeSchema(
+    roots.map((field) => makeField(
       field.name,
       arrowFieldType(field, fields),
       field.nullable,
-      arrowFieldMetadata(field),
+      Object.fromEntries(arrowFieldMetadata(field)),
     )),
-    manifestSchemaMetadata(dataset.manifest),
+    Object.fromEntries(manifestSchemaMetadata(dataset.manifest)),
   );
 }
 
@@ -383,18 +375,13 @@ function tableFromColumns(
 ): Table {
   const children = schema.fields.map((field) => {
     const vector = columns[field.name];
-    const data = vector?.data[0];
+    const data = vector;
     if (data === undefined) {
       throw new LanceError('CORRUPT_FILE', `Directory Catalog cannot build column ${field.name}`);
     }
     return data;
   });
-  return new Table(schema, new RecordBatch(schema, makeData({
-    type: new Struct(schema.fields),
-    length,
-    nullCount: 0,
-    children,
-  })));
+  return new Table(schema, [new RecordBatch(schema, children, length)]);
 }
 
 function stringColumn(dataset: LanceDataset, name: string): Promise<readonly unknown[]> {

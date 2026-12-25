@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Float32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, createLanceIvfPqIndex } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { LanceVectorTopK, readLanceIvfFlatCandidates } from '../dist/table/vector-index-search.js';
@@ -62,12 +62,12 @@ test('PQ cutoff search preserves exact candidate distances and ordering', async 
   }
   const directory = await mkdtemp(join(tmpdir(), 'lance-pq-cutoff-'));
   try {
-    const type = new FixedSizeList(4, new Field('item', new Float32(), false));
+    const type = arrow.fixedSizeList('float32', 4, false);
     const vectors = Array.from({ length: 1024 }, (_, index) => [
       Math.sin(index * 0.13) + 2, Math.cos(index * 0.37) + 2,
       Math.sin(index * 0.71) + 2, Math.cos(index * 0.23) + 2,
     ]);
-    const table = tableFromArrays({ vector: vectorFromArray(vectors, type) });
+    const table = arrow.tableFromArrays({ vector: arrow.vectorFromArray(vectors, type) });
     for (const metric of ['l2', 'cosine']) {
       const storage = new NodeLanceStorage(join(directory, metric));
       await createLanceDataset(storage, table);

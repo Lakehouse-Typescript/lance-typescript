@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int64, Uint64, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { createLanceDataset, LanceQueryEngine } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -13,11 +13,11 @@ test('preserves exact signed and unsigned SQL arithmetic at integer boundaries',
     const high = 1n << 63n;
     const max = (1n << 64n) - 1n;
     const dataset = await createLanceDataset(new NodeLanceStorage(join(directory, 'table')), tableFromArrays({
-      u: vectorFromArray([0n, 1n, high, max, null], new Uint64()),
-      s: vectorFromArray([0n, -1n, high - 1n, -high, null], new Int64()),
+      u: vectorFromArray([0n, 1n, high, max, null], 'uint64'),
+      s: vectorFromArray([0n, -1n, high - 1n, -high, null], 'int64'),
     }));
     const engine = new LanceQueryEngine().registerTable('numbers', dataset);
-    const rows = async (sql) => Array.from(await engine.query(sql), (row) => row.toJSON());
+    const rows = async (sql) => Array.from(await engine.query(sql));
     assert.deepEqual(await rows('SELECT +u AS u, u + 0 AS same, u % 3 AS remainder FROM numbers ORDER BY u'), [
       { u: 0n, same: 0n, remainder: 0n }, { u: 1n, same: 1n, remainder: 1n },
       { u: high, same: high, remainder: high % 3n }, { u: max, same: max, remainder: max % 3n },

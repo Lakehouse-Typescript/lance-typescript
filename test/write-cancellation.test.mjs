@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, Schema, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   addLanceColumns, appendLanceDataset, compactLanceDataset, createLanceBTreeIndex, createLanceDataset,
   createLanceZoneMapIndex, deleteLanceRows, LanceDataset, migrateLanceStableRowIds, projectLanceSchema,
@@ -13,14 +13,14 @@ import {
 import { NodeLanceStorage } from '../dist/node.js';
 import { formatLanceManifestPath } from '../dist/table/version-path.js';
 
-const table = (values) => tableFromArrays({ id: vectorFromArray(values, new Int32()) });
+const table = (values) => arrow.tableFromArrays({ id: arrow.vectorFromArray(values, 'int32') });
 const operations = [
   ['delete', (storage, options) => deleteLanceRows(storage, [{ fragmentId: 0n, rowOffsets: [1] }], options)],
   ['update', (storage, options) => updateLanceRows(storage, [{ fragmentId: 0n, rowOffsets: [1], rows: table([9]) }], options)],
   ['metadata', (storage, options) => updateLanceDatasetMetadata(storage, {
     config: { updates: new Map([['owner', 'analytics']]) },
   }, options)],
-  ['columns', (storage, options) => addLanceColumns(storage, new Schema([new Field('extra', new Int32(), true)]), options)],
+  ['columns', (storage, options) => addLanceColumns(storage, arrow.schema([arrow.field('extra', 'int32', true)]), options)],
   ['index', (storage, options) => createLanceBTreeIndex(storage, 0, options)],
   ['zone index', (storage, options) => createLanceZoneMapIndex(storage, 0, options)],
   ['append', (storage, options) => appendLanceDataset(storage, table([4]), options)],

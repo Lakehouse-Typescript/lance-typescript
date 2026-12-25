@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Float64, Int32, Schema, Table, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   createLanceDataset, createLanceIvfFlatIndex, createLanceIvfHnswFlatIndex, createLanceIvfHnswPqIndex,
   createLanceIvfHnswSqIndex, createLanceIvfPqIndex, createLanceIvfRqIndex, createLanceIvfSqIndex,
@@ -40,15 +40,15 @@ for (const [name, createIndex, settings] of [
       const values = [1e308, 1e-300, 1e200, 1e-200].flatMap((scale) =>
         directions.map((direction) => direction.map((value) => value * scale)));
       values.push([0, 0]);
-      const type = new FixedSizeList(2, new Field('item', new Float64(), true));
-      const table = new Table(new Schema([new Field('id', new Int32(), false), new Field('vector', type, true)]), {
-        id: vectorFromArray(values.map((_, index) => index), new Int32()), vector: vectorFromArray(values, type),
-      });
+      const type = arrow.fixedSizeList('float64', 2, true);
+      const table = arrow.tableFromArrays({
+        id: arrow.vectorFromArray(values.map((_, index) => index), 'int32'), vector: arrow.vectorFromArray(values, type),
+      }, arrow.schema([arrow.field('id', 'int32', false), arrow.field('vector', type, true)]));
       const exact = await createLanceDataset(storage, table);
       const indexed = await createIndex(storage, 1, {
         metric: 'cosine', numPartitions: 1, maxIterations: 3, sampleRate: 32, ...settings,
       });
-      const read = (batch) => Array.from(batch, (row) => [row.toJSON().id, row.toJSON()._distance]);
+      const read = (batch) => Array.from(batch, (row) => [row.id, row._distance]);
       const options = { metric: 'cosine', k: values.length, ef: values.length, nprobes: 1, fieldIds: [0] };
       for (const query of [[1e308, 0], [1e-300, 0]]) {
         const expected = read(await exact.searchVector(1, query, options));

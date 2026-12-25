@@ -3,48 +3,34 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import {
-  Bool, DateDay, Decimal, Field, Float64, Int32, Schema, Table, TimestampMicrosecond, Utf8,
-  makeData, makeVector, vectorFromArray,
-} from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceQueryEngine } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const decimalWords = (value, width) => {
-  let bits = BigInt.asUintN(width, value);
-  return Uint32Array.from({ length: width / 32 }, () => {
-    const word = Number(bits & 0xffff_ffffn);
-    bits >>= 32n;
-    return word;
-  });
-};
 
 for (const width of [128, 256]) {
   test(`compares and returns exact grouped Decimal${width} and temporal values`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-having-types-'));
     try {
-      const decimal = new Decimal(2, 10, width);
-      const day = new DateDay();
-      const stamp = new TimestampMicrosecond('UTC');
+      const decimal = arrow.decimal(10, 2, width);
+      const day = 'date32';
+      const stamp = arrow.timestamp('us', 'UTC');
       const fields = [
-        ['id', new Int32(), false], ['match_id', new Int32(), false], ['amount', decimal, true],
-        ['day', day, true], ['stamp', stamp, true], ['label', new Utf8(), true],
-        ['fraction', new Float64(), true], ['flag', new Bool(), true],
+        ['id', 'int32', false], ['match_id', 'int32', false], ['amount', decimal, true],
+        ['day', day, true], ['stamp', stamp, true], ['label', 'utf8', true],
+        ['fraction', 'float64', true], ['flag', 'bool', true],
       ];
-      const temporal = (type, data) => makeVector(makeData({
-        type, data, length: 4, nullCount: 1, nullBitmap: Uint8Array.of(0b0111),
-      }));
-      const table = new Table(new Schema(fields.map(([name, type, nullable]) => new Field(name, type, nullable))), {
-        id: vectorFromArray([1, 2, 3, 4], new Int32()),
-        match_id: vectorFromArray([1, 2, 99, 4], new Int32()),
-        amount: vectorFromArray([-125n, 0n, 125n, null].map((value) =>
-          value === null ? null : decimalWords(value, width)), decimal),
+      const temporal = (type, data) => arrow.vectorFromBuffers(type, { data, length: 4, nullCount: 1, nullBitmap: Uint8Array.of(0b0111) });
+      const table = arrow.tableFromArrays({
+        id: arrow.vectorFromArray([1, 2, 3, 4], 'int32'),
+        match_id: arrow.vectorFromArray([1, 2, 99, 4], 'int32'),
+        amount: arrow.vectorFromArray([-125n, 0n, 125n, null], decimal),
         day: temporal(day, Int32Array.of(-1, 0, 2, 0)),
         stamp: temporal(stamp, BigInt64Array.of(9007199254740991n, 9007199254740992n, 9007199254740993n, 0n)),
-        label: vectorFromArray(['a', 'b', 'c', null], new Utf8()),
-        fraction: vectorFromArray([0.5, 1.25, NaN, null], new Float64()),
-        flag: vectorFromArray([true, false, true, null], new Bool()),
-      });
+        label: arrow.vectorFromArray(['a', 'b', 'c', null], 'utf8'),
+        fraction: arrow.vectorFromArray([0.5, 1.25, NaN, null], 'float64'),
+        flag: arrow.vectorFromArray([true, false, true, null], 'bool'),
+      }, arrow.schema(fields.map(([name, type, nullable]) => arrow.field(name, type, nullable))));
       const dataset = await createLanceDataset(new NodeLanceStorage(directory), table);
       const engine = new LanceQueryEngine({ batchSize: 2 }).registerTable('samples', dataset);
       const ids = async (condition) => Array.from(await engine.query(`
@@ -74,28 +60,20 @@ for (const width of [128, 256]) {
       assert.deepEqual(await count('MIN(day) < -1'), []);
       assert.deepEqual(await count('COUNT(*) > 2.5'), [4n]);
 
-      const raw = (vector, decimalValues = false) => Array.from({ length: vector.length }, (_, index) => {
-        if (!vector.isValid(index)) return null;
-        if (!decimalValues) return vector.toArray()[index];
-        const words = vector.get(index);
-        let bits = 0n;
-        for (let word = words.length - 1; word >= 0; word -= 1) bits = (bits << 32n) | BigInt(words[word]);
-        return BigInt.asIntN(words.length * 32, bits);
-      });
       const grouped = await engine.query('SELECT amount, stamp, COUNT(*) AS n FROM samples GROUP BY amount, stamp ORDER BY amount NULLS LAST');
-      assert.deepEqual(raw(grouped.getChild('amount'), true), [-125n, 0n, 125n, null]);
-      assert.deepEqual(raw(grouped.getChild('stamp')), [9007199254740991n, 9007199254740992n, 9007199254740993n, null]);
+      assert.deepEqual(Array.from(grouped.getChild('amount')), [-125n, 0n, 125n, null]);
+      assert.deepEqual(Array.from(grouped.getChild('stamp')), [9007199254740991n, 9007199254740992n, 9007199254740993n, null]);
       const extremes = await engine.query('SELECT MIN(amount) AS lo, MAX(amount) AS hi, MIN(stamp) AS first, MAX(stamp) AS last, MIN(day) AS day FROM samples');
-      assert.deepEqual(raw(extremes.getChild('lo'), true), [-125n]);
-      assert.deepEqual(raw(extremes.getChild('hi'), true), [125n]);
-      assert.deepEqual(raw(extremes.getChild('first')), [9007199254740991n]);
-      assert.deepEqual(raw(extremes.getChild('last')), [9007199254740993n]);
-      assert.equal(extremes.getChild('day').get(0), -86400000);
+      assert.deepEqual(Array.from(extremes.getChild('lo')), [-125n]);
+      assert.deepEqual(Array.from(extremes.getChild('hi')), [125n]);
+      assert.deepEqual(Array.from(extremes.getChild('first')), [9007199254740991n]);
+      assert.deepEqual(Array.from(extremes.getChild('last')), [9007199254740993n]);
+      assert.equal(extremes.getChild('day').get(0), -1);
       const joined = await engine.query(`SELECT l.id, r.amount, r.stamp, r.day FROM samples l
         LEFT JOIN samples r ON l.id = r.match_id ORDER BY l.id`);
-      assert.deepEqual(raw(joined.getChild('amount'), true), [-125n, 0n, null, null]);
-      assert.deepEqual(raw(joined.getChild('stamp')), [9007199254740991n, 9007199254740992n, null, null]);
-      assert.deepEqual(Array.from({ length: 4 }, (_, index) => joined.getChild('day').get(index)), [-86400000, 0, null, null]);
+      assert.deepEqual(Array.from(joined.getChild('amount')), [-125n, 0n, null, null]);
+      assert.deepEqual(Array.from(joined.getChild('stamp')), [9007199254740991n, 9007199254740992n, null, null]);
+      assert.deepEqual(Array.from({ length: 4 }, (_, index) => joined.getChild('day').get(index)), [-1, 0, null, null]);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

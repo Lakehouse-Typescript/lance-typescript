@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Float64, Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import {
   createLanceBitmapIndex, createLanceBloomFilterIndex, createLanceBTreeIndex,
   createLanceDataset, createLanceZoneMapIndex, LanceDataset,
@@ -42,8 +42,8 @@ test('falls back to a table scan when scalar index files are inconsistent', asyn
   try {
     const storage = new NodeLanceStorage(directory);
     await createLanceDataset(storage, tableFromArrays({
-      value: vectorFromArray([1, 2, null, 4], new Int32()),
-      id: vectorFromArray([11, 12, 13, 14], new Int32()),
+      value: vectorFromArray([1, 2, null, 4], 'int32'),
+      id: vectorFromArray([11, 12, 13, 14], 'int32'),
     }));
     const set = (name, values) => (schema, columns) => {
       const index = schema.fields.findIndex((field) => field.name === name);
@@ -104,7 +104,7 @@ test('keeps uncovered and legacy NaN zones in candidate scans', async () => {
   try {
     const storage = new NodeLanceStorage(directory);
     await createLanceDataset(storage, tableFromArrays({
-      value: vectorFromArray([0, 1, 2, 3, 4, 5], new Float64()),
+      value: vectorFromArray([0, 1, 2, 3, 4, 5], 'float64'),
     }));
     const indexed = await createLanceZoneMapIndex(storage, 0, { rowsPerZone: 2, storeNullBitmap: false });
     const index = indexed.indices.at(-1);

@@ -1272,19 +1272,19 @@ const dataset = await LanceDataset.open(storage, {
 Create a table with a fixed-size floating-point vector column as follows.
 
 ```ts
-import { Field, FixedSizeList, Float32, Int32, Schema, Table, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset } from 'lance-typescript';
 import { NodeLanceStorage } from 'lance-typescript/node';
 
-const embeddingType = new FixedSizeList(3, new Field('item', new Float32(), false));
-const schema = new Schema([
-  new Field('id', new Int32(), false),
-  new Field('embedding', embeddingType, true),
+const embeddingType = arrow.fixedSizeList('float32', 3, false);
+const schema = arrow.schema([
+  arrow.field('id', 'int32', false),
+  arrow.field('embedding', embeddingType, true),
 ]);
-const table = new Table(schema, {
-  id: vectorFromArray([1, 2], new Int32()),
-  embedding: vectorFromArray([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]], embeddingType),
-});
+const table = arrow.tableFromArrays({
+  id: arrow.vectorFromArray([1, 2], 'int32'),
+  embedding: arrow.vectorFromArray([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]], embeddingType),
+}, schema);
 const dataset = await createLanceDataset(new NodeLanceStorage('./my-table'), table, {
   fileVersion: { major: 2, minor: 2 },
 });
@@ -1296,7 +1296,7 @@ elements are non-nullable.
 
 `createLanceDataset` writes an Arrow table as a version 1 Lance dataset and
 returns an opened `LanceDataset`. The current table writer accepts primitive
-columns, including Arrow `Utf8View` and `BinaryView` arrays for string and binary
+columns, including Arrow `utf8` and `binary` arrays for string and binary
 fields, nested primitive lists, Lists of recursive Struct items with primitive
 leaves, fixed-size lists with fixed-width primitive or Arrow `Null` items, plus root Struct
 fields with nested Structs, primitive leaves, and
@@ -1353,7 +1353,7 @@ and serialized page metadata are smaller than the plain MiniBlock candidate.
 Primitive dictionary-encoded Arrow fields are written using their value type.
 
 ```ts
-import { tableFromArrays } from 'apache-arrow';
+import { tableFromArrays } from 'arrow-typescript';
 import { createLanceDataset } from 'lance-typescript';
 import { NodeLanceStorage } from 'lance-typescript/node';
 
@@ -1490,7 +1490,7 @@ the supplied order. Compatible appends, non-overlapping deletes, and index
 creation commits can be rebased when the selected fragments retain their data.
 
 ```ts
-import { tableFromArrays } from 'apache-arrow';
+import { tableFromArrays } from 'arrow-typescript';
 import { updateLanceRows } from 'lance-typescript';
 import { NodeLanceStorage } from 'lance-typescript/node';
 
@@ -1604,7 +1604,7 @@ Schema metadata from the added Arrow schema is merged into the existing schema
 metadata, with the added values taking precedence for matching keys.
 
 ```ts
-import { tableFromArrays } from 'apache-arrow';
+import { tableFromArrays } from 'arrow-typescript';
 import { addLanceColumns } from 'lance-typescript';
 import { NodeLanceStorage } from 'lance-typescript/node';
 
@@ -1643,7 +1643,7 @@ For a table with data overlays, include
 `enableUnstableDataOverlayFiles: true` in the replacement options.
 
 ```ts
-import { tableFromArrays } from 'apache-arrow';
+import { tableFromArrays } from 'arrow-typescript';
 import { replaceLanceColumns } from 'lance-typescript';
 import { NodeLanceStorage } from 'lance-typescript/node';
 
@@ -1921,7 +1921,7 @@ console.log(await dataset.countRows(), await updated.countRows());
 
 ~~~ts
 import { LanceRestCatalog } from 'lance-typescript';
-import { Field, FixedSizeList, Float32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { fixedSizeList, tableFromArrays, vectorFromArray } from 'arrow-typescript';
 
 const authToken = process.env.LANCE_CATALOG_TOKEN;
 const catalog = new LanceRestCatalog('https://catalog.example.com', {
@@ -1929,7 +1929,7 @@ const catalog = new LanceRestCatalog('https://catalog.example.com', {
   context: { 'header.X-Trace-Id': 'batch-42' },
 });
 
-const vectorType = new FixedSizeList(3, new Field('item', new Float32(), true));
+const vectorType = fixedSizeList('float32', 3);
 const eventRows = (id: number, title: string, embedding: readonly number[]) => tableFromArrays({
   event_id: [id],
   title: [title],

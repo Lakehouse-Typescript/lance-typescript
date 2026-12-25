@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Int32, List, Map_, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset, LanceFileReader } from '../dist/index.js';
 import { writeLanceFile } from '../dist/file/writer.js';
 import { NodeLanceStorage } from '../dist/node.js';
@@ -27,7 +27,6 @@ function validity(positions) {
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -39,15 +38,14 @@ test('scans and takes sparse Lists of Structs with structural FixedSizeLists', a
   try {
     const root = join(directory, 'table');
     const storage = new NodeLanceStorage(root);
-    const tensor = new FixedSizeList(2, new Field('item', new Int32(), true));
-    const item = new Struct([new Field('tensor', tensor, true)]);
-    const type = new List(new Field('item', item, true));
+    const tensor = arrow.fixedSizeList('int32', 2, true);
+    const item = arrow.struct([arrow.field('tensor', tensor, true)]);
+    const type = arrow.list(item, true);
     const input = [[{ tensor: [10, null] }, null, { tensor: null }, { tensor: [20, 30] }], null, [],
       [{ tensor: [40, 50] }]];
-    const vector = vectorFromArray(input, type);
+    const vector = arrow.vectorFromArray(input, type);
     const expected = Array.from(vector, plain);
-    const initial = await createLanceDataset(storage, new Table(new Schema([new Field('root', type, true)]),
-      { root: vector }), { fileVersion: { major: 2, minor: 3 } });
+    const initial = await createLanceDataset(storage, arrow.tableFromArrays({ root: vector }, arrow.schema([arrow.field('root', type, true)])), { fileVersion: { major: 2, minor: 3 } });
     const path = initial.manifest.fragments[0].files[0].path;
     const reader = await LanceFileReader.open(await storage.open(`data/${path}`), { enableUnstableFileVersion23: true });
     const schema = reader.schema;
@@ -79,26 +77,26 @@ test('scans and takes sparse Lists of Structs with structural FixedSizeLists', a
 
 test('round-trips FixedSizeLists in Maps and Lists of Maps', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-map-tensors-'));
-  const field = (name, type, nullable = true) => new Field(name, type, nullable);
-  const tensor = new FixedSizeList(2, field('item', new Int32()));
-  const list = (type) => new List(field('item', type));
-  const map = (type) => new Map_(field('entries', new Struct([
-    field('key', new Utf8(), false), field('value', type),
-  ]), false));
+  const field = (name, type, nullable = true) => arrow.field(name, type, nullable);
+  const tensor = ({ kind: 'fixedSizeList', size: 2, child: field('item', 'int32') });
+  const list = (type) => ({ kind: 'list', child: field('item', type) });
+  const map = (type) => ({ kind: 'map', child: field('entries', arrow.struct([
+    field('key', 'utf8', false), field('value', type),
+  ]), false), keysSorted: false });
   const cases = [
     [map(tensor), [new Map([['a', [1, null]], ['b', null]]), null, new Map()]],
     [list(map(tensor)), [[new Map([['a', [1, null]]]), null], null, []]],
     [map(list(tensor)), [new Map([['a', [[1, null], null]]]), null, new Map()]],
     [list(map(list(tensor))), [[new Map([['a', [[1, null], null]]])], null, []]],
-    [map(new Struct([field('tensor', tensor)])),
+    [map(arrow.struct([field('tensor', tensor)])),
       [new Map([['a', { tensor: [1, null] }], ['b', null]]), null, new Map()]],
   ];
   try {
     for (const [index, [type, rows]] of cases.entries()) {
-      const vector = vectorFromArray(rows, type);
+      const vector = arrow.vectorFromArray(rows, type);
       const expected = Array.from(vector, plain);
       const storage = new NodeLanceStorage(join(directory, String(index)));
-      const dataset = await createLanceDataset(storage, new Table(new Schema([field('root', type)]), { root: vector }),
+      const dataset = await createLanceDataset(storage, arrow.tableFromArrays({ root: vector }, arrow.schema([field('root', type)])),
         { fileVersion: { major: 2, minor: 3 } });
       const scanned = [];
       for await (const batch of dataset.scanBatches([0], { batchSize: 2 })) {

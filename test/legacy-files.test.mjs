@@ -3,7 +3,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { tableFromIPC } from 'apache-arrow';
+import { tableFromIPC } from 'arrow-typescript';
 import { LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { LanceV1FileReader, openLanceV1File } from '../dist/file/v1-reader.js';
@@ -12,7 +12,6 @@ const directory = fileURLToPath(new URL('./fixtures/upstream-datasets/datasets/v
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }

@@ -1,5 +1,5 @@
 import { LanceError } from '../errors.js';
-import type { RecordBatch } from 'apache-arrow';
+import type { RecordBatch } from 'arrow-typescript';
 import { LanceFileReader } from '../file/reader.js';
 import type { LanceCompressionCodecs } from '../file/compression.js';
 import { primitivePhysicalColumnFields } from '../file/primitive-writer.js';

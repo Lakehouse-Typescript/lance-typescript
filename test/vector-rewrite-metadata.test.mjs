@@ -3,7 +3,7 @@ import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Float32, Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   appendLanceDataset, compactLanceDataset, createLanceDataset, createLanceIvfFlatIndex,
   createLanceIvfHnswFlatIndex, createLanceIvfHnswPqIndex, createLanceIvfHnswSqIndex,
@@ -17,12 +17,12 @@ import { formatLanceManifestPath } from '../dist/table/version-path.js';
 
 const uint = (tag, value) => encodeProtoUint(tag, BigInt(value));
 const message = (tag, ...parts) => encodeProtoBytes(tag, concatBytes(parts));
-const vectorType = new FixedSizeList(2, new Field('item', new Float32(), false));
+const vectorType = arrow.fixedSizeList('float32', 2, false);
 
 function table(ids) {
-  return tableFromArrays({
-    id: vectorFromArray(ids, new Int32()),
-    vector: vectorFromArray(ids.map((id) => [id, 1]), vectorType),
+  return arrow.tableFromArrays({
+    id: arrow.vectorFromArray(ids, 'int32'),
+    vector: arrow.vectorFromArray(ids.map((id) => [id, 1]), vectorType),
   });
 }
 

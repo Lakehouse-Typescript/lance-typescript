@@ -1,7 +1,7 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
-import { tableFromIPC } from 'apache-arrow';
+import { tableFromIPC } from 'arrow-typescript';
 import { appendLanceDataset, compactLanceDataset, createLanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 

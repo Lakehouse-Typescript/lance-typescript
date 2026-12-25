@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, Map_, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { concatBytes, encodeProtoBytes, encodeProtoUint } from '../dist/protobuf/writer.js';
@@ -11,19 +11,19 @@ import { writeLanceRoaringDeletionVector } from '../dist/table/deletion-vector.j
 import { encodeLanceManifestDataFile, writeLanceManifestFile } from '../dist/table/manifest-writer.js';
 import { formatLanceManifestPath } from '../dist/table/version-path.js';
 
-const map = (value) => new Map_(new Field('entries', new Struct([
-  new Field('key', new Utf8(), false), new Field('value', value, true),
-]), false));
+const map = (value) => ({ kind: 'map', child: arrow.field('entries', arrow.struct([
+  arrow.field('key', 'utf8', false), arrow.field('value', value, true),
+]), false), keysSorted: false });
 
 test('rejects covered Map overlays while allowing empty coverage and unrelated fields', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-map-overlays-'));
   try {
-    for (const [index, type] of [map(new Int32()), map(map(new Int32()))].entries()) {
+    for (const [index, type] of [map('int32'), map(map('int32'))].entries()) {
       const storage = new NodeLanceStorage(join(directory, String(index)));
       const value = index === 0 ? new Map([['a', 1]]) : new Map([['a', new Map([['b', 1]])]]);
-      const input = new Table(new Schema([new Field('id', new Int32(), false), new Field('map', type, true)]), {
-        id: vectorFromArray([1, 2], new Int32()), map: vectorFromArray([value, null], type),
-      });
+      const input = arrow.tableFromArrays({
+        id: arrow.vectorFromArray([1, 2], 'int32'), map: arrow.vectorFromArray([value, null], type),
+      }, arrow.schema([arrow.field('id', 'int32', false), arrow.field('map', type, true)]));
       const base = await createLanceDataset(storage, input);
       const mapField = base.schema.find((field) => field.name === 'map');
       const keyField = base.schema.find((field) => field.name === 'key');

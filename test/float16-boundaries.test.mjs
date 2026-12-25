@@ -58,7 +58,7 @@ test('Arrow and Lance use the same Float16 rounding at boundaries', async () => 
   const bits = [0, 0x8000, 0, 1, 0x8001, 0x0400, 0x3c00, 0x3c00, 0x3c01,
     0x7bff, 0x7bff, 0x7c00, 0xfc00, 0x7c00, 0xfc00, 0x7e00, 0];
   const vector = makeArrowPrimitiveVector(values, 'halffloat');
-  assert.deepEqual(Array.from(vector.data[0].values).slice(0, values.length), bits);
+  assert.deepEqual(Array.from(new Uint16Array(vector.buffers[1].buffer, vector.buffers[1].byteOffset, values.length)), bits);
   const schema = { metadata: new Map(), fields: [{ id: 0, parentId: -1, name: 'value',
     kind: 'leaf', logicalType: 'halffloat', nullable: true, metadata: new Map() }] };
   for (const minor of [1, 2]) {

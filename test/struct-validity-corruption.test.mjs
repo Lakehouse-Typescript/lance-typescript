@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, LargeBinary, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -23,16 +23,16 @@ for (const minor of [2, 3]) {
   test(`validates Struct and Blob validity pages in Lance 2.${minor}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-struct-validity-'));
     try {
-      const image = new Field('image', new Struct([
-        new Field('data', new LargeBinary(), true), new Field('uri', new Utf8(), true),
-      ]), true, new Map([['ARROW:extension:name', 'lance.blob.v2']]));
-      const group = new Field('group', new Struct([new Field('number', new Int32(), true), image]), true);
+      const image = arrow.field('image', arrow.struct([
+        arrow.field('data', 'largeBinary', true), arrow.field('uri', 'utf8', true),
+      ]), true, Object.fromEntries([['ARROW:extension:name', 'lance.blob.v2']]));
+      const group = arrow.field('group', arrow.struct([arrow.field('number', 'int32', true), image]), true);
       const values = [{ number: 1, image: { data: Uint8Array.of(1), uri: null } }, null,
         { number: null, image: null }];
       const storage = new NodeLanceStorage(join(directory, 'table'));
-      await createLanceDataset(storage, new Table(new Schema([group]), {
-        group: vectorFromArray(values, group.type),
-      }), { fileVersion: { major: 2, minor } });
+      await createLanceDataset(storage, arrow.tableFromArrays({
+        group: arrow.vectorFromArray(values, group.type),
+      }, arrow.schema([group])), { fileVersion: { major: 2, minor } });
       const dataset = await LanceDataset.open(storage, { enableUnstableFileVersion23: minor === 3 });
       const [parent, number, blob, data] = dataset.schema;
       const fragment = dataset.manifest.fragments[0];

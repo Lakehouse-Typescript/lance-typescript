@@ -3,21 +3,21 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, LargeList, List, Map_, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, deleteLanceRows, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const field = (name, type, nullable = true) => new Field(name, type, nullable);
-const struct = (...fields) => new Struct(fields);
-const list = (type, ListType = List) => new ListType(field('item', type));
-const map = (type) => new Map_(field('entries', struct(field('key', new Utf8(), false), field('value', type)), false));
+const field = (name, type, nullable = true) => arrow.field(name, type, nullable);
+const struct = (...fields) => arrow.struct(fields);
+const list = (type, listKind = 'list') => ({ kind: listKind, child: field('item', type) });
+const map = (type) => ({ kind: 'map', child: field('entries', struct(field('key', 'utf8', false), field('value', type)), false), keysSorted: false });
 const type = struct(
-  field('branch', struct(field('number', new Int32()), field('deep', struct(
-    field('text', new Utf8()), field('items', list(new Int32())),
+  field('branch', struct(field('number', 'int32'), field('deep', struct(
+    field('text', 'utf8'), field('items', list('int32')),
   )))),
-  field('listOnly', struct(field('items', list(new Int32(), LargeList)))),
-  field('mapOnly', struct(field('attrs', map(new Int32())))),
-  field('nestedOnly', struct(field('inside', struct(field('items', list(new Int32())), field('attrs', map(new Int32())))))),
+  field('listOnly', struct(field('items', list('int32', 'largeList')))),
+  field('mapOnly', struct(field('attrs', map('int32')))),
+  field('nestedOnly', struct(field('inside', struct(field('items', list('int32')), field('attrs', map('int32')))))),
 );
 const input = [
   { branch: { number: 1, deep: { text: 'a', items: [1, null] } }, listOnly: { items: [2] },
@@ -30,7 +30,6 @@ const input = [
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -51,8 +50,8 @@ for (const minor of [2, 3]) {
     const directory = await mkdtemp(join(tmpdir(), 'lance-struct-projections-'));
     try {
       const storage = new NodeLanceStorage(join(directory, 'table'));
-      const vector = vectorFromArray(input, type);
-      await createLanceDataset(storage, new Table(new Schema([field('root', type)]), { root: vector }),
+      const vector = arrow.vectorFromArray(input, type);
+      await createLanceDataset(storage, arrow.tableFromArrays({ root: vector }, arrow.schema([field('root', type)])),
         { fileVersion: { major: 2, minor } });
       const dataset = await LanceDataset.open(storage, { enableUnstableFileVersion23: minor === 3 });
       const roots = Array.from(vector, plain);

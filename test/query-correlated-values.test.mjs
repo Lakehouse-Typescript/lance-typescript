@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { createLanceDataset, LanceQueryEngine } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -11,14 +11,14 @@ test('evaluates outer comparisons and nullable predicates inside correlated quer
   const directory = await mkdtemp(join(tmpdir(), 'lance-correlated-values-'));
   try {
     const docs = await createLanceDataset(new NodeLanceStorage(join(directory, 'docs')), tableFromArrays({
-      id: vectorFromArray([1, 2, 3, 4, 5, 6], new Int32()),
-      a: vectorFromArray([1, 3, null, 1, -1, 2], new Int32()),
-      b: vectorFromArray([2, 2, 2, null, 0, 2], new Int32()),
-      label: vectorFromArray(['a', 'b', null, 'd', 'e', 'f'], new Utf8()),
+      id: vectorFromArray([1, 2, 3, 4, 5, 6], 'int32'),
+      a: vectorFromArray([1, 3, null, 1, -1, 2], 'int32'),
+      b: vectorFromArray([2, 2, 2, null, 0, 2], 'int32'),
+      label: vectorFromArray(['a', 'b', null, 'd', 'e', 'f'], 'utf8'),
     }));
     const events = await createLanceDataset(new NodeLanceStorage(join(directory, 'events')), tableFromArrays({
-      doc_id: vectorFromArray([1, 2, 3, 4, 5, 6], new Int32()),
-      value: vectorFromArray([1, 2, null, 4, 5, 6], new Int32()),
+      doc_id: vectorFromArray([1, 2, 3, 4, 5, 6], 'int32'),
+      value: vectorFromArray([1, 2, null, 4, 5, 6], 'int32'),
     }));
     const engine = new LanceQueryEngine({ batchSize: 2 }).registerTable('docs', docs).registerTable('events', events);
     const ids = async (condition) => Array.from(await engine.query(`SELECT d.id FROM docs d

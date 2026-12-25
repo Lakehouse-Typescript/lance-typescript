@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Float64, Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import {
   appendLanceDataset, createLanceBitmapIndex, createLanceBloomFilterIndex, createLanceBTreeIndex,
   createLanceDataset, createLanceZoneMapIndex, deleteLanceRows,
@@ -12,8 +12,8 @@ import { NodeLanceStorage } from '../dist/node.js';
 
 const values = [NaN, -Infinity, -1, -0, 0, 1, Infinity, null, 0, NaN];
 const table = (ids) => tableFromArrays({
-  id: vectorFromArray(ids, new Int32()),
-  value: vectorFromArray(ids.map((id) => values[id]), new Float64()),
+  id: vectorFromArray(ids, 'int32'),
+  value: vectorFromArray(ids.map((id) => values[id]), 'float64'),
 });
 
 function matches(value, predicate) {

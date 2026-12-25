@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, Schema, Struct, Table, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { writeLanceManifestFile } from '../dist/table/manifest-writer.js';
@@ -14,12 +14,12 @@ for (const minor of [2, 3]) {
     const directory = await mkdtemp(join(tmpdir(), 'lance-struct-consistency-'));
     try {
       const storage = new NodeLanceStorage(directory);
-      const inner = new Struct([new Field('number', new Int32(), true)]);
-      const root = new Struct([new Field('inner', inner, true)]);
-      const field = new Field('root', root, true);
-      const input = new Table(new Schema([field]), { root: vectorFromArray([
+      const inner = arrow.struct([arrow.field('number', 'int32', true)]);
+      const root = arrow.struct([arrow.field('inner', inner, true)]);
+      const field = arrow.field('root', root, true);
+      const input = arrow.tableFromArrays({ root: arrow.vectorFromArray([
         null, { inner: null }, { inner: { number: 3 } },
-      ], root) });
+      ], root) }, arrow.schema([field]));
       const base = await createLanceDataset(storage, input, { fileVersion: { major: 2, minor } });
       const cases = [
         (field) => field.name === 'inner' ? { ...field, nullable: false } : field,

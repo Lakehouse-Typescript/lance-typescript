@@ -3,13 +3,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Bool, Field, Int32, LargeList, List, Map_, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -17,27 +16,27 @@ function plain(value) {
 }
 
 function shape(layers, leaf) {
-  let type = leaf === 0 ? new Int32() : leaf === 1 ? new Utf8() : new Bool();
+  let type = leaf === 0 ? 'int32' : leaf === 1 ? 'utf8' : 'bool';
   let value = (seed) => leaf === 0 ? seed : leaf === 1 ? `value-${seed}` : seed % 2 === 0;
   for (const [depth, layer] of [...layers].reverse().entries()) {
     const childType = type;
     const childValue = value;
     if (layer === 'struct') {
-      type = new Struct([
-        new Field('label', new Utf8(), false),
-        new Field('child', childType, true),
+      type = arrow.struct([
+        arrow.field('label', 'utf8', false),
+        arrow.field('child', childType, true),
       ]);
       value = (seed) => ({ label: `level-${depth}-${seed}`, child: seed % 4 === 0 ? null : childValue(seed + 1) });
     } else if (layer === 'map') {
-      type = new Map_(new Field('entries', new Struct([
-        new Field('key', new Utf8(), false), new Field('value', childType, true),
-      ]), false));
+      type = ({ kind: 'map', child: arrow.field('entries', arrow.struct([
+        arrow.field('key', 'utf8', false), arrow.field('value', childType, true),
+      ]), false), keysSorted: false });
       value = (seed) => seed % 5 === 0 ? new Map() : new Map([
         ['first', childValue(seed + 1)], ['second', seed % 2 ? null : childValue(seed + 2)],
       ]);
     } else {
-      const ListType = layer === 'large' ? LargeList : List;
-      type = new ListType(new Field('item', childType, true));
+      const listKind = layer === 'large' ? 'largeList' : 'list';
+      type = ({ kind: listKind, child: arrow.field('item', childType, true) });
       value = (seed) => seed % 5 === 0 ? [] : [childValue(seed + 1), seed % 2 ? null : childValue(seed + 2)];
     }
   }
@@ -57,8 +56,8 @@ test('scans and selects nested Structs and Lists in Lance 2.1', async () => {
   try {
     for (const [index, path] of paths.entries()) {
       const { type, value } = shape(path, index % 3);
-      const vector = vectorFromArray([value(1), null, value(5), value(8)], type);
-      const input = new Table(new Schema([new Field('value', type, true)]), { value: vector });
+      const vector = arrow.vectorFromArray([value(1), null, value(5), value(8)], type);
+      const input = arrow.tableFromArrays({ value: vector }, arrow.schema([arrow.field('value', type, true)]));
       const expected = Array.from(vector, plain);
       const storage = new NodeLanceStorage(join(directory, String(index)));
       await createLanceDataset(storage, input, { fileVersion: { major: 2, minor: 1 } });
@@ -83,9 +82,9 @@ for (const minor of [2, 3]) {
         for (const [b, second] of layers.entries()) {
           const path = [first, second, layers[(a + 2 * b) % layers.length]];
           const { type, value } = shape(path, (a + b) % 3);
-          const vector = vectorFromArray([value(1), null, value(5), value(8)], type);
+          const vector = arrow.vectorFromArray([value(1), null, value(5), value(8)], type);
           const expected = Array.from(vector, plain);
-          const table = new Table(new Schema([new Field('value', type, true)]), { value: vector });
+          const table = arrow.tableFromArrays({ value: vector }, arrow.schema([arrow.field('value', type, true)]));
           const storage = new NodeLanceStorage(join(directory, `${a}-${b}`));
           await createLanceDataset(storage, table, { fileVersion: { major: 2, minor } });
           const dataset = await LanceDataset.open(storage, { enableUnstableFileVersion23: minor === 3 });

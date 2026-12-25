@@ -3,24 +3,24 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Float32, Int32, List, Map_, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, deleteLanceRows, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { writeLanceManifestFile } from '../dist/table/manifest-writer.js';
 import { formatLanceManifestPath } from '../dist/table/version-path.js';
 
 const fields = [
-  new Field('id', new Int32(), false),
-  new Field('group', new Struct([new Field('value', new Int32(), true)]), true),
-  new Field('items', new List(new Field('item', new Int32(), true)), true),
-  new Field('map', new Map_(new Field('entries', new Struct([
-    new Field('key', new Utf8(), false), new Field('value', new Int32(), true),
-  ]), false)), true),
-  new Field('vector', new FixedSizeList(2, new Field('item', new Float32(), true)), true),
+  arrow.field('id', 'int32', false),
+  arrow.field('group', arrow.struct([arrow.field('value', 'int32', true)]), true),
+  arrow.field('items', arrow.list('int32', true), true),
+  arrow.field('map', ({ kind: 'map', child: arrow.field('entries', arrow.struct([
+    arrow.field('key', 'utf8', false), arrow.field('value', 'int32', true),
+  ]), false), keysSorted: false }), true),
+  arrow.field('vector', arrow.fixedSizeList('float32', 2, true), true),
 ];
 const values = [[1, 2], [{ value: 3 }, null], [[4, 5], []], [new Map([['a', 6]]), null], [[1, 2], null]];
-const input = new Table(new Schema(fields), Object.fromEntries(fields.map((field, index) =>
-  [field.name, vectorFromArray(values[index], field.type)])));
+const input = arrow.tableFromArrays(Object.fromEntries(fields.map((field, index) =>
+  [field.name, arrow.vectorFromArray(values[index], field.type)])), arrow.schema(fields));
 
 async function scan(dataset, id) {
   for await (const _batch of dataset.scanBatches([id])) { /* consume the scan */ }

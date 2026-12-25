@@ -4,10 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import {
-  Bool, DateDay, Dictionary, Field, FixedSizeList, Float32, Float64, Int8, Int32, makeData, makeVector,
-  Schema, Table, TimestampNanosecond, Utf8, tableFromArrays, vectorFromArray,
-} from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { appendLanceDataset, createLanceDataset, LanceDataset, LanceQueryEngine } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { matchesLanceScalarPredicateExpression } from '../dist/table/scalar-predicate.js';
@@ -17,7 +14,7 @@ async function withDirectory(run) {
   try { await run(directory); } finally { await rm(directory, { recursive: true, force: true }); }
 }
 
-const ids = (values) => tableFromArrays({ id: vectorFromArray(values, new Int32()) });
+const ids = (values) => arrow.tableFromArrays({ id: arrow.vectorFromArray(values, 'int32') });
 
 for (const version of ['2.1', '2.2']) {
   test(`reads PyLance bitpacked floats and RLE dictionary indices in ${version}`, async () => {
@@ -35,20 +32,17 @@ for (const version of ['2.1', '2.2']) {
 }
 
 test('writes dictionary temporal values and timezone-free timestamps', async () => withDirectory(async (directory) => {
-  const timestamp = new TimestampNanosecond();
+  const timestamp = arrow.timestamp('ns');
   const cases = [
-    { type: new DateDay(), data: Int32Array.of(18262, 19000), expected: [19000, null, 18262], logical: 'date32:day' },
+    { type: 'date32', data: Int32Array.of(18262, 19000), expected: [19000, null, 18262], logical: 'date32:day' },
     { type: timestamp, data: BigInt64Array.of(1577836800123456789n, -123n),
       expected: [-123n, null, 1577836800123456789n], logical: 'timestamp:ns:-' },
   ];
   for (const [index, entry] of cases.entries()) {
-    const dictionary = makeVector(makeData({ type: entry.type, length: 2, data: entry.data }));
-    const type = new Dictionary(entry.type, new Int8());
-    const vector = makeVector(makeData({
-      type, length: 4, data: Int8Array.of(0, 1, 0, 0), dictionary,
-      nullCount: 1, nullBitmap: Uint8Array.of(0b1011),
-    })).slice(1, 4);
-    const table = new Table(new Schema([new Field('value', type, true)]), { value: vector });
+    const dictionary = arrow.vectorFromBuffers(entry.type, { length: 2, data: entry.data });
+    const type = entry.type;
+    const vector = new arrow.DictionaryVector(arrow.vectorFromArray([0, 1, null, 0], 'int8'), dictionary).slice(1, 4);
+    const table = arrow.tableFromArrays({ value: vector }, arrow.schema([arrow.field('value', type, true)]));
     const storage = new NodeLanceStorage(join(directory, String(index)));
     const dataset = await createLanceDataset(storage, table);
     assert.equal(dataset.schema[0].logicalType, entry.logical);
@@ -57,7 +51,7 @@ test('writes dictionary temporal values and timezone-free timestamps', async () 
     assert.deepEqual(values, entry.expected);
     const appended = await appendLanceDataset(storage, table);
     assert.equal(await appended.countRows(), 6n);
-    if (entry.type instanceof TimestampNanosecond) {
+    if (entry.type.kind === 'timestamp') {
       const output = await appended.take([0n], [0]);
       assert.equal(output.getChildAt(0).type.timezone == null, true);
     }
@@ -88,10 +82,10 @@ for (const outcome of ['precondition', 'error']) {
 }
 
 test('preserves vector values in SQL joins, including unmatched left rows', async () => withDirectory(async (directory) => {
-  const type = new FixedSizeList(2, new Field('item', new Float32(), true));
-  const docs = await createLanceDataset(new NodeLanceStorage(join(directory, 'docs')), tableFromArrays({
-    id: vectorFromArray([1, 2, 3], new Int32()),
-    embedding: vectorFromArray([[1, 2], [3, 4], null], type),
+  const type = arrow.fixedSizeList('float32', 2, true);
+  const docs = await createLanceDataset(new NodeLanceStorage(join(directory, 'docs')), arrow.tableFromArrays({
+    id: arrow.vectorFromArray([1, 2, 3], 'int32'),
+    embedding: arrow.vectorFromArray([[1, 2], [3, 4], null], type),
   }));
   const keys = await createLanceDataset(new NodeLanceStorage(join(directory, 'keys')), ids([1, 3]));
   const engine = new LanceQueryEngine().registerTable('docs', docs).registerTable('keys', keys);
@@ -123,14 +117,14 @@ test('streams unindexed predicates without reopening the data file for each batc
 for (const minor of [1, 2, 3]) {
   test(`evaluates primitive page filters with nulls and expressions in Lance 2.${minor}`, async () => withDirectory(async (directory) => {
     const cases = [
-      [new Int32(), [1, null, 2, 3, 2], 2],
-      [new Float64(), [1, null, NaN, 3, 2], 2],
-      [new Utf8(), ['a', null, 'é', 'b', 'é'], 'é'],
-      [new Bool(), [true, null, false, true, false], true],
+      ['int32', [1, null, 2, 3, 2], 2],
+      ['float64', [1, null, NaN, 3, 2], 2],
+      ['utf8', ['a', null, 'é', 'b', 'é'], 'é'],
+      ['bool', [true, null, false, true, false], true],
     ];
     for (const [index, [type, values, target]] of cases.entries()) {
       const storage = new NodeLanceStorage(join(directory, String(index)));
-      const dataset = await createLanceDataset(storage, tableFromArrays({ value: vectorFromArray(values, type) }), {
+      const dataset = await createLanceDataset(storage, arrow.tableFromArrays({ value: arrow.vectorFromArray(values, type) }), {
         fileVersion: { major: 2, minor },
       });
       const leaf = (operator, value) => ({ kind: 'predicate', predicate: {

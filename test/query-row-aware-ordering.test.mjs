@@ -3,12 +3,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { appendLanceDataset, createLanceDataset, deleteLanceRows, LanceQueryEngine } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
 function rows(ids, low, high, score) {
-  const ints = (values) => vectorFromArray(values, new Int32());
+  const ints = (values) => vectorFromArray(values, 'int32');
   return tableFromArrays({ id: ints(ids), low: ints(low), high: ints(high), score: ints(score) });
 }
 
@@ -39,6 +39,6 @@ test('orders and paginates field comparisons across deleted rows and fragments',
     }
     assert.deepEqual(Array.from(await engine.query(
       `SELECT id + 10 AS value FROM docs WHERE ${matches} ORDER BY score DESC, id LIMIT 2`,
-    ), (row) => row.toJSON()), [{ value: 11n }, { value: 18n }]);
+    ), (row) => row), [{ value: 11n }, { value: 18n }]);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });

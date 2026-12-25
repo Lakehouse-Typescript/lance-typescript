@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Float32, Int32, Schema, Table, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, createLanceIvfRqIndex } from '../dist/index.js';
 import { LanceFileReader } from '../dist/file/reader.js';
 import { writePrimitiveLanceFile } from '../dist/file/primitive-writer.js';
@@ -79,12 +79,12 @@ test('searches sequential and blocked RQ codes identically', async () => {
       for (let bits = 1; bits <= 8; bits += 1) {
         const root = join(directory, `${dimension}-${bits}`);
         const storage = new NodeLanceStorage(root);
-        const vector = new FixedSizeList(dimension, new Field('item', new Float32(), true));
+        const vector = arrow.fixedSizeList('float32', dimension, true);
         const vectors = Array.from({ length: 8 }, (_, row) => Array.from({ length: dimension }, (_, col) =>
           Math.fround(Math.sin(row * 0.6 + col * 0.3) + row / 10)));
-        await createLanceDataset(storage, new Table(new Schema([new Field('id', new Int32(), false), new Field('v', vector, true)]), {
-          id: vectorFromArray(vectors.map((_, index) => index), new Int32()), v: vectorFromArray(vectors, vector),
-        }));
+        await createLanceDataset(storage, arrow.tableFromArrays({
+          id: arrow.vectorFromArray(vectors.map((_, index) => index), 'int32'), v: arrow.vectorFromArray(vectors, vector),
+        }, arrow.schema([arrow.field('id', 'int32', false), arrow.field('v', vector, true)])));
         const indexed = await createLanceIvfRqIndex(storage, 1, {
           numBits: bits + 1, rotationType: 'fast', numPartitions: 1, maxIterations: 3,
         });

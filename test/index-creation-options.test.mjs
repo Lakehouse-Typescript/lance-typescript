@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import {
   createLanceBitmapIndex, createLanceBloomFilterIndex, createLanceBTreeIndex, createLanceDataset,
   createLanceFtsIndex, createLanceZoneMapIndex, LanceDataset,
@@ -15,7 +15,7 @@ test('validates scalar and full-text index options before publishing', async () 
   try {
     const storage = new NodeLanceStorage(directory);
     const initial = await createLanceDataset(storage, tableFromArrays({
-      id: vectorFromArray([1, 2], new Int32()), text: vectorFromArray(['a', 'b'], new Utf8()),
+      id: vectorFromArray([1, 2], 'int32'), text: vectorFromArray(['a', 'b'], 'utf8'),
     }));
     for (const [create, field, options, code] of [
       ...[{ rowsPerZone: 0 }, { rowsPerZone: 0x1_0000_0000 }, { maxCommitRetries: -1 },

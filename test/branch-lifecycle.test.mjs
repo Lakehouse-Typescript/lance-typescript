@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import {
   appendLanceDataset, completeLanceBranch, createLanceBranch, createLanceBTreeIndex, createLanceDataset,
   createLanceTag, deleteLanceBranch, deleteLanceRows, deleteLanceTag, LanceDataset, listLanceBranches,
@@ -16,7 +16,7 @@ import { encodeLanceManifestDataFile, writeLanceManifestFile } from '../dist/tab
 import { formatLanceManifestPath } from '../dist/table/version-path.js';
 
 function table(values) {
-  return tableFromArrays({ id: vectorFromArray(values, new Int32()) });
+  return tableFromArrays({ id: vectorFromArray(values, 'int32') });
 }
 
 async function ids(dataset) {

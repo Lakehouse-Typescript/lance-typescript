@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { appendLanceDataset, createLanceDataset, createLanceZoneMapIndex, updateLanceDatasetMetadata } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { LanceFileReader } from '../dist/file/reader.js';
@@ -102,7 +102,7 @@ test('builds and queries a zone index from seeds after append', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-zone-seeds-'));
   try {
     const storage = new NodeLanceStorage(join(directory, 'table'));
-    const table = (values) => tableFromArrays({ value: vectorFromArray(values, new Int32()) });
+    const table = (values) => tableFromArrays({ value: vectorFromArray(values, 'int32') });
     await createLanceDataset(storage, table([1, null, 3, 4]));
     await updateLanceDatasetMetadata(storage, { config: { updates: new Map([
       ['lance.zone_write_seeds.enabled', 'true'], ['lance.zone_write_seeds.rows_per_zone', '2'],
@@ -125,7 +125,7 @@ test('rebuilds null bitmaps when zone seeds omit them', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-zone-null-fallback-'));
   try {
     const storage = new NodeLanceStorage(join(directory, 'table'));
-    const table = (values) => tableFromArrays({ value: vectorFromArray(values, new Int32()) });
+    const table = (values) => tableFromArrays({ value: vectorFromArray(values, 'int32') });
     await createLanceDataset(storage, table([0]));
     await updateLanceDatasetMetadata(storage, { config: { updates: new Map([
       ['lance.zone_write_seeds.enabled', 'true'], ['lance.zone_write_seeds.rows_per_zone', '2'],

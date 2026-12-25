@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { tableFromArrays, Utf8, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { createLanceDataset, LanceDataset, LanceDirectoryCatalogV2, updateLanceDatasetMetadata } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -19,10 +19,10 @@ async function setup(run) {
 
 async function manifestWithRows(storage, ids) {
   return createLanceDataset(storage, tableFromArrays({
-    object_id: vectorFromArray(ids, new Utf8()),
-    object_type: vectorFromArray(ids.map(() => 'namespace'), new Utf8()),
-    location: vectorFromArray(ids.map(() => null), new Utf8()),
-    metadata: vectorFromArray(ids.map(() => null), new Utf8()),
+    object_id: vectorFromArray(ids, 'utf8'),
+    object_type: vectorFromArray(ids.map(() => 'namespace'), 'utf8'),
+    location: vectorFromArray(ids.map(() => null), 'utf8'),
+    metadata: vectorFromArray(ids.map(() => null), 'utf8'),
   }));
 }
 

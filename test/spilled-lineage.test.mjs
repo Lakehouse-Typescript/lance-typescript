@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { compactLanceDataset, createLanceDataset, deleteLanceRows, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { writePrimitiveLanceFile } from '../dist/file/primitive-writer.js';
@@ -20,7 +20,7 @@ test('reads spilled row lineage from physical columns', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-spilled-lineage-'));
   try {
     const storage = new NodeLanceStorage(directory);
-    const table = tableFromArrays({ value: vectorFromArray([10, 20, 30], new Int32()) });
+    const table = tableFromArrays({ value: vectorFromArray([10, 20, 30], 'int32') });
     const base = await createLanceDataset(storage, table, { enableStableRowIds: true });
     const ids = [-3, -4, -5];
     const fields = ids.map((id) => ({ id, parentId: -1, name: `lineage${id}`, kind: 'leaf',
@@ -64,7 +64,7 @@ test('rejects mismatched and out-of-range spilled row IDs', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-invalid-lineage-'));
   try {
     const storage = new NodeLanceStorage(directory);
-    const table = tableFromArrays({ value: vectorFromArray([10, 20, 30], new Int32()) });
+    const table = tableFromArrays({ value: vectorFromArray([10, 20, 30], 'int32') });
     const base = await createLanceDataset(storage, table, { enableStableRowIds: true });
     const fragment = base.manifest.fragments[0];
     const cases = [

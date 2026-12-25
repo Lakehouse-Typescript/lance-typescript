@@ -3,19 +3,19 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Float32, Int32, Schema, Table, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { appendLanceDataset, createLanceDataset, createLanceIvfSqIndex, deleteLanceRows } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const vectorType = new FixedSizeList(2, new Field('item', new Float32(), false));
-const schema = new Schema([new Field('id', new Int32(), false), new Field('vector', vectorType, false)]);
+const vectorType = arrow.fixedSizeList('float32', 2, false);
+const schema = arrow.schema([arrow.field('id', 'int32', false), arrow.field('vector', vectorType, false)]);
 const vector = (id) => [Math.fround(1 + id / 1000), Math.fround((id % 13) / 100)];
 
 function table(ids) {
-  return new Table(schema, {
-    id: vectorFromArray(ids, new Int32()),
-    vector: vectorFromArray(ids.map(vector), vectorType),
-  });
+  return arrow.tableFromArrays({
+    id: arrow.vectorFromArray(ids, 'int32'),
+    vector: arrow.vectorFromArray(ids.map(vector), vectorType),
+  }, schema);
 }
 
 test('searches and rechecks cosine vectors across multiple fallback batches', async () => {

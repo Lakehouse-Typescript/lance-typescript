@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Int32, List, Schema, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, createLanceZoneMapIndex, LanceDataset, replaceLanceColumns } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { concatBytes, encodeProtoBytes, encodeProtoUint } from '../dist/protobuf/writer.js';
@@ -12,22 +12,21 @@ import { writeLanceManifestFile } from '../dist/table/manifest-writer.js';
 import { encodeLanceManifestDataFile } from '../dist/table/manifest-writer.js';
 import { formatLanceManifestPath } from '../dist/table/version-path.js';
 
-const schema = new Schema([
-  new Field('id', new Int32(), false),
-  new Field('label', new Utf8(), true),
-  new Field('tensor', new FixedSizeList(2, new Field('item', new Int32(), true)), true),
-  new Field('list', new List(new Field('item', new Int32(), true)), true),
+const schema = arrow.schema([
+  arrow.field('id', 'int32', false),
+  arrow.field('label', 'utf8', true),
+  arrow.field('tensor', arrow.fixedSizeList('int32', 2, true), true),
+  arrow.field('list', arrow.list('int32', true), true),
 ]);
 
 function table(rows) {
-  return new Table(schema, Object.fromEntries(schema.fields.map((field) => [
-    field.name, vectorFromArray(rows.map((row) => row[field.name]), field.type),
-  ])));
+  return arrow.tableFromArrays(Object.fromEntries(schema.fields.map((field) => [
+    field.name, arrow.vectorFromArray(rows.map((row) => row[field.name]), field.type),
+  ])), schema);
 }
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   return Array.from(value, plain);
 }
 
@@ -134,9 +133,9 @@ for (const minor of [1, 2]) {
       const writeOptions = { ...options, enableUnstableDataOverlayFiles: true };
       const labels = expected.map((_, index) => `replacement-${index}`);
       const labelField = schema.fields[1];
-      const labelTable = new Table(new Schema([labelField]), {
-        label: vectorFromArray(labels, labelField.type),
-      });
+      const labelTable = arrow.tableFromArrays({
+        label: arrow.vectorFromArray(labels, labelField.type),
+      }, arrow.schema([labelField]));
       const replaced = await replaceLanceColumns(storage, [{ fragmentId: 0n, rows: labelTable }], writeOptions);
       const updated = expected.map((row, index) => ({ ...row, label: labels[index] }));
       assert.deepEqual(await scan(replaced), updated);

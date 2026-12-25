@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { appendLanceDataset, createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { concatBytes, encodeProtoBytes, encodeProtoString, encodeProtoUint } from '../dist/protobuf/writer.js';
@@ -11,7 +11,7 @@ import { writeLanceManifestFile } from '../dist/table/manifest-writer.js';
 import { formatLanceManifestPath } from '../dist/table/version-path.js';
 
 const options = { enableUnstableFragmentTrees: true };
-const table = (values) => tableFromArrays({ value: vectorFromArray(values, new Int32()) });
+const table = (values) => tableFromArrays({ value: vectorFromArray(values, 'int32') });
 
 async function readValues(dataset) {
   const values = [];

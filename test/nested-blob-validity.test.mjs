@@ -3,18 +3,17 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, LargeBinary, LargeList, List, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const field = (name, type, nullable = true, metadata) => new Field(name, type, nullable, metadata);
-const image = field('image', new Struct([field('data', new LargeBinary()), field('uri', new Utf8())]),
+const field = (name, type, nullable = true, metadata) => arrow.field(name, type, nullable, Object.fromEntries(metadata ?? []));
+const image = field('image', arrow.struct([field('data', 'largeBinary'), field('uri', 'utf8')]),
   true, new Map([['ARROW:extension:name', 'lance.blob.v2']]));
 const blob = (value) => ({ data: Uint8Array.of(value), uri: null });
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -25,11 +24,11 @@ for (const minor of [2, 3]) {
   test(`preserves nullable Struct validity around Blobs in Lance 2.${minor}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-blob-validity-'));
     const cases = [
-      [new Struct([image]), [{ image: blob(1) }, null, { image: null }],
+      [arrow.struct([image]), [{ image: blob(1) }, null, { image: null }],
         [{ image: [1] }, null, { image: null }]],
-      ...[List, LargeList].map((ListType) => {
-        const items = field('items', new ListType(image));
-        return [new Struct([field('inner', new Struct([items]))]),
+      ...['list', 'largeList'].map((listKind) => {
+        const items = field('items', ({ kind: listKind, child: image }));
+        return [arrow.struct([field('inner', arrow.struct([items]))]),
           [{ inner: { items: [blob(2), null] } }, null, { inner: null }, { inner: { items: [] } }],
           [{ inner: { items: [[2], null] } }, null, { inner: null }, { inner: { items: [] } }]];
       }),
@@ -38,9 +37,9 @@ for (const minor of [2, 3]) {
       for (const [index, [type, values, expected]] of cases.entries()) {
         const group = field('group', type);
         const storage = new NodeLanceStorage(join(directory, String(index)));
-        await createLanceDataset(storage, new Table(new Schema([group]), {
-          group: vectorFromArray(values, type),
-        }), { fileVersion: { major: 2, minor } });
+        await createLanceDataset(storage, arrow.tableFromArrays({
+          group: arrow.vectorFromArray(values, type),
+        }, arrow.schema([group])), { fileVersion: { major: 2, minor } });
         const dataset = await LanceDataset.open(storage, { enableUnstableFileVersion23: minor === 3 });
         const scanned = [];
         for await (const batch of dataset.scanBatches([0], { batchSize: 2 })) {

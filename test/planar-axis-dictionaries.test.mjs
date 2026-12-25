@@ -3,14 +3,13 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Int16, Int32, Schema, Struct, Table, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -21,27 +20,27 @@ test('round-trips repeated tensor rows with axis delta and dictionary compressio
   const directory = await mkdtemp(join(tmpdir(), 'lance-axis-dictionary-'));
   try {
     for (const [caseIndex, [axis, nested, scalar]] of [
-      ['auto:0', false, new Int32()], ['auto:1', false, new Int16()], [undefined, true, new Int32()],
+      ['auto:0', false, 'int32'], ['auto:1', false, 'int16'], [undefined, true, 'int32'],
     ].entries()) {
-      const inner = new FixedSizeList(8, new Field('item', scalar, false));
-      const tensor = new FixedSizeList(3, new Field('item', inner, false));
+      const inner = arrow.fixedSizeList(scalar, 8, false);
+      const tensor = arrow.fixedSizeList(inner, 3, false);
       const metadata = new Map([
         ...(axis === undefined ? [] : [['lance-encoding:axis-delta', axis]]),
         ['lance-encoding:compression', 'zstd'],
         ['lance-encoding:dict-size-ratio', '1'],
         ['lance-encoding:dict-values-compression', 'zstd'],
       ]);
-      const tensorField = new Field('tensor', tensor, true, metadata);
-      const type = nested ? new Struct([tensorField, new Field('id', new Int32(), false)]) : tensor;
-      const root = nested ? new Field('value', type, true) : tensorField;
+      const tensorField = arrow.field('tensor', tensor, true, Object.fromEntries(metadata ?? []));
+      const type = nested ? arrow.struct([tensorField, arrow.field('id', 'int32', false)]) : tensor;
+      const root = nested ? arrow.field('value', type, true) : tensorField;
       const values = Array.from({ length: 256 }, (_, i) => {
         if (i % 31 === 0) return null;
         const row = Array.from({ length: 3 }, (_, a) => Array.from({ length: 8 }, (_, b) =>
           (i % 7) * 100 + a * 8 + b));
         return nested ? { tensor: i % 17 === 0 ? null : row, id: i } : row;
       });
-      const vector = vectorFromArray(values, type);
-      const input = new Table(new Schema([root]), { [root.name]: vector });
+      const vector = arrow.vectorFromArray(values, type);
+      const input = arrow.tableFromArrays({ [root.name]: vector }, arrow.schema([root]));
       const storage = new NodeLanceStorage(join(directory, String(caseIndex)));
       await createLanceDataset(storage, input, {
         fileVersion: { major: 2, minor: 3 }, compressionEncoders: { zstd: zstdCompressSync },

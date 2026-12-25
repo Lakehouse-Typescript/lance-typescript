@@ -4,53 +4,11 @@ import { parseLanceDecimalType } from '../file/decimal.js';
 import { encodeFloat16 } from '../file/float16.js';
 import { fixedSizeListItemNullability } from '../file/fixed-size-list.js';
 import {
-  Binary,
-  Bool,
-  DateDay,
-  DateMillisecond,
-  Decimal,
-  DurationMicrosecond,
-  DurationMillisecond,
-  DurationNanosecond,
-  DurationSecond,
-  Field as ArrowField,
-  FixedSizeBinary,
-  FixedSizeList,
-  Float16,
-  Float32,
-  Float64,
-  Int8,
-  Int16,
-  Int32,
-  Int64,
-  LargeBinary,
-  LargeList,
-  LargeUtf8,
-  List,
-  Map_,
-  Null,
-  RecordBatch,
-  Schema as ArrowSchema,
-  Struct,
-  Table as ArrowTable,
-  TimeMicrosecond,
-  TimeMillisecond,
-  TimeNanosecond,
-  TimeSecond,
-  TimestampMicrosecond,
-  TimestampMillisecond,
-  TimestampNanosecond,
-  TimestampSecond,
-  Uint8,
-  Uint16,
-  Uint32,
-  Uint64,
-  Utf8,
-  makeData,
-  vectorFromArray,
-  type DataType as ArrowDataType,
-  type Vector as ArrowVector,
-} from 'apache-arrow';
+  decimal as makeDecimal, field as makeField, schema as makeSchema, struct,
+  timestamp as makeTimestamp, RecordBatch, Table as ArrowTable, vectorFromArray, vectorFromBuffers,
+  type Schema as ArrowSchema, type VectorBuffers,
+  type DataType as ArrowDataType, type Vector as ArrowVector,
+} from 'arrow-typescript';
 import {
   copyEncodedLanceManifestFields,
   countManifestRows,
@@ -2920,48 +2878,48 @@ function dictionaryValueType(logicalType: string): string {
 
 function arrowPrimitiveType(logicalType: string): ArrowDataType {
   logicalType = dictionaryValueType(logicalType);
-  if (logicalType === 'null') return new Null();
-  if (logicalType === 'bool') return new Bool();
-  if (logicalType === 'int8') return new Int8();
-  if (logicalType === 'int16') return new Int16();
+  if (logicalType === 'null') return 'null';
+  if (logicalType === 'bool') return 'bool';
+  if (logicalType === 'int8') return 'int8';
+  if (logicalType === 'int16') return 'int16';
   if (logicalType === 'int32' || logicalType === 'date32:day' || logicalType === 'time32:s' || logicalType === 'time32:ms') {
-    if (logicalType === 'date32:day') return new DateDay();
-    if (logicalType === 'time32:s') return new TimeSecond();
-    if (logicalType === 'time32:ms') return new TimeMillisecond();
-    return new Int32();
+    if (logicalType === 'date32:day') return 'date32';
+    if (logicalType === 'time32:s') return { kind: 'time', unit: 's' };
+    if (logicalType === 'time32:ms') return { kind: 'time', unit: 'ms' };
+    return 'int32';
   }
-  if (logicalType === 'int64') return new Int64();
-  if (logicalType === 'uint8') return new Uint8();
-  if (logicalType === 'uint16') return new Uint16();
-  if (logicalType === 'uint32') return new Uint32();
-  if (logicalType === 'uint64') return new Uint64();
-  if (logicalType === 'halffloat') return new Float16();
-  if (logicalType === 'float') return new Float32();
-  if (logicalType === 'double') return new Float64();
-  if (logicalType === 'lance.bfloat16') return new FixedSizeBinary(2);
-  if (logicalType === 'string') return new Utf8();
-  if (logicalType === 'large_string') return new LargeUtf8();
-  if (logicalType === 'binary') return new Binary();
-  if (logicalType === 'large_binary' || logicalType === 'json') return new LargeBinary();
-  if (logicalType === 'date64:ms') return new DateMillisecond();
-  if (logicalType === 'time64:us') return new TimeMicrosecond();
-  if (logicalType === 'time64:ns') return new TimeNanosecond();
-  if (logicalType === 'duration:s') return new DurationSecond();
-  if (logicalType === 'duration:ms') return new DurationMillisecond();
-  if (logicalType === 'duration:us') return new DurationMicrosecond();
-  if (logicalType === 'duration:ns') return new DurationNanosecond();
+  if (logicalType === 'int64') return 'int64';
+  if (logicalType === 'uint8') return 'uint8';
+  if (logicalType === 'uint16') return 'uint16';
+  if (logicalType === 'uint32') return 'uint32';
+  if (logicalType === 'uint64') return 'uint64';
+  if (logicalType === 'halffloat') return 'float16';
+  if (logicalType === 'float') return 'float32';
+  if (logicalType === 'double') return 'float64';
+  if (logicalType === 'lance.bfloat16') return { kind: 'fixedSizeBinary', byteWidth: 2 };
+  if (logicalType === 'string') return 'utf8';
+  if (logicalType === 'large_string') return 'largeUtf8';
+  if (logicalType === 'binary') return 'binary';
+  if (logicalType === 'large_binary' || logicalType === 'json') return 'largeBinary';
+  if (logicalType === 'date64:ms') return 'date64';
+  if (logicalType === 'time64:us') return { kind: 'time', unit: 'us' };
+  if (logicalType === 'time64:ns') return { kind: 'time', unit: 'ns' };
+  if (logicalType === 'duration:s') return { kind: 'duration', unit: 's' };
+  if (logicalType === 'duration:ms') return { kind: 'duration', unit: 'ms' };
+  if (logicalType === 'duration:us') return { kind: 'duration', unit: 'us' };
+  if (logicalType === 'duration:ns') return { kind: 'duration', unit: 'ns' };
   const timestamp = /^timestamp:(s|ms|us|ns)(?::(.*))?$/u.exec(logicalType);
   if (timestamp !== null) {
     const timezone = timestamp[2] === '-' ? undefined : timestamp[2] || undefined;
-    if (timestamp[1] === 's') return new TimestampSecond(timezone);
-    if (timestamp[1] === 'ms') return new TimestampMillisecond(timezone);
-    if (timestamp[1] === 'us') return new TimestampMicrosecond(timezone);
-    return new TimestampNanosecond(timezone);
+    if (timestamp[1] === 's') return makeTimestamp('s', timezone);
+    if (timestamp[1] === 'ms') return makeTimestamp('ms', timezone);
+    if (timestamp[1] === 'us') return makeTimestamp('us', timezone);
+    return makeTimestamp('ns', timezone);
   }
   const decimal = parseLanceDecimalType(logicalType);
-  if (decimal !== undefined) return new Decimal(decimal.scale, decimal.precision, decimal.bitWidth);
+  if (decimal !== undefined) return makeDecimal(decimal.precision, decimal.scale, decimal.bitWidth);
   const fixedBinary = /^fixed_size_binary:(\d+)$/u.exec(logicalType);
-  if (fixedBinary !== null) return new FixedSizeBinary(Number(fixedBinary[1]));
+  if (fixedBinary !== null) return { kind: 'fixedSizeBinary', byteWidth: Number(fixedBinary[1]) };
   throw new LanceError('UNSUPPORTED_FEATURE', `Arrow projection does not support Lance type ${logicalType}`);
 }
 
@@ -2976,22 +2934,23 @@ function arrowLogicalType(
   const fixedSizeList = fixedSizeListType(logicalType);
   if (fixedSizeList === undefined) return arrowPrimitiveType(logicalType);
   const childMetadata = fixedSizeList.itemType === 'lance.bfloat16'
-    ? new Map([['ARROW:extension:name', 'lance.bfloat16']])
+    ? { 'ARROW:extension:name': 'lance.bfloat16' }
     : undefined;
-  return new FixedSizeList(
-    fixedSizeList.dimension,
-    new ArrowField(
+  return {
+    kind: 'fixedSizeList',
+    size: fixedSizeList.dimension,
+    child: makeField(
       'item',
       arrowLogicalType(fixedSizeList.itemType, depth + 1, itemNullability),
       itemNullability[depth] ?? true,
       childMetadata,
     ),
-  );
+  };
 }
 
-function arrowFieldMetadata(field: LanceManifest['fields'][number]): Map<string, string> {
+function arrowFieldMetadata(field: LanceManifest['fields'][number]): Record<string, string> {
   const decoder = new TextDecoder();
-  return new Map([...field.metadata].map(([key, value]) => [key, decoder.decode(value)]));
+  return Object.fromEntries([...field.metadata].map(([key, value]) => [key, decoder.decode(value)]));
 }
 
 function fixedSizeListItemNullabilityMatches(
@@ -3016,10 +2975,10 @@ export function arrowFieldType(
 function arrowFieldOutputMetadata(
   field: LanceManifest['fields'][number],
   jsonOutput: LanceJsonOutput,
-): Map<string, string> {
+): Record<string, string> {
   const metadata = arrowFieldMetadata(field);
   if (field.logicalType === 'json' && jsonOutput !== 'binary') {
-    metadata.set('ARROW:extension:name', 'arrow.json');
+    metadata['ARROW:extension:name'] = 'arrow.json';
   }
   return metadata;
 }
@@ -3030,10 +2989,10 @@ function arrowFieldTypeForJsonOutput(
   jsonOutput: LanceJsonOutput,
   depth = 0,
 ): ArrowDataType {
-  if (isBlobField(field)) return new LargeBinary();
+  if (isBlobField(field)) return 'largeBinary';
   if (field.kind === 'leaf') {
     if (field.logicalType === 'json' && jsonOutput !== 'binary') {
-      return jsonOutput === 'large_text' ? new LargeUtf8() : new Utf8();
+      return jsonOutput === 'large_text' ? 'largeUtf8' : 'utf8';
     }
     const fixedSizeList = fixedSizeListType(field.logicalType);
     if (fixedSizeList === undefined) return arrowPrimitiveType(field.logicalType);
@@ -3046,8 +3005,8 @@ function arrowFieldTypeForJsonOutput(
   if (field.kind === 'parent') {
     const children = structChildFields(field, fields);
     if (depth >= 64) throw new LanceError('UNSUPPORTED_FEATURE', 'Nested struct depth exceeds the supported limit');
-    return new Struct(children.map((child) =>
-      new ArrowField(
+    return struct(children.map((child) =>
+      makeField(
         child.name,
         arrowFieldTypeForJsonOutput(child, fields, jsonOutput, depth + 1),
         child.nullable,
@@ -3056,25 +3015,29 @@ function arrowFieldTypeForJsonOutput(
   }
   if (field.kind === 'repeated' && field.logicalType === 'map') {
     const entries = mapEntriesField(field, fields);
-    return new Map_(new ArrowField(
+    const pair = structChildFields(entries, fields);
+    if (pair.length !== 2 || pair[0]!.nullable) {
+      throw new LanceError('CORRUPT_FILE', 'Map entries require a non-nullable key and a value');
+    }
+    return { kind: 'map', child: makeField(
       entries.name,
-      arrowFieldTypeForJsonOutput(entries, fields, jsonOutput, depth + 1) as Struct,
+      arrowFieldTypeForJsonOutput(entries, fields, jsonOutput, depth + 1),
       entries.nullable,
       arrowFieldOutputMetadata(entries, jsonOutput),
-    ), false);
+    ), keysSorted: false };
   }
   if (field.kind !== 'repeated' || !isListLogicalType(field.logicalType)) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Arrow batches currently require primitive or list fields');
   }
   if (depth >= 64) throw new LanceError('UNSUPPORTED_FEATURE', 'Nested list depth exceeds the supported limit');
   const child = listChildField(field, fields);
-  const valueField = new ArrowField(
+  const valueField = makeField(
     child.name,
     arrowFieldTypeForJsonOutput(child, fields, jsonOutput, depth + 1),
     child.nullable,
     arrowFieldOutputMetadata(child, jsonOutput),
   );
-  return isLargeListLogicalType(field.logicalType) ? new LargeList(valueField) : new List(valueField);
+  return { kind: isLargeListLogicalType(field.logicalType) ? 'largeList' : 'list', child: valueField };
 }
 
 function arrowValidity(values: readonly unknown[]): { readonly nullCount: number; readonly nullBitmap?: Uint8Array } {
@@ -3108,8 +3071,7 @@ export function makeArrowPrimitiveVector(
   logicalType = dictionaryValueType(logicalType);
   const type = arrowPrimitiveType(logicalType);
   const validity = arrowValidity(values);
-  const props: Record<string, unknown> = {
-    type,
+  const props: VectorBuffers = {
     length: values.length,
     nullCount: validity.nullCount,
     ...(validity.nullBitmap === undefined ? {} : { nullBitmap: validity.nullBitmap }),
@@ -3120,7 +3082,7 @@ export function makeArrowPrimitiveVector(
     typeof value === 'bigint' ? value : 0n;
 
   if (logicalType === 'null') {
-    return vectorFromArray(makeData(props as never)) as ArrowVector<ArrowDataType>;
+    return vectorFromBuffers(type, props);
   }
   if (logicalType === 'bool') {
     const data = new Uint8Array(Math.ceil(values.length / 8));
@@ -3206,7 +3168,7 @@ export function makeArrowPrimitiveVector(
     throw new LanceError('UNSUPPORTED_FEATURE', `Arrow vector construction does not support Lance type ${logicalType}`);
   }
 
-  return vectorFromArray(makeData(props as never)) as ArrowVector<ArrowDataType>;
+  return vectorFromBuffers(type, props);
 }
 
 function makeArrowFieldVector(
@@ -3248,13 +3210,12 @@ function makeArrowFieldVector(
         : (value as Readonly<Record<string, LanceScanValue>>)[child.name] ?? null);
       return makeArrowFieldVector(childValues, child, fields, jsonOutput);
     });
-    return vectorFromArray(makeData({
-      type: arrowFieldTypeForJsonOutput(field, fields, jsonOutput),
+    return vectorFromBuffers(arrowFieldTypeForJsonOutput(field, fields, jsonOutput), {
       length: values.length,
       nullCount: validity.nullCount,
       ...(validity.nullBitmap === undefined ? {} : { nullBitmap: validity.nullBitmap }),
-      children: childVectors.map((vector) => vector.data[0]!),
-    } as never)) as ArrowVector<ArrowDataType>;
+      children: childVectors,
+    });
   }
   if (field.kind === 'repeated' && field.logicalType === 'map') {
     const entries = mapEntriesField(field, fields);
@@ -3275,14 +3236,13 @@ function makeArrowFieldVector(
       offsets[index + 1] = entryValues.length;
     }
     const entriesVector = makeArrowFieldVector(entryValues, entries, fields, jsonOutput);
-    return vectorFromArray(makeData({
-      type: arrowFieldTypeForJsonOutput(field, fields, jsonOutput),
+    return vectorFromBuffers(arrowFieldTypeForJsonOutput(field, fields, jsonOutput), {
       length: values.length,
       nullCount: validity.nullCount,
       ...(validity.nullBitmap === undefined ? {} : { nullBitmap: validity.nullBitmap }),
       valueOffsets: offsets,
-      child: entriesVector.data[0]!,
-    } as never)) as ArrowVector<ArrowDataType>;
+      children: [entriesVector],
+    });
   }
   if (field.kind !== 'repeated' || !isListLogicalType(field.logicalType)) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Arrow vector construction requires a primitive field or list');
@@ -3308,15 +3268,13 @@ function makeArrowFieldVector(
     }
   }
   const childVector = makeArrowFieldVector(childValues, child, fields, jsonOutput);
-  const listData = makeData({
-    type: listType,
+  return vectorFromBuffers(listType, {
     length: values.length,
     nullCount: validity.nullCount,
     ...(validity.nullBitmap === undefined ? {} : { nullBitmap: validity.nullBitmap }),
     valueOffsets: listOffsets,
-    child: childVector.data[0]!,
-  } as never);
-  return vectorFromArray(listData) as ArrowVector<ArrowDataType>;
+    children: [childVector],
+  });
 }
 
 function makeArrowFixedSizeListVector(
@@ -3347,13 +3305,12 @@ function makeArrowFixedSizeListVector(
     ? makeArrowPrimitiveVector(childValues as readonly LancePrimitiveValue[], fixedSizeList.itemType)
     : makeArrowFixedSizeListVector(childValues, fixedSizeList.itemType, itemNullability, depth + 1);
   const validity = arrowValidity(values);
-  return vectorFromArray(makeData({
-    type: arrowLogicalType(logicalType, depth, itemNullability),
+  return vectorFromBuffers(arrowLogicalType(logicalType, depth, itemNullability), {
     length: values.length,
     nullCount: validity.nullCount,
     ...(validity.nullBitmap === undefined ? {} : { nullBitmap: validity.nullBitmap }),
-    child: childVector.data[0]!,
-  } as never)) as ArrowVector<ArrowDataType>;
+    children: [childVector],
+  });
 }
 
 function normalizeSparseListLayers(
@@ -5082,38 +5039,10 @@ class LegacyV1ListValueCursor implements LegacyValueCursor {
 
 function makeArrowRecordBatches(
   schema: ArrowSchema,
-  fields: readonly ArrowField[],
-  vectors: readonly ArrowVector<ArrowDataType>[],
+  vectors: readonly ArrowVector[],
   numRows: number,
 ): readonly RecordBatch[] {
-  const batches: RecordBatch[] = [];
-  let rowOffset = 0;
-  while (rowOffset < numRows) {
-    const segments = vectors.map((vector) => {
-      let sourceOffset = 0;
-      for (const data of vector.data) {
-        if (rowOffset < sourceOffset + data.length) {
-          const localOffset = rowOffset - sourceOffset;
-          return data.slice(localOffset, data.length - localOffset);
-        }
-        sourceOffset += data.length;
-      }
-      throw new LanceError('INTERNAL_ERROR', 'Arrow vector chunks do not cover the batch row count');
-    });
-    const segmentLength = Math.min(...segments.map((segment) => segment.length));
-    if (segmentLength < 1) {
-      throw new LanceError('INTERNAL_ERROR', 'Arrow vector chunk has no rows');
-    }
-    const data = makeData({
-      type: new Struct([...fields]),
-      length: segmentLength,
-      nullCount: 0,
-      children: segments.map((segment) => segment.slice(0, segmentLength)),
-    });
-    batches.push(new RecordBatch(schema, data));
-    rowOffset += segmentLength;
-  }
-  return batches;
+  return numRows === 0 ? [] : [makeArrowRecordBatch(schema, vectors, numRows)];
 }
 
 const ARROW_VALIDITY_BYTES_PER_ROW = 1 / 8;
@@ -5265,23 +5194,16 @@ function estimateArrowBatchRanges(
 
 function makeArrowRecordBatch(
   schema: ArrowSchema,
-  fields: readonly ArrowField[],
-  vectors: readonly ArrowVector<ArrowDataType>[],
+  vectors: readonly ArrowVector[],
   numRows: number,
 ): RecordBatch {
-  const children = vectors.map((vector) => {
-    const data = vector.data[0];
-    if (data === undefined || vector.data.length !== 1 || data.length !== numRows) {
-      throw new LanceError('INTERNAL_ERROR', 'Arrow take vectors must form one aligned record batch');
+  for (const [index, vector] of vectors.entries()) {
+    const field = schema.fields[index]!;
+    if (!field.nullable && vector.nullCount) {
+      throw new LanceError('CORRUPT_FILE', `Missing values in required field ${field.name}`);
     }
-    return data;
-  });
-  return new RecordBatch(schema, makeData({
-    type: new Struct([...fields]),
-    length: numRows,
-    nullCount: 0,
-    children,
-  }));
+  }
+  return new RecordBatch(schema, vectors, numRows);
 }
 
 function validateRelativeDataPath(path: string): string {
@@ -8164,7 +8086,6 @@ export class LanceDataset {
 
   private async *scanFlatPrimitiveBatches(
     fields: readonly LanceManifest['fields'][number][],
-    arrowFields: readonly ArrowField[],
     schema: ArrowSchema,
     batchSize: number,
     jsonOutput: ReturnType<typeof resolveJsonOutput>,
@@ -8217,7 +8138,7 @@ export class LanceDataset {
             const vectors = columns.map((values, index) =>
               makeArrowFieldVector(values, fields[index]!, this.manifest.fields, jsonOutput));
             let offset = 0;
-            for (const batch of makeArrowRecordBatches(schema, arrowFields, vectors, count)) {
+            for (const batch of makeArrowRecordBatches(schema, vectors, count)) {
               yield { batch, rowIndices: includeRowIndices ? rowIndices.slice(offset, offset + batch.numRows) : [] };
               offset += batch.numRows;
             }
@@ -8262,13 +8183,13 @@ export class LanceDataset {
       return field;
     });
     const arrowFields = fields.map((field) =>
-      new ArrowField(
+      makeField(
         field.name,
         arrowFieldTypeForJsonOutput(field, this.manifest.fields, jsonOutput),
-        field.nullable,
+        field.nullable || hasNullableStructAncestor(field, this.manifest.fields),
         arrowFieldOutputMetadata(field, jsonOutput),
       ));
-    const schema = new ArrowSchema(arrowFields);
+    const schema = makeSchema(arrowFields);
     if (options.predicate !== undefined && options.filter !== undefined) {
       throw new LanceError('INVALID_ARGUMENT', 'Arrow batch scans accept either a predicate or a filter expression');
     }
@@ -8287,7 +8208,7 @@ export class LanceDataset {
           index !== undefined && index >= 0;
       }));
     if (flatPages) {
-      yield* this.scanFlatPrimitiveBatches(fields, arrowFields, schema, batchSize, jsonOutput,
+      yield* this.scanFlatPrimitiveBatches(fields, schema, batchSize, jsonOutput,
         includeRowIndices, options.signal);
       return;
     }
@@ -8333,7 +8254,7 @@ export class LanceDataset {
           const vectors: ArrowVector<ArrowDataType>[] = columns.map((values, index) =>
             makeArrowFieldVector(values, fields[index]!, this.manifest.fields, jsonOutput));
           let rowOffset = 0;
-          for (const batch of makeArrowRecordBatches(schema, arrowFields, vectors, rows)) {
+          for (const batch of makeArrowRecordBatches(schema, vectors, rows)) {
             const batchRowIndices = includeRowIndices
               ? rowIndices.slice(rowOffset, rowOffset + batch.numRows)
               : [];
@@ -8381,13 +8302,13 @@ export class LanceDataset {
     const readColumnByFieldId = new Map(readFieldIds.map((id, index) => [id, index]));
     const jsonOutput = resolveJsonOutput(options.jsonOutput);
     const arrowFields = fields.map((field) =>
-      new ArrowField(
+      makeField(
         field.name,
         arrowFieldTypeForJsonOutput(field, this.manifest.fields, jsonOutput),
-        field.nullable,
+        field.nullable || hasNullableStructAncestor(field, this.manifest.fields),
         arrowFieldOutputMetadata(field, jsonOutput),
       ));
-    const schema = new ArrowSchema(arrowFields);
+    const schema = makeSchema(arrowFields);
     const rowCount = await this.countRows(options);
     const canReadCandidatesByPage = this.canTakeFieldsByPage(readFields);
     const manifestFragmentIds = new Set(this.manifest.fragments.map((fragment) => fragment.id));
@@ -8513,7 +8434,7 @@ export class LanceDataset {
           return makeArrowFieldVector(segmentValues, fields[index]!, this.manifest.fields, jsonOutput);
         });
         let rowOffset = 0;
-        for (const batch of makeArrowRecordBatches(schema, arrowFields, vectors, numRows)) {
+        for (const batch of makeArrowRecordBatches(schema, vectors, numRows)) {
           const start = range.start + rowOffset;
           const rowIndices = includeRowIndices ? outputRowIndices.slice(start, start + batch.numRows) : [];
           batches.push({ batch, rowIndices });
@@ -10380,13 +10301,13 @@ export class LanceDataset {
     });
     const jsonOutput = resolveJsonOutput(options.jsonOutput);
     const arrowFields = fields.map((field) =>
-      new ArrowField(
+      makeField(
         field.name,
         arrowFieldTypeForJsonOutput(field, this.manifest.fields, jsonOutput),
-        field.nullable,
+        field.nullable || hasNullableStructAncestor(field, this.manifest.fields),
         arrowFieldOutputMetadata(field, jsonOutput),
       ));
-    const schema = new ArrowSchema(arrowFields);
+    const schema = makeSchema(arrowFields);
     const normalizedIndices = rowIndices.map((value) => {
       if (typeof value === 'bigint') {
         if (value < 0n) throw new LanceError('INVALID_ARGUMENT', 'Lance row indices must be non-negative');
@@ -10400,7 +10321,7 @@ export class LanceDataset {
     const columns = await this.readSelectedRowsByVisibleIndices(normalizedIndices, fields, options);
     const vectors = columns.map((values, index) =>
       makeArrowFieldVector(values, fields[index]!, this.manifest.fields, jsonOutput));
-    return makeArrowRecordBatch(schema, arrowFields, vectors, normalizedIndices.length);
+    return makeArrowRecordBatch(schema, vectors, normalizedIndices.length);
   }
 
   private async searchFilterAddresses(options: {
@@ -10988,18 +10909,18 @@ export class LanceDataset {
       fieldIds,
       options.signal === undefined ? {} : { signal: options.signal },
     );
-    const scoreField = new ArrowField('_score', new Float32(), false);
+    const scoreField = makeField('_score', 'float32', false);
     const arrowFields = [...selectedRows.schema.fields, scoreField];
-    const arrowSchema = new ArrowSchema(arrowFields);
+    const arrowSchema = makeSchema(arrowFields);
     const vectors: ArrowVector<ArrowDataType>[] = [];
     for (let index = 0; index < selectedRows.numCols; index += 1) {
       const vector = selectedRows.getChildAt(index);
       if (vector === null) throw new LanceError('INTERNAL_ERROR', 'Selected FTS result is missing an output column');
       vectors.push(vector as ArrowVector<ArrowDataType>);
     }
-    vectors.push(vectorFromArray(pageCandidates.map((candidate) => candidate.score), new Float32()) as ArrowVector<ArrowDataType>);
+    vectors.push(vectorFromArray(pageCandidates.map((candidate) => candidate.score), 'float32') as ArrowVector<ArrowDataType>);
     return {
-      batch: makeArrowRecordBatch(arrowSchema, arrowFields, vectors, pageCandidates.length),
+      batch: makeArrowRecordBatch(arrowSchema, vectors, pageCandidates.length),
       ...(nextCursor === undefined ? {} : { nextCursor }),
     };
   }
@@ -11158,11 +11079,11 @@ export class LanceDataset {
 
     const metric = indexedMetric ?? options.metric ?? fallbackMetric ?? 'l2';
     const vectorAt = (column: ArrowVector<ArrowDataType>, index: number): readonly number[] | undefined => {
-      const row = column.get(index) as ArrowVector<ArrowDataType> | null;
+      const row = column.get(index) as readonly unknown[] | null;
       if (row === null) return undefined;
       const vector: number[] = [];
       for (let dimension = 0; dimension < vectorType.dimension; dimension += 1) {
-        const rawValue = row.get(dimension);
+        const rawValue = row[dimension];
         const value = vectorType.itemType === 'lance.bfloat16' ? bfloat16BytesToNumber(rawValue) : rawValue;
         if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
         vector.push(value);
@@ -11344,17 +11265,17 @@ export class LanceDataset {
       }
     }
     const selectedRows = await this.take(selectedIndices, fieldIds, options.signal === undefined ? {} : { signal: options.signal });
-    const distanceField = new ArrowField('_distance', new Float32(), false);
+    const distanceField = makeField('_distance', 'float32', false);
     const arrowFields = [...selectedRows.schema.fields, distanceField];
-    const arrowSchema = new ArrowSchema(arrowFields);
+    const arrowSchema = makeSchema(arrowFields);
     const vectors: ArrowVector<ArrowDataType>[] = [];
     for (let index = 0; index < selectedRows.numCols; index += 1) {
       const vector = selectedRows.getChildAt(index);
       if (vector === null) throw new LanceError('INTERNAL_ERROR', 'Selected vector result is missing an output column');
       vectors.push(vector as ArrowVector<ArrowDataType>);
     }
-    vectors.push(vectorFromArray(candidates.map((candidate) => candidate.distance), new Float32()) as ArrowVector<ArrowDataType>);
-    return makeArrowRecordBatch(arrowSchema, arrowFields, vectors, candidates.length);
+    vectors.push(vectorFromArray(candidates.map((candidate) => candidate.distance), 'float32') as ArrowVector<ArrowDataType>);
+    return makeArrowRecordBatch(arrowSchema, vectors, candidates.length);
   }
 
   /** Searches a batch of vectors and groups nearest rows by input query index. */
@@ -11421,7 +11342,7 @@ export class LanceDataset {
     options.signal?.throwIfAborted();
     const filterAddresses = await this.searchFilterAddresses(options);
 
-    const queryIndexField = new ArrowField('query_index', new Int32(), false);
+    const queryIndexField = makeField('query_index', 'int32', false);
     if (queries.length === 0) {
       const emptyRows = await this.take(
         [],
@@ -11430,10 +11351,10 @@ export class LanceDataset {
       );
       const fields = [
         ...emptyRows.schema.fields,
-        new ArrowField('_distance', new Float32(), false),
+        makeField('_distance', 'float32', false),
         queryIndexField,
       ];
-      return new ArrowTable(new ArrowSchema(fields), []);
+      return new ArrowTable(makeSchema(fields), []);
     }
 
     let resultSchema: ArrowSchema | undefined;
@@ -11443,7 +11364,7 @@ export class LanceDataset {
       const values = query instanceof Float32Array || query instanceof Float64Array ? Array.from(query) : query;
       const result = await this.searchVectorInternal(fieldId, values, options, true, filterAddresses);
       const fields = [...result.schema.fields, queryIndexField];
-      const schema = new ArrowSchema(fields);
+      const schema = makeSchema(fields);
       const vectors: ArrowVector<ArrowDataType>[] = [];
       for (let index = 0; index < result.numCols; index += 1) {
         const vector = result.getChildAt(index);
@@ -11454,9 +11375,9 @@ export class LanceDataset {
       }
       vectors.push(vectorFromArray(
         new Array(result.numRows).fill(queryIndex),
-        new Int32(),
+        'int32',
       ) as ArrowVector<ArrowDataType>);
-      resultBatches.push(makeArrowRecordBatch(schema, fields, vectors, result.numRows));
+      resultBatches.push(makeArrowRecordBatch(schema, vectors, result.numRows));
       resultSchema ??= schema;
     }
 

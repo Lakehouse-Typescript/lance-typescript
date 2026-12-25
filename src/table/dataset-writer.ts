@@ -1,36 +1,7 @@
 import {
-  Binary,
-  BinaryView,
-  Bool,
-  Date_,
-  DateUnit,
-  Decimal,
-  Dictionary,
-  Duration,
-  Field as ArrowField,
-  FixedSizeBinary,
-  FixedSizeList,
-  Float,
-  Int,
-  LargeBinary,
-  LargeList,
-  LargeUtf8,
-  List,
-  Map_,
-  Null,
-  RecordBatch,
-  Struct,
-  Table,
-  Precision,
-  Time,
-  TimeUnit,
-  Timestamp,
-  Utf8,
-  Utf8View,
-  Vector,
-  type DataType as ArrowDataType,
-  type Vector as ArrowVector,
-} from 'apache-arrow';
+  RecordBatch, Table, type Field as ArrowField, type DataType as ArrowDataType,
+  type Metadata, type Vector as ArrowVector,
+} from 'arrow-typescript';
 import { LanceError } from '../errors.js';
 import { uuidV4 } from '../uuid.js';
 import { lanceLogicalTypeUsesDecimal32Or64, parseLanceDecimalType } from '../file/decimal.js';
@@ -404,83 +375,57 @@ function metadataBytes(metadata: ReadonlyMap<string, string>): ReadonlyMap<strin
   return encoded;
 }
 
-function arrowTimeUnit(unit: TimeUnit): string {
-  switch (unit) {
-    case TimeUnit.SECOND: return 's';
-    case TimeUnit.MILLISECOND: return 'ms';
-    case TimeUnit.MICROSECOND: return 'us';
-    case TimeUnit.NANOSECOND: return 'ns';
-    default: throw new LanceError('INVALID_ARGUMENT', 'Arrow time unit is invalid');
-  }
-}
-
 function arrowPrimitiveType(type: ArrowDataType): string {
-  if (type instanceof Dictionary) {
-    return arrowPrimitiveType(type.dictionary);
+  if (typeof type === 'string') {
+    const logical: Partial<Record<typeof type, string>> = {
+      float16: 'halffloat', float32: 'float', float64: 'double',
+      utf8: 'string', largeUtf8: 'large_string', largeBinary: 'large_binary',
+      date32: 'date32:day', date64: 'date64:ms',
+    };
+    return logical[type] ?? type;
   }
-  if (type instanceof Null) return 'null';
-  if (type instanceof Bool) return 'bool';
-  if (type instanceof Int && [8, 16, 32, 64].includes(type.bitWidth)) {
-    return `${type.isSigned ? 'int' : 'uint'}${type.bitWidth}`;
+  if (type.kind === 'time') return `time${type.unit === 's' || type.unit === 'ms' ? 32 : 64}:${type.unit}`;
+  if (type.kind === 'timestamp') return `timestamp:${type.unit}:${type.timezone || '-'}`;
+  if (type.kind === 'duration') return `duration:${type.unit}`;
+  if (type.kind === 'decimal') {
+    const logical = `decimal:${type.bitWidth}:${type.precision}:${type.scale}`;
+    parseLanceDecimalType(logical, 'INVALID_ARGUMENT');
+    return logical;
   }
-  if (type instanceof Float) {
-    switch (type.precision) {
-      case Precision.HALF: return 'halffloat';
-      case Precision.SINGLE: return 'float';
-      case Precision.DOUBLE: return 'double';
-    }
-  }
-  if (type instanceof Utf8 || type instanceof Utf8View) return 'string';
-  if (type instanceof LargeUtf8) return 'large_string';
-  if (type instanceof Binary || type instanceof BinaryView) return 'binary';
-  if (type instanceof LargeBinary) return 'large_binary';
-  if (type instanceof Date_) {
-    if (type.unit === DateUnit.DAY) return 'date32:day';
-    if (type.unit === DateUnit.MILLISECOND) return 'date64:ms';
-  }
-  if (type instanceof Time) return `time${type.bitWidth}:${arrowTimeUnit(type.unit)}`;
-  if (type instanceof Timestamp) return `timestamp:${arrowTimeUnit(type.unit)}:${type.timezone || '-'}`;
-  if (type instanceof Duration) return `duration:${arrowTimeUnit(type.unit)}`;
-  if (type instanceof Decimal) {
-    const logicalType = `decimal:${type.bitWidth}:${type.precision}:${type.scale}`;
-    parseLanceDecimalType(logicalType, 'INVALID_ARGUMENT');
-    return logicalType;
-  }
-  if (type instanceof FixedSizeBinary) return `fixed_size_binary:${type.byteWidth}`;
-  throw new LanceError('UNSUPPORTED_FEATURE', `Arrow table creation does not support ${type.toString()}`);
+  if (type.kind === 'fixedSizeBinary') return `fixed_size_binary:${type.byteWidth}`;
+  throw new LanceError('UNSUPPORTED_FEATURE', `Arrow table creation does not support ${type.kind}`);
 }
 
 function arrowFieldLogicalType(field: ArrowField): string {
-  const extensionName = field.metadata.get('ARROW:extension:name');
+  const extensionName = field.metadata['ARROW:extension:name'];
   if (extensionName === 'lance.json') {
-    if (!(field.type instanceof LargeBinary)) {
+    if (field.type !== 'largeBinary') {
       throw new LanceError('INVALID_ARGUMENT', 'Lance JSON fields require LargeBinary JSONB values');
     }
     return 'json';
   }
   if (extensionName === 'arrow.json') {
-    if (!(field.type instanceof Utf8) && !(field.type instanceof Utf8View) &&
-        !(field.type instanceof LargeUtf8)) {
-      throw new LanceError('INVALID_ARGUMENT', 'Arrow JSON text fields require Utf8, Utf8View, or LargeUtf8 values');
+    if (field.type !== 'utf8' && field.type !== 'largeUtf8') {
+      throw new LanceError('INVALID_ARGUMENT', 'Arrow JSON text fields require Utf8 or LargeUtf8 values');
     }
     return 'json';
   }
-  if (field.type instanceof FixedSizeList) {
-    return `fixed_size_list:${arrowFieldLogicalType(field.type.valueField)}:${field.type.listSize}`;
+  if ((typeof field.type === 'object' && field.type.kind === 'fixedSizeList')) {
+    return `fixed_size_list:${arrowFieldLogicalType(field.type.child)}:${field.type.size}`;
   }
-  if (field.type instanceof FixedSizeBinary && field.type.byteWidth === 2 &&
-      field.metadata.get('ARROW:extension:name') === 'lance.bfloat16') {
+  if ((typeof field.type === 'object' && field.type.kind === 'fixedSizeBinary') && field.type.byteWidth === 2 &&
+      field.metadata['ARROW:extension:name'] === 'lance.bfloat16') {
     return 'lance.bfloat16';
   }
   return arrowPrimitiveType(field.type);
 }
 
 function arrowFixedSizeListLogicalType(field: ArrowField): string {
-  if (!(field.type instanceof FixedSizeList)) {
+  if (!((typeof field.type === 'object' && field.type.kind === 'fixedSizeList'))) {
     throw new LanceError('INTERNAL_ERROR', 'Arrow FixedSizeList schema conversion requires a FixedSizeList field');
   }
   let scalarField = field;
-  while (scalarField.type instanceof FixedSizeList) scalarField = scalarField.type.valueField;
+  while ((typeof scalarField.type === 'object' && scalarField.type.kind === 'fixedSizeList')) scalarField = scalarField.type.child;
   const scalarLogicalType = arrowFieldLogicalType(scalarField);
   if (scalarLogicalType === 'string' || scalarLogicalType === 'large_string' || scalarLogicalType === 'binary' ||
       scalarLogicalType === 'large_binary' || scalarLogicalType === 'json') {
@@ -496,16 +441,16 @@ function arrowField(
   kind: LanceFieldDescriptor['kind'],
   logicalType: string,
 ): LanceFieldDescriptor {
-  const fieldMetadata = new Map(field.metadata);
+  const fieldMetadata = new Map(Object.entries(field.metadata));
   if (fieldMetadata.get('ARROW:extension:name') === 'arrow.json') {
     fieldMetadata.set('ARROW:extension:name', 'lance.json');
   }
-  if (field.type instanceof FixedSizeList) {
+  if ((typeof field.type === 'object' && field.type.kind === 'fixedSizeList')) {
     const itemNullability: string[] = [];
     let itemType: ArrowDataType = field.type;
-    while (itemType instanceof FixedSizeList) {
-      itemNullability.push(itemType.valueField.nullable ? '1' : '0');
-      itemType = itemType.valueType;
+    while ((typeof itemType === 'object' && itemType.kind === 'fixedSizeList')) {
+      itemNullability.push(itemType.child.nullable ? '1' : '0');
+      itemType = itemType.child.type;
     }
     fieldMetadata.set(FIXED_SIZE_LIST_ITEM_NULLABILITY_METADATA_KEY, itemNullability.join(','));
   }
@@ -526,24 +471,24 @@ function appendArrowListChild(
   fields: LanceFieldDescriptor[],
   allocateId: () => number,
 ): void {
-  if (field.type instanceof List || field.type instanceof LargeList) {
+  if ((typeof field.type === 'object' && field.type.kind === 'list') || (typeof field.type === 'object' && field.type.kind === 'largeList')) {
     const id = allocateId();
     const descriptor = arrowField(
       field,
       id,
       parentId,
       'repeated',
-      field.type instanceof LargeList ? 'large_list' : 'list',
+      (typeof field.type === 'object' && field.type.kind === 'largeList') ? 'large_list' : 'list',
     );
     fields.push(descriptor);
-    appendArrowListChild(field.type.valueField, id, fields, allocateId);
+    appendArrowListChild(field.type.child, id, fields, allocateId);
     return;
   }
-  if (field.type instanceof Struct) {
+  if ((typeof field.type === 'object' && field.type.kind === 'struct')) {
     appendArrowStructChild(field, parentId, fields, allocateId);
     return;
   }
-  if (field.type instanceof FixedSizeList) {
+  if ((typeof field.type === 'object' && field.type.kind === 'fixedSizeList')) {
     const id = allocateId();
     fields.push(arrowField(
       field,
@@ -554,7 +499,7 @@ function appendArrowListChild(
     ));
     return;
   }
-  if (field.type instanceof Map_) {
+  if ((typeof field.type === 'object' && field.type.kind === 'map')) {
     appendArrowMapField(field, parentId, fields, allocateId);
     return;
   }
@@ -568,41 +513,41 @@ function appendArrowMapEntries(
   fields: LanceFieldDescriptor[],
   allocateId: () => number,
 ): void {
-  if (!(field.type instanceof Struct) || field.type.children.length !== 2 ||
-      field.type.children[0]!.name !== 'key' || field.type.children[1]!.name !== 'value' ||
-      field.nullable || field.type.children[0]!.nullable) {
+  if (!((typeof field.type === 'object' && field.type.kind === 'struct')) || field.type.fields.length !== 2 ||
+      field.type.fields[0]!.name !== 'key' || field.type.fields[1]!.name !== 'value' ||
+      field.nullable || field.type.fields[0]!.nullable) {
     throw new LanceError('INVALID_ARGUMENT', 'Arrow Map entries require a non-nullable key/value Struct');
   }
   const entriesId = allocateId();
   fields.push(arrowField(field, entriesId, parentId, 'parent', 'struct'));
-  const [key, value] = field.type.children;
+  const [key, value] = field.type.fields;
   if (key === undefined || value === undefined || key.nullable) {
     throw new LanceError('INVALID_ARGUMENT', 'Arrow Map entries require a non-nullable key field and value field');
   }
-  if (key.type instanceof Null || key.type instanceof Struct || key.type instanceof List ||
-      key.type instanceof LargeList || key.type instanceof FixedSizeList || key.type instanceof Map_) {
+  if (key.type === 'null' || (typeof key.type === 'object' && key.type.kind === 'struct') || (typeof key.type === 'object' && key.type.kind === 'list') ||
+      (typeof key.type === 'object' && key.type.kind === 'largeList') || (typeof key.type === 'object' && key.type.kind === 'fixedSizeList') || (typeof key.type === 'object' && key.type.kind === 'map')) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Arrow Map keys currently require primitive scalar types');
   }
   fields.push(arrowField(key, allocateId(), entriesId, 'leaf', arrowFieldLogicalType(key)));
-  if (value.type instanceof Map_) {
+  if ((typeof value.type === 'object' && value.type.kind === 'map')) {
     appendArrowMapField(value, entriesId, fields, allocateId);
     return;
   }
-  const assertMapStructType = (type: Struct, listDepth = 0): void => {
-    if (type.children.length === 0) {
+  const assertMapStructType = (type: Extract<ArrowDataType, { kind: 'struct' }>, listDepth = 0): void => {
+    if (type.fields.length === 0) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Arrow Map List Struct values require supported leaves');
     }
-    for (const child of type.children) {
-      if (child.type instanceof Struct) {
+    for (const child of type.fields) {
+      if ((typeof child.type === 'object' && child.type.kind === 'struct')) {
         assertMapStructType(child.type, listDepth);
-      } else if (child.type instanceof List || child.type instanceof LargeList) {
+      } else if ((typeof child.type === 'object' && child.type.kind === 'list') || (typeof child.type === 'object' && child.type.kind === 'largeList')) {
         if (listDepth >= MAX_NESTED_REPEATED_FIELD_DEPTH) {
           throw new LanceError('UNSUPPORTED_FEATURE', 'Arrow Map Struct values exceed the supported nesting depth');
         }
-        assertMapStructListType(child.type.valueField, listDepth + 1);
-      } else if (child.type instanceof FixedSizeList) {
+        assertMapStructListType(child.type.child, listDepth + 1);
+      } else if ((typeof child.type === 'object' && child.type.kind === 'fixedSizeList')) {
         arrowFixedSizeListLogicalType(child);
-      } else if (child.type instanceof Map_) {
+      } else if ((typeof child.type === 'object' && child.type.kind === 'map')) {
         assertMapValueType(child, listDepth);
       } else {
         arrowFieldLogicalType(child);
@@ -610,22 +555,22 @@ function appendArrowMapEntries(
     }
   };
   const assertMapStructListType = (field: ArrowField, listDepth: number): void => {
-    if (field.type instanceof List || field.type instanceof LargeList) {
+    if ((typeof field.type === 'object' && field.type.kind === 'list') || (typeof field.type === 'object' && field.type.kind === 'largeList')) {
       if (listDepth >= MAX_NESTED_REPEATED_FIELD_DEPTH) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Arrow Map Struct values exceed the supported nesting depth');
       }
-      assertMapStructListType(field.type.valueField, listDepth + 1);
+      assertMapStructListType(field.type.child, listDepth + 1);
       return;
     }
-    if (field.type instanceof Struct) {
+    if ((typeof field.type === 'object' && field.type.kind === 'struct')) {
       assertMapStructType(field.type, listDepth);
       return;
     }
-    if (field.type instanceof FixedSizeList) {
+    if ((typeof field.type === 'object' && field.type.kind === 'fixedSizeList')) {
       arrowFixedSizeListLogicalType(field);
       return;
     }
-    if (field.type instanceof Map_) {
+    if ((typeof field.type === 'object' && field.type.kind === 'map')) {
       assertMapValueType(field, listDepth);
       return;
     }
@@ -633,26 +578,26 @@ function appendArrowMapEntries(
   };
   const assertMapValueType = (field: ArrowField, depth: number): void => {
     const type = field.type;
-    if (type instanceof List || type instanceof LargeList) {
+    if ((typeof type === 'object' && type.kind === 'list') || (typeof type === 'object' && type.kind === 'largeList')) {
       if (depth >= MAX_NESTED_REPEATED_FIELD_DEPTH) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Arrow Map values exceed the supported nesting depth');
       }
-      assertMapValueType(type.valueField, depth + 1);
+      assertMapValueType(type.child, depth + 1);
       return;
     }
-    if (type instanceof FixedSizeList) {
+    if ((typeof type === 'object' && type.kind === 'fixedSizeList')) {
       arrowFixedSizeListLogicalType(field);
       return;
     }
-    if (type instanceof Struct) {
+    if ((typeof type === 'object' && type.kind === 'struct')) {
       assertMapStructType(type);
       return;
     }
-    if (type instanceof Map_) return;
-    if (type instanceof Null) return;
+    if ((typeof type === 'object' && type.kind === 'map')) return;
+    if (type === 'null') return;
     arrowFieldLogicalType(field);
   };
-  if (value.type instanceof FixedSizeList) {
+  if ((typeof value.type === 'object' && value.type.kind === 'fixedSizeList')) {
     fields.push(arrowField(
       value,
       allocateId(),
@@ -660,14 +605,14 @@ function appendArrowMapEntries(
       'leaf',
       arrowFixedSizeListLogicalType(value),
     ));
-  } else if (value.type instanceof Struct) {
-    if (value.type.children.length === 0) {
+  } else if ((typeof value.type === 'object' && value.type.kind === 'struct')) {
+    if (value.type.fields.length === 0) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Arrow Map Struct values require at least one primitive leaf');
     }
     appendArrowStructChild(value, entriesId, fields, allocateId);
   } else {
     assertMapValueType(value, 0);
-    if (value.type instanceof List || value.type instanceof LargeList) {
+    if ((typeof value.type === 'object' && value.type.kind === 'list') || (typeof value.type === 'object' && value.type.kind === 'largeList')) {
       appendArrowListChild(value, entriesId, fields, allocateId);
     } else {
       fields.push(arrowField(value, allocateId(), entriesId, 'leaf', arrowFieldLogicalType(value)));
@@ -681,7 +626,7 @@ function appendArrowMapField(
   fields: LanceFieldDescriptor[],
   allocateId: () => number,
 ): void {
-  if (!(field.type instanceof Map_)) {
+  if (!((typeof field.type === 'object' && field.type.kind === 'map'))) {
     throw new LanceError('INTERNAL_ERROR', 'Recursive Arrow Map schema conversion requires a Map field');
   }
   if (field.type.keysSorted) {
@@ -689,7 +634,7 @@ function appendArrowMapField(
   }
   const id = allocateId();
   fields.push(arrowField(field, id, parentId, 'repeated', 'map'));
-  appendArrowMapEntries(field.type.children[0]!, id, fields, allocateId);
+  appendArrowMapEntries(field.type.child, id, fields, allocateId);
 }
 
 function appendArrowStructChild(
@@ -699,17 +644,17 @@ function appendArrowStructChild(
   allocateId: () => number,
 ): void {
   const id = allocateId();
-  if (field.type instanceof Struct) {
-    if (field.type.children.length === 0) {
+  if ((typeof field.type === 'object' && field.type.kind === 'struct')) {
+    if (field.type.fields.length === 0) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Empty Arrow Struct fields are not supported by this writer');
     }
     fields.push(arrowField(field, id, parentId, 'parent', 'struct'));
-    for (const child of field.type.children) {
+    for (const child of field.type.fields) {
       appendArrowStructChild(child, id, fields, allocateId);
     }
     return;
   }
-  if (field.type instanceof FixedSizeList) {
+  if ((typeof field.type === 'object' && field.type.kind === 'fixedSizeList')) {
     fields.push(arrowField(
       field,
       id,
@@ -719,15 +664,15 @@ function appendArrowStructChild(
     ));
     return;
   }
-  if (field.type instanceof Map_) {
+  if ((typeof field.type === 'object' && field.type.kind === 'map')) {
     if (field.type.keysSorted) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Arrow Map creation supports unordered keys');
     }
     fields.push(arrowField(field, id, parentId, 'repeated', 'map'));
-    appendArrowMapEntries(field.type.children[0]!, id, fields, allocateId);
+    appendArrowMapEntries(field.type.child, id, fields, allocateId);
     return;
   }
-  if (field.type instanceof List || field.type instanceof LargeList) {
+  if ((typeof field.type === 'object' && field.type.kind === 'list') || (typeof field.type === 'object' && field.type.kind === 'largeList')) {
     appendArrowListChild(field, parentId, fields, allocateId);
     return;
   }
@@ -745,11 +690,11 @@ function validateArrowFieldNames(fields: readonly ArrowField[], parent?: string)
         field.name === '_rowid' || field.name === '_rowaddr')) {
       throw new LanceError('INVALID_ARGUMENT', `Invalid top-level Lance field name ${JSON.stringify(field.name)}`);
     }
-    if (field.type instanceof Struct) validateArrowFieldNames(field.type.children, field.name);
-    else if (field.type instanceof List || field.type instanceof LargeList || field.type instanceof FixedSizeList) {
-      validateArrowFieldNames([field.type.valueField], field.name);
-    } else if (field.type instanceof Map_) {
-      const entries = field.type.children[0];
+    if ((typeof field.type === 'object' && field.type.kind === 'struct')) validateArrowFieldNames(field.type.fields, field.name);
+    else if ((typeof field.type === 'object' && field.type.kind === 'list') || (typeof field.type === 'object' && field.type.kind === 'largeList') || (typeof field.type === 'object' && field.type.kind === 'fixedSizeList')) {
+      validateArrowFieldNames([field.type.child], field.name);
+    } else if ((typeof field.type === 'object' && field.type.kind === 'map')) {
+      const entries = field.type.child;
       if (entries !== undefined) validateArrowFieldNames([entries], field.name);
     }
   }
@@ -762,7 +707,7 @@ function convertArrowSchema(schema: Table['schema'] | RecordBatch['schema']): Ar
   let nextId = 0;
   for (const field of schema.fields) {
     const id = nextId++;
-    if (field.type instanceof FixedSizeList) {
+    if ((typeof field.type === 'object' && field.type.kind === 'fixedSizeList')) {
       const descriptor = arrowField(
         field,
         id,
@@ -774,33 +719,33 @@ function convertArrowSchema(schema: Table['schema'] | RecordBatch['schema']): Ar
       roots.push({ arrow: field, descriptor });
       continue;
     }
-    if (field.type instanceof Struct) {
-      if (field.type.children.length === 0) {
+    if ((typeof field.type === 'object' && field.type.kind === 'struct')) {
+      if (field.type.fields.length === 0) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Empty Arrow Struct fields are not supported by this writer');
       }
       const descriptor = arrowField(field, id, -1, 'parent', 'struct');
       fields.push(descriptor);
-      for (const child of field.type.children) {
+      for (const child of field.type.fields) {
         appendArrowStructChild(child, id, fields, () => nextId++);
       }
       roots.push({ arrow: field, descriptor });
       continue;
     }
-    if (field.type instanceof Map_) {
+    if ((typeof field.type === 'object' && field.type.kind === 'map')) {
       if (field.type.keysSorted) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Arrow Map creation supports unordered keys');
       }
       const descriptor = arrowField(field, id, -1, 'repeated', 'map');
       fields.push(descriptor);
-      appendArrowMapEntries(field.type.children[0]!, id, fields, () => nextId++);
+      appendArrowMapEntries(field.type.child, id, fields, () => nextId++);
       roots.push({ arrow: field, descriptor });
       continue;
     }
-    if (field.type instanceof List || field.type instanceof LargeList) {
-      const listType = field.type instanceof LargeList ? 'large_list' : 'list';
+    if ((typeof field.type === 'object' && field.type.kind === 'list') || (typeof field.type === 'object' && field.type.kind === 'largeList')) {
+      const listType = (typeof field.type === 'object' && field.type.kind === 'largeList') ? 'large_list' : 'list';
       const listDescriptor = arrowField(field, id, -1, 'repeated', listType);
       fields.push(listDescriptor);
-      appendArrowListChild(field.type.valueField, id, fields, () => nextId++);
+      appendArrowListChild(field.type.child, id, fields, () => nextId++);
       roots.push({ arrow: field, descriptor: listDescriptor });
       continue;
     }
@@ -809,236 +754,42 @@ function convertArrowSchema(schema: Table['schema'] | RecordBatch['schema']): Ar
     roots.push({ arrow: field, descriptor });
   }
   return {
-    schema: { fields, metadata: metadataBytes(schema.metadata) },
+    schema: { fields, metadata: metadataBytes(new Map(Object.entries(schema.metadata))) },
     rootFields: roots,
   };
 }
 
-function integerArrowValues(vector: ArrowVector, type: ArrowDataType): LancePrimitiveValue[] {
-  if (type instanceof Int || (type instanceof Float && type.precision !== Precision.HALF)) {
-    const values: LancePrimitiveValue[] = new Array(vector.length);
-    let position = 0;
-    for (const chunk of vector.data) {
-      const allValid = chunk.nullCount === 0;
-      for (let index = 0; index < chunk.length; index += 1) {
-        if (!allValid && !chunk.getValid(index)) {
-          values[position++] = null;
-          continue;
-        }
-        const value = chunk.values[index * chunk.stride];
-        if (typeof value !== 'number' && typeof value !== 'bigint') {
-          throw new LanceError('INVALID_ARGUMENT', `Arrow ${type.toString()} storage is not numeric`);
-        }
-        values[position++] = value;
+function toLanceValue(value: unknown, type: ArrowDataType, metadata?: Metadata): LanceWritableColumnValue {
+  if (value === null) return null;
+  if (metadata?.['ARROW:extension:name'] === 'arrow.json') {
+    if (typeof value !== 'string') throw new LanceError('INVALID_ARGUMENT', 'Arrow JSON storage requires text');
+    return encodeLanceJsonText(value);
+  }
+  if (typeof type === 'object') {
+    if (type.kind === 'map') {
+      const entry = type.child.type;
+      if (typeof entry !== 'object' || entry.kind !== 'struct') {
+        throw new LanceError('INVALID_ARGUMENT', 'Arrow Map requires a struct child');
       }
+      const [key, item] = entry.fields;
+      return (value as [unknown, unknown][]).map(([k, v]) => ({
+        [key!.name]: toLanceValue(k, key!.type, key!.metadata),
+        [item!.name]: toLanceValue(v, item!.type, item!.metadata),
+      }));
     }
-    if (position !== vector.length) {
-      throw new LanceError('INVALID_ARGUMENT', 'Arrow numeric vector chunks do not cover every row');
+    if ('child' in type) {
+      return (value as unknown[]).map((item) => toLanceValue(item, type.child.type, type.child.metadata));
     }
-    return values;
-  }
-  if (
-    type instanceof Decimal || type instanceof Date_ || type instanceof Timestamp ||
-    type instanceof Time || type instanceof Duration
-  ) {
-    const values: LancePrimitiveValue[] = [];
-    for (const chunk of vector.data) {
-      for (let index = 0; index < chunk.length; index += 1) {
-        if (!chunk.getValid(index)) {
-          values.push(null);
-          continue;
-        }
-        const start = index * chunk.stride;
-        if (type instanceof Decimal) {
-          const words = chunk.values.subarray(start, start + chunk.stride);
-          const wordsPerValue = type.bitWidth / 32;
-          if (words.length !== wordsPerValue) {
-            throw new LanceError('INVALID_ARGUMENT', 'Arrow decimal storage does not match its declared width');
-          }
-          let value = 0n;
-          for (let word = 0; word < wordsPerValue; word += 1) {
-            value |= BigInt(words[word]!) << BigInt(word * 32);
-          }
-          values.push(BigInt.asIntN(type.bitWidth, value));
-          continue;
-        }
-        const value = chunk.values[start];
-        if (typeof value !== 'number' && typeof value !== 'bigint') {
-          throw new LanceError('INVALID_ARGUMENT', `Arrow ${type.toString()} storage is not numeric`);
-        }
-        values.push(value);
-      }
-    }
-    if (values.length !== vector.length) {
-      throw new LanceError('INVALID_ARGUMENT', 'Arrow temporal vector chunks do not cover every row');
-    }
-    return values;
-  }
-  const values: LancePrimitiveValue[] = [];
-  for (let index = 0; index < vector.length; index += 1) {
-    const value = vector.get(index);
-    if (value === null) {
-      values.push(null);
-    } else {
-      values.push(value as LancePrimitiveValue);
+    if (type.kind === 'struct') {
+      const row = value as Readonly<Record<string, unknown>>;
+      return Object.fromEntries(type.fields.map((f) => [f.name, toLanceValue(row[f.name], f.type, f.metadata)]));
     }
   }
-  return values;
+  return value as LancePrimitiveValue;
 }
 
-function readArrowVector(
-  vector: ArrowVector,
-  type: ArrowDataType,
-  metadata?: ReadonlyMap<string, string> | null,
-): LanceWritableColumnValue[] {
-  if (type instanceof Dictionary) {
-    const values: LanceWritableColumnValue[] = [];
-    for (const chunk of vector.data) {
-      if (chunk.dictionary === undefined) {
-        throw new LanceError('INVALID_ARGUMENT', 'Arrow dictionary storage is missing its values');
-      }
-      const dictionary = readArrowVector(chunk.dictionary, type.dictionary, metadata);
-      for (let index = 0; index < chunk.length; index += 1) {
-        if (!chunk.getValid(index)) {
-          values.push(null);
-          continue;
-        }
-        const key = chunk.values[index];
-        const position = typeof key === 'bigint' ? Number(key) : key;
-        if (typeof position !== 'number' || !Number.isSafeInteger(position) || position < 0 ||
-            position >= dictionary.length) {
-          throw new LanceError('INVALID_ARGUMENT', 'Arrow dictionary index is outside its values');
-        }
-        values.push(dictionary[position]!);
-      }
-    }
-    return values;
-  }
-  if (metadata?.get('ARROW:extension:name') === 'arrow.json') {
-    if (!(type instanceof Utf8) && !(type instanceof Utf8View) && !(type instanceof LargeUtf8)) {
-      throw new LanceError('INVALID_ARGUMENT', 'Arrow JSON text fields require Utf8, Utf8View, or LargeUtf8 values');
-    }
-    const values: LanceWritableColumnValue[] = [];
-    for (let index = 0; index < vector.length; index += 1) {
-      const value = vector.get(index);
-      if (value === null) values.push(null);
-      else if (typeof value === 'string') values.push(encodeLanceJsonText(value));
-      else throw new LanceError('INVALID_ARGUMENT', 'Arrow JSON storage contains a non-text value');
-    }
-    return values;
-  }
-  if (type instanceof Map_) {
-    const entryField = type.children[0]!;
-    const entryType = entryField.type as Struct;
-    const keyField = entryType.children[0]!;
-    const valueField = entryType.children[1]!;
-    const values: LanceWritableColumnValue[] = [];
-    let rowCount = 0;
-    for (const mapChunk of vector.data) {
-      const entriesData = mapChunk.children[0];
-      const offsets = mapChunk.valueOffsets;
-      if (entriesData === undefined || offsets === undefined || offsets.length < mapChunk.length + 1) {
-        throw new LanceError('INVALID_ARGUMENT', 'Arrow Map storage is missing entry data or row offsets');
-      }
-      const entriesVector = new Vector([entriesData]) as ArrowVector;
-      const keyVector = entriesVector.getChild(keyField.name);
-      const valueVector = entriesVector.getChild(valueField.name);
-      if (keyVector === null || valueVector === null) {
-        throw new LanceError('INVALID_ARGUMENT', 'Arrow Map entries are missing key or value child vectors');
-      }
-      for (let index = 0; index < mapChunk.length; index += 1) {
-        const start = Number(offsets[index]);
-        const end = Number(offsets[index + 1]);
-        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start ||
-            end > entriesVector.length) {
-          throw new LanceError('INVALID_ARGUMENT', 'Arrow Map row offsets are invalid');
-        }
-        if (!mapChunk.getValid(index)) {
-          values.push(null);
-          continue;
-        }
-        const keyValues = start === end
-          ? []
-          : readArrowVector(keyVector.slice(start, end), keyField.type, keyField.metadata);
-        const entryValues = start === end
-          ? []
-          : readArrowVector(valueVector.slice(start, end), valueField.type, valueField.metadata);
-        if (keyValues.length !== end - start || entryValues.length !== end - start) {
-          throw new LanceError('INVALID_ARGUMENT', 'Arrow Map entry fields have different lengths');
-        }
-        const entries: LanceWritableColumnValue[] = [];
-        for (let entryIndex = 0; entryIndex < keyValues.length; entryIndex += 1) {
-          entries.push({
-            [keyField.name]: keyValues[entryIndex]!,
-            [valueField.name]: entryValues[entryIndex]!,
-          });
-        }
-        values.push(entries);
-      }
-      rowCount += mapChunk.length;
-    }
-    if (rowCount !== vector.length) {
-      throw new LanceError('INVALID_ARGUMENT', 'Arrow Map chunks do not cover every row');
-    }
-    return values;
-  }
-  if (type instanceof Struct) {
-    const childValues = type.children.map((child) => {
-      const childVector = vector.getChild(child.name);
-      if (childVector === null || childVector.length !== vector.length) {
-        throw new LanceError('INVALID_ARGUMENT', `Arrow Struct is missing child vector ${child.name}`);
-      }
-      return readArrowVector(childVector, child.type, child.metadata);
-    });
-    const values: LanceWritableColumnValue[] = [];
-    for (let index = 0; index < vector.length; index += 1) {
-      if (!vector.isValid(index)) {
-        values.push(null);
-        continue;
-      }
-      const row: Record<string, LanceWritableColumnValue> = {};
-      for (let childIndex = 0; childIndex < type.children.length; childIndex += 1) {
-        row[type.children[childIndex]!.name] = childValues[childIndex]![index]!;
-      }
-      values.push(row);
-    }
-    return values;
-  }
-  if (type instanceof FixedSizeList && (type.valueType instanceof Int ||
-      (type.valueType instanceof Float && type.valueType.precision !== Precision.HALF))) {
-    const values: LanceWritableColumnValue[] = [];
-    for (const chunk of vector.data) {
-      const child = chunk.children[0];
-      const dimension = type.listSize;
-      const itemCount = chunk.length * dimension;
-      if (child === undefined || !Number.isSafeInteger(itemCount) || child.length < itemCount) {
-        throw new LanceError('INVALID_ARGUMENT', 'Arrow FixedSizeList storage is missing its values');
-      }
-      const items = integerArrowValues(new Vector([child]) as ArrowVector, type.valueType);
-      for (let index = 0; index < chunk.length; index += 1) {
-        values.push(chunk.getValid(index) ? items.slice(index * dimension, (index + 1) * dimension) : null);
-      }
-    }
-    if (values.length !== vector.length) {
-      throw new LanceError('INVALID_ARGUMENT', 'Arrow FixedSizeList chunks do not cover every row');
-    }
-    return values;
-  }
-  if (type instanceof List || type instanceof LargeList || type instanceof FixedSizeList) {
-    const values: LanceWritableColumnValue[] = [];
-    for (let index = 0; index < vector.length; index += 1) {
-      const value = vector.get(index);
-      if (value === null) {
-        values.push(null);
-      } else if (Vector.isVector(value)) {
-        values.push(readArrowVector(value, type.valueType, type.valueField.metadata));
-      } else {
-        throw new LanceError('INVALID_ARGUMENT', 'Arrow nested values must be vectors');
-      }
-    }
-    return values;
-  }
-  return integerArrowValues(vector, type);
+function readArrowVector(vector: ArrowVector, type: ArrowDataType, metadata?: Metadata): LanceWritableColumnValue[] {
+  return Array.from(vector, (value) => toLanceValue(value, type, metadata));
 }
 
 interface WritableArrowTable {
@@ -1051,7 +802,7 @@ interface WritableArrowTable {
 }
 
 function readArrowTable(input: Table | RecordBatch): WritableArrowTable {
-  const batches = Table.isTable(input) ? input.batches : [input];
+  const batches = 'batches' in input ? input.batches : [input];
   const arrowSchema = input.schema;
   const converted = convertArrowSchema(arrowSchema);
   const columns = converted.rootFields.map(({ arrow, descriptor }, columnIndex) => {
@@ -4344,7 +4095,7 @@ function validateLanceRowSelections(
     }
     if (operation === 'update') {
       const rows = 'rows' in selection ? selection.rows : undefined;
-      if (!Table.isTable(rows) && !RecordBatch.isRecordBatch(rows)) {
+      if (!(rows instanceof Table) && !(rows instanceof RecordBatch)) {
         throw new LanceError('INVALID_ARGUMENT', 'Lance row updates require an Arrow Table or RecordBatch');
       }
     }

@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Binary, Float64, Int32, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { createLanceDataset, LanceQueryEngine } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -13,12 +13,12 @@ test('projects wildcards, empty ordered results, and constant expressions', asyn
   const directory = await mkdtemp(join(tmpdir(), 'lance-query-projection-'));
   try {
     const dataset = await createLanceDataset(new NodeLanceStorage(directory), tableFromArrays({
-      id: vectorFromArray([1, 2, 3], new Int32()),
-      name: vectorFromArray(["it's", 'other', null], new Utf8()),
+      id: vectorFromArray([1, 2, 3], 'int32'),
+      name: vectorFromArray(["it's", 'other', null], 'utf8'),
     }));
     const engine = new LanceQueryEngine({ batchSize: 2 }).registerTable('docs', dataset);
     const query = (sql) => engine.query(sql);
-    const rows = async (sql) => Array.from(await query(sql), (row) => row.toJSON());
+    const rows = async (sql) => Array.from(await query(sql));
     const expected = [{ id: 1, name: "it's" }, { id: 2, name: 'other' }, { id: 3, name: null }];
     assert.deepEqual(await rows('SELECT * FROM docs'), expected);
     assert.deepEqual(await rows('SELECT d.* FROM docs d ORDER BY d.id DESC'), expected.toReversed());
@@ -35,13 +35,13 @@ test('groups and joins binary keys and orders floating special values', async ()
   const directory = await mkdtemp(join(tmpdir(), 'lance-query-scalars-'));
   try {
     const dataset = await createLanceDataset(new NodeLanceStorage(directory), tableFromArrays({
-      id: vectorFromArray([1, 2, 3, 4, 5, 6, 7], new Int32()),
-      grp: vectorFromArray([0, 0, 0, 1, 1, 2, 2], new Int32()),
-      bytes: vectorFromArray([binary(1), binary(1, 2), binary(2), binary(3), binary(3), binary(), null], new Binary()),
-      score: vectorFromArray([NaN, 2, -1, NaN, Infinity, -Infinity, null], new Float64()),
+      id: vectorFromArray([1, 2, 3, 4, 5, 6, 7], 'int32'),
+      grp: vectorFromArray([0, 0, 0, 1, 1, 2, 2], 'int32'),
+      bytes: vectorFromArray([binary(1), binary(1, 2), binary(2), binary(3), binary(3), binary(), null], 'binary'),
+      score: vectorFromArray([NaN, 2, -1, NaN, Infinity, -Infinity, null], 'float64'),
     }));
     const engine = new LanceQueryEngine().registerTable('docs', dataset).registerTable('other', dataset);
-    const rows = async (sql) => Array.from(await engine.query(sql), (row) => row.toJSON());
+    const rows = async (sql) => Array.from(await engine.query(sql));
     assert.deepEqual(await rows(`SELECT grp, COUNT(*) AS n FROM docs GROUP BY grp
       HAVING MIN(bytes) < MAX(bytes) ORDER BY grp`), [{ grp: 0, n: 3n }]);
     assert.deepEqual(await rows(`SELECT a.id AS left_id, b.id AS right_id FROM docs a

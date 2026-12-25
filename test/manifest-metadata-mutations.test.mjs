@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { appendLanceDataset, createLanceDataset, deleteLanceRows, updateLanceDatasetMetadata } from '../dist/index.js';
 import { LanceError } from '../dist/errors.js';
 import { NodeLanceStorage } from '../dist/node.js';
@@ -62,7 +62,7 @@ test('validates mutated manifest metadata and nested descriptors', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-manifest-mutations-'));
   try {
     const storage = new NodeLanceStorage(directory);
-    const table = (values) => tableFromArrays({ id: vectorFromArray(values, new Int32()) });
+    const table = (values) => tableFromArrays({ id: vectorFromArray(values, 'int32') });
     await createLanceDataset(storage, table([1, 2, 3]), { enableStableRowIds: true });
     await appendLanceDataset(storage, table([4, 5]));
     await deleteLanceRows(storage, [{ fragmentId: 0n, rowOffsets: [1] }]);

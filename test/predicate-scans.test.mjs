@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import {
   appendLanceDataset, createLanceBitmapIndex, createLanceDataset, createLanceZoneMapIndex, deleteLanceRows,
 } from '../dist/index.js';
@@ -11,7 +11,7 @@ import { NodeLanceStorage } from '../dist/node.js';
 
 function table(rows) {
   return tableFromArrays(Object.fromEntries(['id', 'a', 'b', 'c'].map((name) =>
-    [name, vectorFromArray(rows.map((row) => row[name]), new Int32())])));
+    [name, vectorFromArray(rows.map((row) => row[name]), 'int32')])));
 }
 
 const leaf = (fieldId, operator, value) => ({

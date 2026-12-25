@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, Schema, Struct, Table, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -23,13 +23,12 @@ for (const minor of [2, 3]) {
   test(`validates nested packed Struct validity in Lance 2.${minor}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-packed-validity-'));
     try {
-      const detail = new Struct([new Field('number', new Int32(), false)]);
-      const inner = new Struct([new Field('detail', detail, false)]);
-      const root = new Field('packed', new Struct([new Field('inner', inner, false)]), true,
-        new Map([['lance-encoding:packed', 'true']]));
+      const detail = arrow.struct([arrow.field('number', 'int32', false)]);
+      const inner = arrow.struct([arrow.field('detail', detail, false)]);
+      const root = arrow.field('packed', arrow.struct([arrow.field('inner', inner, false)]), true, Object.fromEntries([['lance-encoding:packed', 'true']]));
       const values = [{ inner: { detail: { number: 1 } } }, null, { inner: { detail: { number: 2 } } }];
       const dataset = await createLanceDataset(new NodeLanceStorage(directory),
-        new Table(new Schema([root]), { packed: vectorFromArray(values, root.type) }),
+        arrow.tableFromArrays({ packed: arrow.vectorFromArray(values, root.type) }, arrow.schema([root])),
         { fileVersion: { major: 2, minor } });
       const [, , field, leaf] = dataset.schema;
       const fragment = dataset.manifest.fragments[0];

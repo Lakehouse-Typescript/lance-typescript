@@ -3,11 +3,11 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { createLanceDataset, LanceDataset, LanceDirectoryCatalogV2 } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const data = (id) => tableFromArrays({ id: vectorFromArray([id], new Int32()) });
+const data = (id) => tableFromArrays({ id: vectorFromArray([id], 'int32') });
 
 function raceCatalogPublication(storage, concurrent) {
   let fired = false;

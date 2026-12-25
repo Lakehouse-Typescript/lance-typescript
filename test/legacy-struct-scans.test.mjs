@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { tableFromIPC } from 'apache-arrow';
+import { tableFromIPC } from 'arrow-typescript';
 import { LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -11,7 +11,6 @@ const storage = (name) => new NodeLanceStorage(fileURLToPath(new URL(`${name}/`,
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }

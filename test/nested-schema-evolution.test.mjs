@@ -3,24 +3,23 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, List, Map_, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { addLanceColumns, appendLanceDataset, createLanceDataset, deleteLanceRows, LanceDataset, replaceLanceColumns } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const id = new Field('id', new Int32(), false);
-const details = new Field('details', new Struct([
-  new Field('label', new Utf8(), true),
-  new Field('nested', new Struct([new Field('count', new Int32(), true)]), true),
-  new Field('items', new List(new Field('item', new Int32(), true)), true),
+const id = arrow.field('id', 'int32', false);
+const details = arrow.field('details', arrow.struct([
+  arrow.field('label', 'utf8', true),
+  arrow.field('nested', arrow.struct([arrow.field('count', 'int32', true)]), true),
+  arrow.field('items', arrow.list('int32', true), true),
 ]), true);
 
 function column(field, values) {
-  return new Table(new Schema([field]), { [field.name]: vectorFromArray(values, field.type) });
+  return arrow.tableFromArrays({ [field.name]: arrow.vectorFromArray(values, field.type) }, arrow.schema([field]));
 }
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -41,7 +40,7 @@ test('projects nullable nested columns across old and backfilled fragments', asy
     const storage = new NodeLanceStorage(directory);
     await createLanceDataset(storage, column(id, [1, 2, 3]));
     await appendLanceDataset(storage, column(id, [4, 5, 6]));
-    const added = await addLanceColumns(storage, new Schema([details]));
+    const added = await addLanceColumns(storage, arrow.schema([details]));
     const fieldId = added.schema.find((field) => field.name === 'details').id;
     assert.deepEqual(await scan(added, fieldId), [null, null, null, null, null, null]);
 
@@ -109,16 +108,16 @@ for (const minor of [2, 3]) {
       const oldStorage = new NodeLanceStorage(join(directory, 'old'));
       const newStorage = new NodeLanceStorage(join(directory, 'new'));
       const options = { fileVersion: { major: 2, minor } };
-      const count = new Field('count', new Int32(), true);
-      const oldNested = new Struct([count]);
-      const newNested = new Struct([count, new Field('score', new Int32(), true),
-        new Field('tags', new List(new Field('item', new Utf8(), true)), true),
-        new Field('labels', new Map_(new Field('entries', new Struct([
-          new Field('key', new Utf8(), false), new Field('value', new Int32(), true),
-        ]), false)), true),
-        new Field('extra', new Struct([new Field('number', new Int32(), true)]), true)]);
-      const rootType = (nested) => new Field('root', new Struct([
-        new Field('label', new Utf8(), true), new Field('nested', nested, true),
+      const count = arrow.field('count', 'int32', true);
+      const oldNested = arrow.struct([count]);
+      const newNested = arrow.struct([count, arrow.field('score', 'int32', true),
+        arrow.field('tags', arrow.list('utf8', true), true),
+        arrow.field('labels', ({ kind: 'map', child: arrow.field('entries', arrow.struct([
+          arrow.field('key', 'utf8', false), arrow.field('value', 'int32', true),
+        ]), false), keysSorted: false }), true),
+        arrow.field('extra', arrow.struct([arrow.field('number', 'int32', true)]), true)]);
+      const rootType = (nested) => arrow.field('root', arrow.struct([
+        arrow.field('label', 'utf8', true), arrow.field('nested', nested, true),
       ]), true);
       const oldRoot = rootType(oldNested);
       const newRoot = rootType(newNested);
@@ -155,13 +154,13 @@ for (const minor of [2, 3]) {
       const storage = new NodeLanceStorage(join(directory, 'old'));
       const newStorage = new NodeLanceStorage(join(directory, 'new'));
       const options = { fileVersion: { major: 2, minor } };
-      const count = new Field('count', new Int32(), true);
-      const label = new Field('label', new Utf8(), true);
-      const item = (fields) => new Field('root', new List(new Field('item', new Struct(fields), true)), true);
-      const oldRoot = item([count, new Field('nested', new Struct([label]), true)]);
-      const newRoot = item([count, new Field('nested', new Struct([label, new Field('score', new Int32(), true)]), true),
-        new Field('tags', new List(new Field('item', new Utf8(), true)), true),
-        new Field('extra', new Struct([new Field('number', new Int32(), false)]), true)]);
+      const count = arrow.field('count', 'int32', true);
+      const label = arrow.field('label', 'utf8', true);
+      const item = (fields) => arrow.field('root', ({ kind: 'list', child: arrow.field('item', arrow.struct(fields), true) }), true);
+      const oldRoot = item([count, arrow.field('nested', arrow.struct([label]), true)]);
+      const newRoot = item([count, arrow.field('nested', arrow.struct([label, arrow.field('score', 'int32', true)]), true),
+        arrow.field('tags', arrow.list('utf8', true), true),
+        arrow.field('extra', arrow.struct([arrow.field('number', 'int32', false)]), true)]);
       const oldRows = [[{ count: 1, nested: { label: 'one' } }, null], null, [],
         [{ count: null, nested: null }]];
       const newRows = [[{ count: 2, nested: { label: null, score: 3 }, tags: ['a', null], extra: { number: 4 } }], null];
@@ -193,9 +192,9 @@ test('projects Lists through required and nullable Struct ancestors', async () =
   try {
     for (let mask = 0; mask < 8; mask += 1) {
       const nullable = (bit) => Boolean(mask & (1 << bit));
-      const items = new Field('items', new List(new Field('item', new Int32(), true)), nullable(2));
-      const inner = new Field('inner', new Struct([items]), nullable(1));
-      const root = new Field('root', new Struct([inner]), nullable(0));
+      const items = arrow.field('items', arrow.list('int32', true), nullable(2));
+      const inner = arrow.field('inner', arrow.struct([items]), nullable(1));
+      const root = arrow.field('root', arrow.struct([inner]), nullable(0));
       const values = [
         { inner: { items: [1, null, 2] } },
         nullable(0) ? null : { inner: { items: [] } },

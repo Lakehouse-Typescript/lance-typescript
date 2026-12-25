@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, Schema, Table, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset, LanceDirectoryCatalogV2 } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -11,10 +11,10 @@ async function withManifest(rows, run, fields, types = {}) {
   const root = await mkdtemp(join(tmpdir(), 'lance-catalog-manifest-'));
   try {
     const names = fields ?? ['object_id', 'object_type', 'location', 'metadata'];
-    const columns = Object.fromEntries(names.map((name) => [name, vectorFromArray(
-      rows.map((row) => row[name] ?? null), types[name] ?? new Utf8(),
+    const columns = Object.fromEntries(names.map((name) => [name, arrow.vectorFromArray(
+      rows.map((row) => row[name] ?? null), types[name] ?? 'utf8',
     )]));
-    await createLanceDataset(new NodeLanceStorage(join(root, '__manifest')), tableFromArrays(columns));
+    await createLanceDataset(new NodeLanceStorage(join(root, '__manifest')), arrow.tableFromArrays(columns));
     await run(new LanceDirectoryCatalogV2(new NodeLanceStorage(root), { directoryListingEnabled: false }));
   } finally { await rm(root, { recursive: true, force: true }); }
 }
@@ -50,25 +50,25 @@ test('validates catalog manifest columns and namespace metadata', async () => {
 test('requires string catalog columns', async () => {
   const row = { object_id: 'team', object_type: 'namespace', location: null, metadata: null };
   for (const name of ['object_id', 'object_type', 'location', 'metadata']) {
-    await withManifest([row], async (catalog) => {
+    await withManifest([{ ...row, [name]: 1 }], async (catalog) => {
       await assert.rejects(() => catalog.listNamespaces(), {
         lanceCode: 'CORRUPT_FILE', message: new RegExp(`${name} must be a string`),
       });
-    }, undefined, { [name]: new Int32() });
+    }, undefined, { [name]: 'int32' });
   }
 });
 
 test('preserves catalog extension columns on updates and validates required extensions', async () => {
   const root = await mkdtemp(join(tmpdir(), 'lance-catalog-extensions-'));
   try {
-    const schema = new Schema([
-      new Field('object_id', new Utf8(), false), new Field('object_type', new Utf8(), false),
-      new Field('location', new Utf8(), true), new Field('metadata', new Utf8(), true),
-      new Field('extra', new Utf8(), false),
+    const schema = arrow.schema([
+      arrow.field('object_id', 'utf8', false), arrow.field('object_type', 'utf8', false),
+      arrow.field('location', 'utf8', true), arrow.field('metadata', 'utf8', true),
+      arrow.field('extra', 'utf8', false),
     ]);
     const columns = Object.fromEntries(schema.fields.map((field, index) => [field.name,
-      vectorFromArray([['team', 'namespace', null, '{"owner":"data"}', 'preserved'][index]], field.type)]));
-    await createLanceDataset(new NodeLanceStorage(join(root, '__manifest')), new Table(schema, columns));
+      arrow.vectorFromArray([['team', 'namespace', null, '{"owner":"data"}', 'preserved'][index]], field.type)]));
+    await createLanceDataset(new NodeLanceStorage(join(root, '__manifest')), arrow.tableFromArrays(columns, schema));
     const catalog = new LanceDirectoryCatalogV2(new NodeLanceStorage(root), { directoryListingEnabled: false });
     await assert.rejects(() => catalog.createNamespace({ id: ['another'] }), {
       lanceCode: 'UNSUPPORTED_FEATURE', message: /required manifest extension column extra/,

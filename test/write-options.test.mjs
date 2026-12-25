@@ -3,14 +3,14 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import {
   appendLanceDataset, createLanceDataset, LanceDataset, projectLanceSchema, updateLanceDatasetMetadata,
 } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
 const table = () => tableFromArrays({
-  id: vectorFromArray([1, 2], new Int32()), name: vectorFromArray(['a', 'b'], new Utf8()),
+  id: vectorFromArray([1, 2], 'int32'), name: vectorFromArray(['a', 'b'], 'utf8'),
 });
 const invalid = { lanceCode: 'INVALID_ARGUMENT' };
 

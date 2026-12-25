@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, Schema, Table, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   addLanceColumns, appendLanceDataset, compactLanceDataset, createLanceDataset, createLanceZoneMapIndex, deleteLanceRows, LanceDataset, projectLanceSchema, replaceLanceColumns,
   updateLanceDatasetMetadata, updateLanceRows,
@@ -15,7 +15,7 @@ import { concatBytes, encodeProtoBytes, encodeProtoString, encodeProtoUint } fro
 import { writeLanceManifestFile } from '../dist/table/manifest-writer.js';
 import { formatLanceManifestPath } from '../dist/table/version-path.js';
 
-const table = (values) => tableFromArrays({ id: vectorFromArray(values, new Int32()) });
+const table = (values) => arrow.tableFromArrays({ id: arrow.vectorFromArray(values, 'int32') });
 const update = (entries, replace = false) => ({ updates: new Map(entries), replace });
 
 async function withStorage(run) {
@@ -45,11 +45,11 @@ function raceAtPublish(storage, concurrent) {
 }
 
 test('protects required backfills when concurrent appends or compaction change fragments', async () => {
-  const rank = new Field('rank', new Int32(), false);
-  const schema = new Schema([rank]);
-  const backfill = (fragmentId) => ({ fragmentId, rows: new Table(schema, {
-    rank: vectorFromArray([10, 20], rank.type),
-  }) });
+  const rank = arrow.field('rank', 'int32', false);
+  const schema = arrow.schema([rank]);
+  const backfill = (fragmentId) => ({ fragmentId, rows: arrow.tableFromArrays({
+    rank: arrow.vectorFromArray([10, 20], rank.type),
+  }, schema) });
   await withStorage(async (storage) => {
     const raced = raceAtPublish(storage, (base) => appendLanceDataset(base, table([3, 4])));
     await assert.rejects(() => addLanceColumns(raced, schema, { backfills: [backfill(0n)] }),
@@ -259,7 +259,7 @@ test('rebases schema projections and protects concurrently replaced fields', asy
 
 test('rebases table metadata across schema projections and protects schema metadata', async () => {
   await withStorage(async (storage) => {
-    await addLanceColumns(storage, new Schema([new Field('rank', new Int32(), true)]));
+    await addLanceColumns(storage, arrow.schema([arrow.field('rank', 'int32', true)]));
     const raced = raceAtPublish(storage, (base) => projectLanceSchema(base, {
       renames: [{ fieldId: 0, name: 'key' }],
     }));
@@ -367,7 +367,7 @@ test('rejects row updates when their target changes or retries are exhausted', a
 });
 
 test('rebases nullable column additions across appends and other additions', async () => {
-  const schema = (name) => new Schema([new Field(name, new Int32(), true)]);
+  const schema = (name) => arrow.schema([arrow.field(name, 'int32', true)]);
   await withStorage(async (storage) => {
     const raced = raceAtPublish(storage, (base) => appendLanceDataset(base, table([3])));
     const result = await addLanceColumns(raced, schema('rank'));
@@ -388,7 +388,7 @@ test('rebases nullable column additions across appends and other additions', asy
 });
 
 test('rebases config across column merges and protects schema metadata', async () => {
-  const added = new Schema([new Field('rank', new Int32(), true)]);
+  const added = arrow.schema([arrow.field('rank', 'int32', true)]);
   await withStorage(async (storage) => {
     const raced = raceAtPublish(storage, (base) => addLanceColumns(base, added));
     const result = await updateLanceDatasetMetadata(raced, { config: update([['owner', 'table']]) });
@@ -411,7 +411,7 @@ test('rebases config across column merges and protects schema metadata', async (
 
 test('rejects concurrent column additions with the same name', async () => {
   await withStorage(async (storage) => {
-    const schema = new Schema([new Field('rank', new Int32(), true)]);
+    const schema = arrow.schema([arrow.field('rank', 'int32', true)]);
     const raced = raceAtPublish(storage, (base) => addLanceColumns(base, schema));
     await assert.rejects(() => addLanceColumns(raced, schema), { lanceCode: 'CONFLICT' });
     assert.equal((await LanceDataset.open(storage)).version, 2n);

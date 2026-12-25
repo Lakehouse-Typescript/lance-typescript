@@ -3,14 +3,14 @@ import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Float32, Int32, List, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   appendLanceDataset, compactLanceDataset, createLanceDataset, createLanceIvfHnswFlatIndex, deleteLanceRows, LanceDataset,
   LanceQueryEngine, tokenizeLanceBaseText, updateLanceRows,
 } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const table = (ids) => tableFromArrays({ id: vectorFromArray(ids, new Int32()) });
+const table = (ids) => arrow.tableFromArrays({ id: arrow.vectorFromArray(ids, 'int32') });
 async function column(dataset, id) {
   const result = [];
   for await (const value of dataset.scanPrimitiveColumn(id)) result.push(value);
@@ -22,9 +22,9 @@ test('returns enough vector matches after nearby indexed rows are deleted', asyn
   try {
     const storage = new NodeLanceStorage(directory);
     const ids = Array.from({ length: 40 }, (_, index) => index);
-    await createLanceDataset(storage, tableFromArrays({
-      id: vectorFromArray(ids, new Int32()),
-      embedding: vectorFromArray(ids.map((id) => [id, 0]), new FixedSizeList(2, new Field('item', new Float32(), true))),
+    await createLanceDataset(storage, arrow.tableFromArrays({
+      id: arrow.vectorFromArray(ids, 'int32'),
+      embedding: arrow.vectorFromArray(ids.map((id) => [id, 0]), arrow.fixedSizeList('float32', 2, true)),
     }));
     await createLanceIvfHnswFlatIndex(storage, 1, {
       numPartitions: 1, maxIterations: 4, sampleRate: 2,
@@ -112,13 +112,13 @@ test('verifies immutable files when successful writes report a conflict', async 
 test('reads only referenced fields for correlated queries', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-query-fields-'));
   try {
-    const docs = await createLanceDataset(new NodeLanceStorage(join(directory, 'docs')), tableFromArrays({
-      id: vectorFromArray([1, 2], new Int32()), score: vectorFromArray([3, 5], new Int32()),
-      unused: vectorFromArray(['a', 'b'], new Utf8()),
+    const docs = await createLanceDataset(new NodeLanceStorage(join(directory, 'docs')), arrow.tableFromArrays({
+      id: arrow.vectorFromArray([1, 2], 'int32'), score: arrow.vectorFromArray([3, 5], 'int32'),
+      unused: arrow.vectorFromArray(['a', 'b'], 'utf8'),
     }));
-    const events = await createLanceDataset(new NodeLanceStorage(join(directory, 'events')), tableFromArrays({
-      id: vectorFromArray([1, 2], new Int32()), score: vectorFromArray([4, 4], new Int32()),
-      unused: vectorFromArray(['c', 'd'], new Utf8()),
+    const events = await createLanceDataset(new NodeLanceStorage(join(directory, 'events')), arrow.tableFromArrays({
+      id: arrow.vectorFromArray([1, 2], 'int32'), score: arrow.vectorFromArray([4, 4], 'int32'),
+      unused: arrow.vectorFromArray(['c', 'd'], 'utf8'),
     }));
     const scanned = [];
     for (const dataset of [docs, events]) {
@@ -160,14 +160,14 @@ for (const minor of [1, 2]) {
     const directory = await mkdtemp(join(tmpdir(), 'lance-long-runs-'));
     try {
       const storage = new NodeLanceStorage(directory);
-      const listType = new List(new Field('item', new Int32(), true));
+      const listType = arrow.list('int32', true);
       const values = Array.from({ length: 5000 }, (_, index) => Math.floor(index / 1000));
-      const dataset = await createLanceDataset(storage, tableFromArrays({
-        value: vectorFromArray(values, new Int32()),
+      const dataset = await createLanceDataset(storage, arrow.tableFromArrays({
+        value: arrow.vectorFromArray(values, 'int32'),
       }), { fileVersion: { major: 2, minor } });
       assert.deepEqual(await column(dataset, 0), values);
-      const list = await createLanceDataset(new NodeLanceStorage(join(directory, 'lists')), tableFromArrays({
-        items: vectorFromArray([Array(5000).fill(0)], listType),
+      const list = await createLanceDataset(new NodeLanceStorage(join(directory, 'lists')), arrow.tableFromArrays({
+        items: arrow.vectorFromArray([Array(5000).fill(0)], listType),
       }), { fileVersion: { major: 2, minor } });
       const first = await list.take([0], [0]);
       assert.deepEqual([...first.getChildAt(0).get(0)], Array(5000).fill(0));

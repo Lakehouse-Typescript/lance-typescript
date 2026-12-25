@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { createLanceDataset, LanceQueryEngine } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -11,9 +11,9 @@ test('resolves outer table names in correlated self-queries', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-self-correlation-'));
   try {
     const dataset = await createLanceDataset(new NodeLanceStorage(directory), tableFromArrays({
-      id: vectorFromArray([1, 2, 3, 4], new Int32()),
-      parent_id: vectorFromArray([null, 1, 1, 2], new Int32()),
-      score: vectorFromArray([10, 20, null, 40], new Int32()),
+      id: vectorFromArray([1, 2, 3, 4], 'int32'),
+      parent_id: vectorFromArray([null, 1, 1, 2], 'int32'),
+      score: vectorFromArray([10, 20, null, 40], 'int32'),
     }));
     const engine = new LanceQueryEngine({ batchSize: 2 }).registerTable('nodes', dataset);
     const ids = async (condition) => Array.from(await engine.query(

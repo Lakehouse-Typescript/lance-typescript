@@ -3,18 +3,18 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Float32, Float64, Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { createLanceDataset, LanceQueryEngine } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-for (const Float of [Float32, Float64]) {
-  test(`evaluates ${Float.name} SQL comparisons with NaN, infinities, and nulls`, async () => {
+for (const type of ['float32', 'float64']) {
+  test(`evaluates ${type} SQL comparisons with NaN, infinities, and nulls`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-floating-predicates-'));
     try {
       const dataset = await createLanceDataset(new NodeLanceStorage(directory), tableFromArrays({
-        id: vectorFromArray([1, 2, 3, 4, 5, 6, 7, 8], new Int32()),
-        a: vectorFromArray([NaN, 1, 2, Infinity, -Infinity, null, -0, 0], new Float()),
-        b: vectorFromArray([1, 1, 1, Infinity, 2, null, 0, -0], new Float()),
+        id: vectorFromArray([1, 2, 3, 4, 5, 6, 7, 8], 'int32'),
+        a: vectorFromArray([NaN, 1, 2, Infinity, -Infinity, null, -0, 0], type),
+        b: vectorFromArray([1, 1, 1, Infinity, 2, null, 0, -0], type),
       }));
       const engine = new LanceQueryEngine({ batchSize: 3 }).registerTable('samples', dataset);
       const ids = async (condition) => Array.from(await engine.query(

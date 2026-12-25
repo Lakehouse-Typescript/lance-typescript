@@ -3,11 +3,11 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, tableFromIPC, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, tableFromIPC, vectorFromArray } from 'arrow-typescript';
 import { createLanceDataset, LanceDirectoryCatalogV1, LanceDirectoryCatalogV2, LanceRestCatalog } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const data = tableFromArrays({ id: vectorFromArray([1, 2], new Int32()) });
+const data = tableFromArrays({ id: vectorFromArray([1, 2], 'int32') });
 
 async function withCatalogRoot(run) {
   const root = await mkdtemp(join(tmpdir(), 'lance-catalog-'));

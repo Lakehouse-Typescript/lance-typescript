@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import {
   appendLanceDataset, compactLanceDataset, createLanceBranch, createLanceDataset, createLanceFtsIndex,
   tokenizeLanceBaseText,
@@ -18,7 +18,7 @@ for (const prefixOnly of [false, true]) {
       const storage = new NodeLanceStorage(join(directory, 'table'));
       const texts = ['Café tree', 'Coffee tree', 'Café garden', null];
       await createLanceDataset(storage, tableFromArrays({
-        id: vectorFromArray([0, 1, 2, 3], new Int32()), text: vectorFromArray(texts, new Utf8()),
+        id: vectorFromArray([0, 1, 2, 3], 'int32'), text: vectorFromArray(texts, 'utf8'),
       }));
       const indexed = await createLanceFtsIndex(storage, 1, {
         withPosition: true,
@@ -56,7 +56,7 @@ for (const tokenizer of [
     try {
       const storage = new NodeLanceStorage(join(directory, 'table'));
       const table = (ids, texts) => tableFromArrays({
-        id: vectorFromArray(ids, new Int32()), text: vectorFromArray(texts, new Utf8()),
+        id: vectorFromArray(ids, 'int32'), text: vectorFromArray(texts, 'utf8'),
       });
       await createLanceDataset(storage, table([0, 1], ['Café tree', 'parseValue42 + tree']));
       const indexed = await createLanceFtsIndex(storage, 1, { withPosition: true, tokenizer });
@@ -80,7 +80,7 @@ test('preserves shared tokenizer settings when compacting a branch', async () =>
   try {
     const storage = new NodeLanceStorage(join(directory, 'table'));
     const table = (ids, texts) => tableFromArrays({
-      id: vectorFromArray(ids, new Int32()), text: vectorFromArray(texts, new Utf8()),
+      id: vectorFromArray(ids, 'int32'), text: vectorFromArray(texts, 'utf8'),
     });
     await createLanceDataset(storage, table([0, 1], ['Café tree', 'Coffee tree']));
     const indexed = await createLanceFtsIndex(storage, 1, {

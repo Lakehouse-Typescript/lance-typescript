@@ -3,21 +3,21 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Float32, Int32, Int64, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   appendLanceDataset, createLanceDataset, createLanceFtsIndex, createLanceIvfFlatIndex,
   createLanceIvfHnswFlatIndex, createLanceIvfPqIndex, deleteLanceRows,
 } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const vectorType = new FixedSizeList(2, new Field('item', new Float32(), false));
+const vectorType = arrow.fixedSizeList('float32', 2, false);
 function table(start, count) {
   const ids = Array.from({ length: count }, (_, index) => start + index);
-  return tableFromArrays({
-    id: vectorFromArray(ids, new Int32()),
-    tenant: vectorFromArray(ids.map((id) => BigInt(id % 2)), new Int64()),
-    body: vectorFromArray(ids.map(() => 'apple'), new Utf8()),
-    vector: vectorFromArray(ids.map((id) => [id, 1]), vectorType),
+  return arrow.tableFromArrays({
+    id: arrow.vectorFromArray(ids, 'int32'),
+    tenant: arrow.vectorFromArray(ids.map((id) => BigInt(id % 2)), 'int64'),
+    body: arrow.vectorFromArray(ids.map(() => 'apple'), 'utf8'),
+    vector: arrow.vectorFromArray(ids.map((id) => [id, 1]), vectorType),
   });
 }
 

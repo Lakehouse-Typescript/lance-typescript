@@ -4,13 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { Field, LargeBinary, LargeList, List, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -20,7 +19,7 @@ function plain(value) {
 function blobPath(path, mask) {
   const nullable = (index) => Boolean(mask & (1 << (index % 6)));
   let node = {
-    type: new Struct([new Field('data', new LargeBinary(), true), new Field('uri', new Utf8(), true)]),
+    type: arrow.struct([arrow.field('data', 'largeBinary', true), arrow.field('uri', 'utf8', true)]),
     metadata: new Map([['ARROW:extension:name', 'lance.blob.v2']]),
     nullable: nullable(path.length),
     make(mode, seed) {
@@ -31,10 +30,10 @@ function blobPath(path, mask) {
   for (let index = path.length - 1; index >= 0; index -= 1) {
     const child = node;
     const kind = path[index];
-    const childField = new Field(kind === 'struct' ? 'child' : 'item', child.type, child.nullable, child.metadata);
+    const childField = arrow.field(kind === 'struct' ? 'child' : 'item', child.type, child.nullable, Object.fromEntries(child.metadata ?? []));
     if (kind === 'struct') {
       node = {
-        type: new Struct([childField, new Field('tag', new Utf8(), true)]),
+        type: arrow.struct([childField, arrow.field('tag', 'utf8', true)]),
         nullable: nullable(index),
         make(mode, seed) {
           if (mode === 'null' && this.nullable) return [null, null];
@@ -45,7 +44,7 @@ function blobPath(path, mask) {
       };
     } else {
       node = {
-        type: new (kind === 'large' ? LargeList : List)(childField),
+        type: { kind: kind === 'large' ? 'largeList' : 'list', child: childField },
         nullable: nullable(index),
         make(mode, seed) {
           if (mode === 'null' && this.nullable) return [null, null];
@@ -91,8 +90,8 @@ for (const minor of [2, 3]) for (const path of paths) {
       for (const mask of [0, 1, 2, 5, 21, 63]) {
         const node = blobPath(path, mask);
         const pairs = ['full', 'null', 'empty', 'mixed', 'full'].map((mode, index) => node.make(mode, index + 1));
-        const field = new Field('group', node.type, node.nullable, node.metadata);
-        const table = new Table(new Schema([field]), { group: vectorFromArray(pairs.map(([input]) => input), node.type) });
+        const field = arrow.field('group', node.type, node.nullable, Object.fromEntries(node.metadata ?? []));
+        const table = arrow.tableFromArrays({ group: arrow.vectorFromArray(pairs.map(([input]) => input), node.type) }, arrow.schema([field]));
         const storage = new NodeLanceStorage(join(directory, String(mask)));
         await createLanceDataset(storage, table, { fileVersion: { major: 2, minor } });
         const dataset = await LanceDataset.open(storage, { enableUnstableFileVersion23: minor === 3 });

@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { appendLanceDataset, compactLanceDataset, createLanceDataset, createLanceFtsIndex, LanceDataset } from '../dist/index.js';
 import { LanceFileReader } from '../dist/file/reader.js';
 import { writeLanceFile } from '../dist/file/writer.js';
@@ -88,8 +88,8 @@ test('rejects corrupt tokenizer settings while rebuilding an FTS index', async (
   const directory = await mkdtemp(join(tmpdir(), 'lance-fts-corrupt-rebuild-'));
   try {
     const storage = new NodeLanceStorage(join(directory, 'table'));
-    const table = (ids) => tableFromArrays({ id: vectorFromArray(ids, new Int32()),
-      text: vectorFromArray(ids.map((id) => `apple ${id}`), new Utf8()) });
+    const table = (ids) => tableFromArrays({ id: vectorFromArray(ids, 'int32'),
+      text: vectorFromArray(ids.map((id) => `apple ${id}`), 'utf8') });
     await createLanceDataset(storage, table([0, 1]));
     await createLanceFtsIndex(storage, 1);
     await appendLanceDataset(storage, table([2]));

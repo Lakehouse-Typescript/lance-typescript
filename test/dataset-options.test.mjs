@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Float32, Int32, List, Map_, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -25,14 +25,14 @@ test('validates dataset open limits before accessing storage', async () => {
 test('validates scan and selection options and field kinds', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-dataset-options-'));
   try {
-    const fields = [new Field('id', new Int32(), false), new Field('items', new List(new Field('item', new Int32())), true),
-      new Field('vector', new FixedSizeList(2, new Field('item', new Float32())), true),
-      new Field('mapping', new Map_(new Field('entries', new Struct([
-        new Field('key', new Utf8(), false), new Field('value', new Int32(), true),
-      ]), false)), true)];
+    const fields = [arrow.field('id', 'int32', false), arrow.field('items', arrow.list('int32', false), true),
+      arrow.field('vector', arrow.fixedSizeList('float32', 2, false), true),
+      arrow.field('mapping', ({ kind: 'map', child: arrow.field('entries', arrow.struct([
+        arrow.field('key', 'utf8', false), arrow.field('value', 'int32', true),
+      ]), false), keysSorted: false }), true)];
     const values = [[1, 2], [[1], null], [[1, 2], null], [new Map([['a', 1]]), null]];
-    const input = new Table(new Schema(fields), Object.fromEntries(fields.map((field, index) =>
-      [field.name, vectorFromArray(values[index], field.type)])));
+    const input = arrow.tableFromArrays(Object.fromEntries(fields.map((field, index) =>
+      [field.name, arrow.vectorFromArray(values[index], field.type)])), arrow.schema(fields));
     const dataset = await createLanceDataset(new NodeLanceStorage(directory), input);
     const id = (name) => dataset.schema.find((field) => field.name === name && field.parentId === -1).id;
     for (const options of [{ batchSize: 0 }, { batchSize: 1.5 }, { batchSizeBytes: 0 },

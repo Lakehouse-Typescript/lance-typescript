@@ -7,13 +7,18 @@ vector and full-text search, SQL queries, index creation, and catalog APIs.
 
 [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/FEATURES.md) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
 
+Arrow APIs use `Table`, `RecordBatch`, and `Schema` from `arrow-typescript`.
+Rows are plain objects, list values are arrays, and maps are ordered pairs.
+Timestamps expose integer ticks in the declared unit and decimals expose
+unscaled `bigint` values.
+
 ## Quick start
 
 Use Node.js 22.15 or newer. Create a temporary Lance table with two scores,
 read them back, and remove the table when finished.
 
 ```sh
-npm install lance-typescript apache-arrow
+npm install lance-typescript arrow-typescript
 ```
 
 Save this as `scores.mts` and run `node --experimental-strip-types scores.mts`.
@@ -22,7 +27,7 @@ Save this as `scores.mts` and run `node --experimental-strip-types scores.mts`.
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { tableFromArrays } from "apache-arrow";
+import { tableFromArrays } from "arrow-typescript";
 import { createLanceDataset } from "lance-typescript";
 import { NodeLanceStorage } from "lance-typescript/node";
 

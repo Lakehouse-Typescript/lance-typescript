@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, LargeList, List, Schema, Table, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -21,14 +21,14 @@ for (const minor of [2, 3]) {
     const directory = await mkdtemp(join(tmpdir(), 'lance-deep-lists-'));
     try {
       for (const depth of [6, 32, 64]) {
-        let type = new Int32();
+        let type = 'int32';
         for (let level = 0; level < depth; level += 1) {
-          const ListType = level % 2 === 0 ? List : LargeList;
-          type = new ListType(new Field('item', type, true));
+          const listKind = level % 2 === 0 ? 'list' : 'largeList';
+          type = ({ kind: listKind, child: arrow.field('item', type, true) });
         }
         const values = [wrap(7, depth), null, [], wrap(null, depth), wrap([], depth - 1)];
-        const vector = vectorFromArray(values, type);
-        const input = new Table(new Schema([new Field('value', type, true)]), { value: vector });
+        const vector = arrow.vectorFromArray(values, type);
+        const input = arrow.tableFromArrays({ value: vector }, arrow.schema([arrow.field('value', type, true)]));
         const storage = new NodeLanceStorage(join(directory, String(depth)));
         await createLanceDataset(storage, input, { fileVersion: { major: 2, minor } });
         const dataset = await LanceDataset.open(storage, { enableUnstableFileVersion23: minor === 3 });

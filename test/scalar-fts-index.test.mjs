@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, Schema, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   addLanceColumns,
   appendLanceDataset,
@@ -25,10 +25,10 @@ import { LanceSplitBlockBloomFilter, lanceBloomHashValue } from '../dist/table/b
 import { parseLanceRoaringDeletionVector } from '../dist/table/deletion-vector.js';
 
 function table(ids, categories, bodies) {
-  return tableFromArrays({
-    id: vectorFromArray(ids, new Int32()),
-    category: vectorFromArray(categories, new Int32()),
-    body: vectorFromArray(bodies, new Utf8()),
+  return arrow.tableFromArrays({
+    id: arrow.vectorFromArray(ids, 'int32'),
+    category: arrow.vectorFromArray(categories, 'int32'),
+    body: arrow.vectorFromArray(bodies, 'utf8'),
   });
 }
 
@@ -39,16 +39,16 @@ test('indexes nullable columns that were added after older fragments', async () 
     await createLanceDataset(storage, table([1, 2, 3], [1, 2, 3], ['a', 'b', 'c']));
     await appendLanceDataset(storage, table([4, 5], [4, 5], ['d', 'e']));
     await deleteLanceRows(storage, [{ fragmentId: 0n, rowOffsets: [1] }]);
-    const added = await addLanceColumns(storage, new Schema([new Field('rank', new Int32(), true)]), {
-      backfills: [{ fragmentId: 1n, rows: tableFromArrays({ rank: vectorFromArray([7, null], new Int32()) }) }],
+    const added = await addLanceColumns(storage, arrow.schema([arrow.field('rank', 'int32', true)]), {
+      backfills: [{ fragmentId: 1n, rows: arrow.tableFromArrays({ rank: arrow.vectorFromArray([7, null], 'int32') }) }],
     });
     const rank = added.schema.find((field) => field.name === 'rank').id;
     const indexed = await createLanceBTreeIndex(storage, rank);
     assert.deepEqual(await idsMatching(indexed, { fieldId: rank, operator: 'isNull' }), [1, 3, 5]);
     assert.deepEqual(await idsMatching(indexed, { fieldId: rank, operator: 'eq', value: 7 }), [4]);
-    const appended = await appendLanceDataset(storage, tableFromArrays({
-      id: vectorFromArray([6], new Int32()), category: vectorFromArray([6], new Int32()),
-      body: vectorFromArray(['f'], new Utf8()), rank: vectorFromArray([7], new Int32()),
+    const appended = await appendLanceDataset(storage, arrow.tableFromArrays({
+      id: arrow.vectorFromArray([6], 'int32'), category: arrow.vectorFromArray([6], 'int32'),
+      body: arrow.vectorFromArray(['f'], 'utf8'), rank: arrow.vectorFromArray([7], 'int32'),
     }));
     assert.deepEqual(await idsMatching(appended, { fieldId: rank, operator: 'eq', value: 7 }), [4, 6]);
   } finally { await rm(directory, { recursive: true, force: true }); }
@@ -73,12 +73,12 @@ test('builds Bloom zones for missing, null, and populated column ranges', async 
   try {
     const storage = new NodeLanceStorage(join(directory, 'table'));
     await createLanceDataset(storage, table([1, 2, 3, 4, 5], [1, 2, 3, 4, 5], ['a', 'b', 'c', 'd', 'e']));
-    await addLanceColumns(storage, new Schema([new Field('rank', new Int32(), true)]));
-    const dataset = await appendLanceDataset(storage, tableFromArrays({
-      id: vectorFromArray([6, 7, 8, 9, 10], new Int32()),
-      category: vectorFromArray([1, 2, 3, 4, 5], new Int32()),
-      body: vectorFromArray(['f', 'g', 'h', 'i', 'j'], new Utf8()),
-      rank: vectorFromArray([7, null, 8, null, 9], new Int32()),
+    await addLanceColumns(storage, arrow.schema([arrow.field('rank', 'int32', true)]));
+    const dataset = await appendLanceDataset(storage, arrow.tableFromArrays({
+      id: arrow.vectorFromArray([6, 7, 8, 9, 10], 'int32'),
+      category: arrow.vectorFromArray([1, 2, 3, 4, 5], 'int32'),
+      body: arrow.vectorFromArray(['f', 'g', 'h', 'i', 'j'], 'utf8'),
+      rank: arrow.vectorFromArray([7, null, 8, null, 9], 'int32'),
     }));
     const rank = dataset.schema.find((field) => field.name === 'rank');
     const segment = await buildLanceBloomFilterIndexSegment(storage, dataset, rank, {
@@ -135,7 +135,7 @@ test('removes only replaced fragments from affected index coverage', async () =>
     await createLanceBTreeIndex(storage, id);
     await createLanceBTreeIndex(storage, category);
     const updated = await replaceLanceColumns(storage, [{ fragmentId: 0n,
-      rows: tableFromArrays({ category: vectorFromArray([9, null], new Int32()) }) }]);
+      rows: arrow.tableFromArrays({ category: arrow.vectorFromArray([9, null], 'int32') }) }]);
     const fragments = (field) => [...parseLanceRoaringDeletionVector(
       updated.indices.find((index) => index.fields.includes(field)).fragmentBitmap, 0x1_0000_0000n,
     ).values()];
@@ -145,9 +145,9 @@ test('removes only replaced fragments from affected index coverage', async () =>
     assert.deepEqual(await idsMatching(updated, { fieldId: category, operator: 'eq', value: 9 }), [1]);
     assert.deepEqual(await idsMatching(updated, { fieldId: category, operator: 'isNull' }), [2]);
     const replacedAgain = await replaceLanceColumns(storage, [{ fragmentId: 0n,
-      rows: tableFromArrays({ category: vectorFromArray([7, 8], new Int32()) }) }]);
+      rows: arrow.tableFromArrays({ category: arrow.vectorFromArray([7, 8], 'int32') }) }]);
     const rewritten = await replaceLanceColumns(storage, [{ fragmentId: 0n,
-      rows: tableFromArrays({ category: vectorFromArray([7, 8], new Int32()) }) }], { dataChange: false });
+      rows: arrow.tableFromArrays({ category: arrow.vectorFromArray([7, 8], 'int32') }) }], { dataChange: false });
     for (const dataset of [replacedAgain, rewritten]) {
       const coverage = (field) => [...parseLanceRoaringDeletionVector(
         dataset.indices.find((index) => index.fields.includes(field)).fragmentBitmap, 0x1_0000_0000n,

@@ -3,12 +3,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Int32, LargeList, List, Map_, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
 function shape(layers, withTags, tensor) {
-  let type = tensor ? new FixedSizeList(2, new Field('item', new Int32(), true)) : new Int32();
+  let type = tensor ? arrow.fixedSizeList('int32', 2, true) : 'int32';
   let make = (seed) => tensor ? [seed, null] : seed;
   let edge = () => tensor ? [null, null] : 0;
   for (const layer of [...layers].reverse()) {
@@ -16,9 +16,9 @@ function shape(layers, withTags, tensor) {
     const child = make;
     const childEdge = edge;
     if (layer === 'struct') {
-      type = new Struct([
-        ...(withTags ? [new Field('tag', new Utf8(), true)] : []),
-        new Field('child', childType, true),
+      type = arrow.struct([
+        ...(withTags ? [arrow.field('tag', 'utf8', true)] : []),
+        arrow.field('child', childType, true),
       ]);
       make = (seed, varied) => ({
         ...(withTags ? { tag: varied ? null : `tag-${seed}` } : {}),
@@ -29,14 +29,14 @@ function shape(layers, withTags, tensor) {
         child: childEdge(mode),
       };
     } else if (layer === 'map') {
-      type = new Map_(new Field('entries', new Struct([
-        new Field('key', new Utf8(), false), new Field('value', childType, true),
-      ]), false));
+      type = ({ kind: 'map', child: arrow.field('entries', arrow.struct([
+        arrow.field('key', 'utf8', false), arrow.field('value', childType, true),
+      ]), false), keysSorted: false });
       make = (seed, varied) => new Map([['a', child(seed + 1, varied)], ['b', varied ? null : child(seed + 2, false)]]);
       edge = (mode) => mode === 'null' ? new Map([['a', null]]) : new Map();
     } else {
-      const ListType = layer === 'large' ? LargeList : List;
-      type = new ListType(new Field('item', childType, true));
+      const listKind = layer === 'large' ? 'largeList' : 'list';
+      type = ({ kind: listKind, child: arrow.field('item', childType, true) });
       make = (seed, varied) => [child(seed + 1, varied), varied ? null : child(seed + 2, false)];
       edge = (mode) => mode === 'null' ? [null] : [];
     }
@@ -46,7 +46,6 @@ function shape(layers, withTags, tensor) {
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -85,9 +84,9 @@ for (const [minor, tensor] of [[2, false], [3, false], [3, true]]) {
       for (const [index, path] of paths.entries()) {
         for (const withTags of [true, false]) {
           const { type, make, edge } = shape(path, withTags, tensor);
-          const vector = vectorFromArray([make(1, false), null, make(10, true), edge('empty'), edge('null')], type);
+          const vector = arrow.vectorFromArray([make(1, false), null, make(10, true), edge('empty'), edge('null')], type);
           const expected = Array.from(vector, plain);
-          const table = new Table(new Schema([new Field('value', type, true)]), { value: vector });
+          const table = arrow.tableFromArrays({ value: vector }, arrow.schema([arrow.field('value', type, true)]));
           const storage = new NodeLanceStorage(join(directory, `${index}-${withTags}`));
           await createLanceDataset(storage, table, { fileVersion: { major: 2, minor } });
           const dataset = await LanceDataset.open(storage, { enableUnstableFileVersion23: minor === 3 });

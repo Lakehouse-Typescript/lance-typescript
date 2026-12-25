@@ -83,7 +83,7 @@
     "typescript": ">=5.9.3"
   },
   "dependencies": {
-    "apache-arrow": ">=21.2.0",
+    "arrow-typescript": ">=0.1.0",
     "multilingual-stemmer": ">=2.1.1"
   },
   "peerDependencies": {

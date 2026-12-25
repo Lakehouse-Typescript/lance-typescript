@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { Field, LargeBinary, LargeUtf8, Schema, Table, Utf8, tableFromIPC, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { decodeLanceJsonText, encodeLanceJsonText } from '../dist/table/jsonb.js';
@@ -35,7 +35,7 @@ function extension(tag, fields) {
 test('matches upstream JSONB bytes and reads JSON text from a Lance dataset', async () => {
   const path = fileURLToPath(new URL('./fixtures/upstream-datasets/datasets/v2.2-jsonb/', import.meta.url));
   const dataset = await LanceDataset.open(new NodeLanceStorage(path));
-  const reference = tableFromIPC(await readFile(new URL('./fixtures/upstream-datasets/datasets/v2.2-jsonb.arrow', import.meta.url))).getChildAt(0);
+  const reference = arrow.tableFromIPC(await readFile(new URL('./fixtures/upstream-datasets/datasets/v2.2-jsonb.arrow', import.meta.url))).getChildAt(0);
   let index = 0;
   for await (const value of dataset.scanPrimitiveColumn(0)) {
     const text = reference.get(index++);
@@ -59,8 +59,8 @@ test('writes Arrow JSON text and reads it in text and binary modes', async () =>
   const directory = await mkdtemp(join(tmpdir(), 'lance-jsonb-'));
   try {
     const values = ['{"b":2,"a":[1,null,true]}', '"café 🦊"', null, '[]'];
-    const field = new Field('value', new Utf8(), true, new Map([['ARROW:extension:name', 'arrow.json']]));
-    const table = new Table(new Schema([field]), { value: vectorFromArray(values, new Utf8()) });
+    const field = arrow.field('value', 'utf8', true, Object.fromEntries([['ARROW:extension:name', 'arrow.json']]));
+    const table = arrow.tableFromArrays({ value: arrow.vectorFromArray(values, 'utf8') }, arrow.schema([field]));
     const storage = new NodeLanceStorage(join(directory, 'table'));
     const dataset = await createLanceDataset(storage, table);
     const text = [];
@@ -80,13 +80,13 @@ test('writes Lance JSONB storage and large Arrow JSON text', async () => {
     const text = ['{"a":1}', null, '[true,"é"]'];
     const binary = text.map((value) => value === null ? null : encodeLanceJsonText(value));
     const fields = [
-      new Field('binary', new LargeBinary(), true, new Map([['ARROW:extension:name', 'lance.json']])),
-      new Field('text', new LargeUtf8(), true, new Map([['ARROW:extension:name', 'arrow.json']])),
+      arrow.field('binary', 'largeBinary', true, Object.fromEntries([['ARROW:extension:name', 'lance.json']])),
+      arrow.field('text', 'largeUtf8', true, Object.fromEntries([['ARROW:extension:name', 'arrow.json']])),
     ];
-    const table = new Table(new Schema(fields), {
-      binary: vectorFromArray(binary, new LargeBinary()),
-      text: vectorFromArray(text, new LargeUtf8()),
-    });
+    const table = arrow.tableFromArrays({
+      binary: arrow.vectorFromArray(binary, 'largeBinary'),
+      text: arrow.vectorFromArray(text, 'largeUtf8'),
+    }, arrow.schema(fields));
     const dataset = await createLanceDataset(new NodeLanceStorage(join(directory, 'table')), table);
     const actual = [[], []];
     for await (const batch of dataset.scanBatches([0, 1], { jsonOutput: 'binary' })) {

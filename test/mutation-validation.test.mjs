@@ -3,20 +3,24 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, List, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   addLanceColumns, compactLanceDataset, createLanceDataset, deleteLanceRows, LanceDataset, migrateLanceStableRowIds,
   replaceLanceColumns, updateLanceRows,
 } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const schema = new Schema([new Field('id', new Int32(), false), new Field('name', new Utf8(), true)]);
-const table = (ids, names) => new Table(schema, {
-  id: vectorFromArray(ids, schema.fields[0].type), name: vectorFromArray(names, schema.fields[1].type),
-});
-const column = (field, values) => new Table(new Schema([field]), {
-  [field.name]: vectorFromArray(values, field.type),
-});
+const schema = arrow.schema([arrow.field('id', 'int32', false), arrow.field('name', 'utf8', true)]);
+const table = (ids, names) => arrow.tableFromArrays({
+  id: arrow.vectorFromArray(ids, schema.fields[0].type), name: arrow.vectorFromArray(names, schema.fields[1].type),
+}, schema);
+function column(field, values) {
+  // Supply the declared schema separately to exercise Lance's validation of foreign batches.
+  const type = field.type.kind === 'list' ? { ...field.type, child: { ...field.type.child, nullable: true } } : field.type;
+  const input = arrow.tableFromArrays({ [field.name]: arrow.vectorFromArray(values, type) });
+  input.schema.fields[0] = field;
+  return input;
+}
 async function withStorage(run) {
   const directory = await mkdtemp(join(tmpdir(), 'lance-mutation-validation-'));
   try {
@@ -121,9 +125,9 @@ test('validates row update offsets and preserves the current version on failure'
 
 test('validates column backfills and replacements', async () => {
   await withStorage(async (storage) => {
-    const rank = new Field('rank', new Int32(), true);
-    const required = new Field('required', new Int32(), false);
-    const rankSchema = new Schema([rank]);
+    const rank = arrow.field('rank', 'int32', true);
+    const required = arrow.field('required', 'int32', false);
+    const rankSchema = arrow.schema([rank]);
     const rows = column(rank, [1, 2, 3]);
     const backfill = (fragmentId, values = rows) => ({ fragmentId, rows: values });
     for (const [options, message] of [
@@ -136,7 +140,7 @@ test('validates column backfills and replacements', async () => {
     ]) {
       await assert.rejects(() => addLanceColumns(storage, rankSchema, options), { lanceCode: 'INVALID_ARGUMENT', message });
     }
-    await assert.rejects(() => addLanceColumns(storage, new Schema([required])), {
+    await assert.rejects(() => addLanceColumns(storage, arrow.schema([required])), {
       lanceCode: 'INVALID_ARGUMENT', message: /need a backfill/,
     });
     for (const [selections, options, message] of [
@@ -158,8 +162,8 @@ test('validates column backfills and replacements', async () => {
 
 test('rejects nulls in required fields and list items during replacement', async () => {
   await withStorage(async (storage) => {
-    const items = new Field('items', new List(new Field('item', new Int32(), false)), true);
-    const current = await addLanceColumns(storage, new Schema([items]));
+    const items = arrow.field('items', arrow.list('int32', false), true);
+    const current = await addLanceColumns(storage, arrow.schema([items]));
     for (const [field, values, message] of [
       [schema.fields[0], [1, null, 3], /Non-nullable Lance field/u],
       [items, [[1, null], [], null], /Non-nullable Lance list items/u],
@@ -174,18 +178,18 @@ test('rejects nulls in required fields and list items during replacement', async
 
 test('checks nested schemas before replacing columns', async () => {
   await withStorage(async (storage) => {
-    const count = new Field('count', new Int32(), true);
-    const label = new Field('label', new Utf8(), true);
-    const nested = new Field('nested', new Struct([label]), true);
-    const group = new Field('group', new Struct([count, nested]), true);
-    const current = await addLanceColumns(storage, new Schema([group]));
+    const count = arrow.field('count', 'int32', true);
+    const label = arrow.field('label', 'utf8', true);
+    const nested = arrow.field('nested', arrow.struct([label]), true);
+    const group = arrow.field('group', arrow.struct([count, nested]), true);
+    const current = await addLanceColumns(storage, arrow.schema([group]));
     const candidates = [
-      [new Field('missing', group.type, true), /no field named/u],
-      [new Field('group', new Utf8(), true), /does not match/u],
-      [new Field('group', group.type, false), /does not match/u],
-      [new Field('group', new Struct([count]), true), /different nested schema/u],
-      [new Field('group', new Struct([count, new Field('nested', new Struct([
-        new Field('label', new Int32(), true),
+      [arrow.field('missing', group.type, true), /no field named/u],
+      [arrow.field('group', 'utf8', true), /does not match/u],
+      [arrow.field('group', group.type, false), /does not match/u],
+      [arrow.field('group', arrow.struct([count]), true), /different nested schema/u],
+      [arrow.field('group', arrow.struct([count, arrow.field('nested', arrow.struct([
+        arrow.field('label', 'int32', true),
       ]), true)]), true), /does not match/u],
     ];
     for (const [field, message] of candidates) {

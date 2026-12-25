@@ -3,17 +3,16 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, List, Schema, Struct, Table, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const field = (name, type, nullable = true) => new Field(name, type, nullable);
-const list = (type) => new List(field('item', type));
-const struct = (...fields) => new Struct(fields);
+const field = (name, type, nullable = true) => arrow.field(name, type, nullable);
+const list = (type) => ({ kind: 'list', child: field('item', type) });
+const struct = (...fields) => arrow.struct(fields);
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -25,7 +24,7 @@ for (const minor of [2, 3]) {
     const directory = await mkdtemp(join(tmpdir(), 'lance-interleaved-projections-'));
     try {
       for (const rootNullable of [false, true]) for (const childNullable of [false, true]) {
-        const values = list(struct(field('inner', list(new Int32()))));
+        const values = list(struct(field('inner', list('int32'))));
         const payload = struct(field('values', values));
         const root = struct(field('payload', payload, childNullable));
         const rows = [
@@ -35,7 +34,7 @@ for (const minor of [2, 3]) {
           { payload: { values: [] } },
         ];
         const storage = new NodeLanceStorage(join(directory, `${rootNullable}-${childNullable}`));
-        const input = new Table(new Schema([field('root', root, rootNullable)]), { root: vectorFromArray(rows, root) });
+        const input = arrow.tableFromArrays({ root: arrow.vectorFromArray(rows, root) }, arrow.schema([field('root', root, rootNullable)]));
         await createLanceDataset(storage, input, { fileVersion: { major: 2, minor } });
         const dataset = await LanceDataset.open(storage, { enableUnstableFileVersion23: minor === 3 });
         const payloadId = dataset.schema.find((entry) => entry.name === 'payload').id;

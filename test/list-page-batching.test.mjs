@@ -3,19 +3,18 @@ import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, List, Map_, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { LanceFileReader } from '../dist/file/reader.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const list = (type) => new List(new Field('item', type, true));
-const map = new Map_(new Field('entries', new Struct([
-  new Field('key', new Utf8(), false), new Field('value', new Int32(), true),
-]), false));
+const list = (type) => arrow.list(type, true);
+const map = ({ kind: 'map', child: arrow.field('entries', arrow.struct([
+  arrow.field('key', 'utf8', false), arrow.field('value', 'int32', true),
+]), false), keysSorted: false });
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || typeof value[Symbol.iterator] === 'function') return Array.from(value, plain);
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, plain(item)]));
 }
@@ -25,16 +24,16 @@ for (const minor of [1, 2]) {
     const directory = await mkdtemp(join(tmpdir(), 'lance-list-pages-'));
     try {
       const cases = [
-        ['numbers', list(new Int32()), (i) => [i, null, i + 1]],
-        ['strings', list(new Utf8()), (i) => [`word-${i % 5}`, null]],
-        ['records', list(new Struct([new Field('x', new Int32(), true), new Field('s', new Utf8(), true)])),
+        ['numbers', list('int32'), (i) => [i, null, i + 1]],
+        ['strings', list('utf8'), (i) => [`word-${i % 5}`, null]],
+        ['records', list(arrow.struct([arrow.field('x', 'int32', true), arrow.field('s', 'utf8', true)])),
           (i) => [{ x: i, s: 'a' }, null, { x: null, s: 'b' }]],
         ...(minor === 2 ? [['map', map, (i) => new Map([['a', i], ['b', null]])]] : []),
       ];
-      const vectors = Object.fromEntries(cases.map(([name, type, value]) => [name, vectorFromArray(
+      const vectors = Object.fromEntries(cases.map(([name, type, value]) => [name, arrow.vectorFromArray(
         Array.from({ length: 1025 }, (_, i) => i % 11 === 0 ? null : i % 7 === 0 ? (name === 'map' ? new Map() : []) : value(i)), type,
       )]));
-      const input = new Table(new Schema(cases.map(([name, type]) => new Field(name, type, true))), vectors);
+      const input = arrow.tableFromArrays(vectors, arrow.schema(cases.map(([name, type]) => arrow.field(name, type, true))));
       const storage = new NodeLanceStorage(directory);
       await createLanceDataset(storage, input, { fileVersion: { major: 2, minor } });
       const [file] = await readdir(join(directory, 'data'));

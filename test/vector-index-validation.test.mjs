@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Float32, Int32, Schema, Struct, Table, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   createLanceDataset, createLanceIvfFlatIndex, createLanceIvfHnswPqIndex, createLanceIvfPqIndex,
   createLanceIvfRqIndex, createLanceIvfSqIndex,
@@ -39,19 +39,19 @@ test('validates vector index parameters before opening storage', async () => {
 test('validates vector fields, partitions, and finite rows', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-vector-validation-'));
   try {
-    const vector = new FixedSizeList(2, new Field('item', new Float32(), true));
-    const integers = new FixedSizeList(2, new Field('item', new Int32(), true));
-    const nested = new Struct([new Field('value', new Int32(), true)]);
-    const schema = new Schema([
-      new Field('id', new Int32(), false), new Field('vector', vector, true),
-      new Field('integers', integers, true), new Field('nested', nested, true),
+    const vector = arrow.fixedSizeList('float32', 2, true);
+    const integers = arrow.fixedSizeList('int32', 2, true);
+    const nested = arrow.struct([arrow.field('value', 'int32', true)]);
+    const schema = arrow.schema([
+      arrow.field('id', 'int32', false), arrow.field('vector', vector, true),
+      arrow.field('integers', integers, true), arrow.field('nested', nested, true),
     ]);
-    const table = new Table(schema, {
-      id: vectorFromArray([1, 2], schema.fields[0].type),
-      vector: vectorFromArray([null, [NaN, 1]], vector),
-      integers: vectorFromArray([[1, 2], null], integers),
-      nested: vectorFromArray([{ value: 1 }, null], nested),
-    });
+    const table = arrow.tableFromArrays({
+      id: arrow.vectorFromArray([1, 2], schema.fields[0].type),
+      vector: arrow.vectorFromArray([null, [NaN, 1]], vector),
+      integers: arrow.vectorFromArray([[1, 2], null], integers),
+      nested: arrow.vectorFromArray([{ value: 1 }, null], nested),
+    }, schema);
     const storage = new NodeLanceStorage(directory);
     const dataset = await createLanceDataset(storage, table);
     const id = (name) => dataset.schema.find((field) => field.name === name).id;
@@ -79,13 +79,13 @@ test('validates vector fields, partitions, and finite rows', async () => {
 test('validates single and batched vector search options before scanning', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-vector-search-validation-'));
   try {
-    const vectorType = new FixedSizeList(2, new Field('item', new Float32(), true));
-    const schema = new Schema([new Field('id', new Int32(), false), new Field('vector', vectorType, true),
-      new Field('_distance', new Int32(), true), new Field('query_index', new Int32(), true)]);
-    const input = new Table(schema, {
-      id: vectorFromArray([1], schema.fields[0].type), vector: vectorFromArray([[1, 2]], vectorType),
-      _distance: vectorFromArray([0], schema.fields[2].type), query_index: vectorFromArray([0], schema.fields[3].type),
-    });
+    const vectorType = arrow.fixedSizeList('float32', 2, true);
+    const schema = arrow.schema([arrow.field('id', 'int32', false), arrow.field('vector', vectorType, true),
+      arrow.field('_distance', 'int32', true), arrow.field('query_index', 'int32', true)]);
+    const input = arrow.tableFromArrays({
+      id: arrow.vectorFromArray([1], schema.fields[0].type), vector: arrow.vectorFromArray([[1, 2]], vectorType),
+      _distance: arrow.vectorFromArray([0], schema.fields[2].type), query_index: arrow.vectorFromArray([0], schema.fields[3].type),
+    }, schema);
     const dataset = await createLanceDataset(new NodeLanceStorage(directory), input);
     const id = (name) => dataset.schema.find((field) => field.name === name).id;
     const vector = id('vector');

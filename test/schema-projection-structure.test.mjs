@@ -3,16 +3,15 @@ import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, LargeBinary, List, Map_, Schema, Struct, Table, Uint64, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { appendLanceDataset, compactLanceDataset, createLanceDataset, LanceDataset, projectLanceSchema } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const field = (name, type, nullable = true, metadata) => new Field(name, type, nullable, metadata);
-const struct = (...fields) => new Struct(fields);
+const field = (name, type, nullable = true, metadata) => arrow.field(name, type, nullable, metadata instanceof Map ? Object.fromEntries(metadata) : metadata);
+const struct = (...fields) => arrow.struct(fields);
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -24,22 +23,22 @@ test('keeps structural fields readable during schema projection', async () => {
   try {
     const storage = new NodeLanceStorage(directory);
     const fields = [
-      field('id', new Int32(), false),
-      field('detail', struct(field('a', new Int32()), field('b', new Int32()))),
-      field('items', new List(field('item', new Int32()))),
-      field('labels', new Map_(field('entries', struct(field('key', new Utf8(), false), field('value', new Int32())), false))),
-      field('packed', struct(field('a', new Int32(), false), field('b', new Int32(), false)), true,
+      field('id', 'int32', false),
+      field('detail', struct(field('a', 'int32'), field('b', 'int32'))),
+      field('items', ({ kind: 'list', child: field('item', 'int32') })),
+      field('labels', ({ kind: 'map', child: field('entries', struct(field('key', 'utf8', false), field('value', 'int32')), false), keysSorted: false })),
+      field('packed', struct(field('a', 'int32', false), field('b', 'int32', false)), true,
         new Map([['lance-encoding:packed', 'true']])),
-      field('image', struct(field('data', new LargeBinary()), field('uri', new Utf8())), true,
+      field('image', struct(field('data', 'largeBinary'), field('uri', 'utf8')), true,
         new Map([['ARROW:extension:name', 'lance.blob.v2']])),
     ];
     const values = [
       [1, 2], [{ a: 1, b: 2 }, null], [[1, null], null], [new Map([['x', 1]]), null],
       [{ a: 3, b: 4 }, null], [{ data: Uint8Array.of(7), uri: null }, null],
     ];
-    const dataset = await createLanceDataset(storage, new Table(new Schema(fields), Object.fromEntries(
-      fields.map((item, index) => [item.name, vectorFromArray(values[index], item.type)]),
-    )));
+    const dataset = await createLanceDataset(storage, arrow.tableFromArrays(Object.fromEntries(
+      fields.map((item, index) => [item.name, arrow.vectorFromArray(values[index], item.type)]),
+    ), arrow.schema(fields)));
     const root = (name) => dataset.schema.find((item) => item.parentId === -1 && item.name === name).id;
     const child = (parent, name) => dataset.schema.find((item) => item.parentId === parent && item.name === name).id;
     const detail = root('detail');
@@ -79,15 +78,15 @@ test('keeps structural fields readable during schema projection', async () => {
     assert.deepEqual(await scan(updated, detail), [{ b: 2 }, null]);
     assert.deepEqual(await scan(updated, packed), [{ first: 3, b: 4 }, null]);
     const nextFields = fields.map((item) => item.name === 'detail'
-      ? field('detail', struct(field('b', new Int32())))
+      ? field('detail', struct(field('b', 'int32')))
       : item.name === 'packed'
-        ? field('packed', struct(field('first', new Int32(), false), field('b', new Int32(), false)), true, item.metadata)
+        ? field('packed', struct(field('first', 'int32', false), field('b', 'int32', false)), true, item.metadata)
         : item);
     const nextValues = [[3], [{ b: 6 }], [[2]], [new Map([['y', 2]])], [{ first: 7, b: 8 }],
       [{ data: Uint8Array.of(9), uri: null }]];
-    const appended = await appendLanceDataset(storage, new Table(new Schema(nextFields), Object.fromEntries(
-      nextFields.map((item, index) => [item.name, vectorFromArray(nextValues[index], item.type)]),
-    )));
+    const appended = await appendLanceDataset(storage, arrow.tableFromArrays(Object.fromEntries(
+      nextFields.map((item, index) => [item.name, arrow.vectorFromArray(nextValues[index], item.type)]),
+    ), arrow.schema(nextFields)));
     assert.deepEqual(await scan(appended, detail), [{ b: 2 }, null, { b: 6 }]);
     assert.deepEqual(await scan(appended, packed), [{ first: 3, b: 4 }, null, { first: 7, b: 8 }]);
     const blobs = [];
@@ -106,13 +105,13 @@ for (const complete of [false, true]) {
     const directory = await mkdtemp(join(tmpdir(), 'lance-projected-blob-'));
     try {
       const storage = new NodeLanceStorage(directory);
-      const image = (full) => field('image', struct(field('data', new LargeBinary()), field('uri', new Utf8()),
-        ...(full ? [field('position', new Uint64()), field('size', new Uint64())] : [])), true,
+      const image = (full) => field('image', struct(field('data', 'largeBinary'), field('uri', 'utf8'),
+        ...(full ? [field('position', 'uint64'), field('size', 'uint64')] : [])), true,
       new Map([['ARROW:extension:name', 'lance.blob.v2']]));
       const group = (full, discard) => field('group', struct(
-        ...(discard ? [field('discard', new Int32())] : []), image(full), field('value', new Int32()),
+        ...(discard ? [field('discard', 'int32')] : []), image(full), field('value', 'int32'),
       ));
-      const make = (root, rows) => new Table(new Schema([root]), { group: vectorFromArray(rows, root.type) });
+      const make = (root, rows) => arrow.tableFromArrays({ group: arrow.vectorFromArray(rows, root.type) }, arrow.schema([root]));
       const blob = (byte, full) => ({ data: Uint8Array.of(byte), uri: null,
         ...(full ? { position: null, size: null } : {}) });
       const original = await createLanceDataset(storage, make(group(!complete, true), [

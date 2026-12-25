@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { createLanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -11,7 +11,7 @@ test('validates FTS query shapes and bounds before searching', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-fts-query-'));
   try {
     const dataset = await createLanceDataset(new NodeLanceStorage(join(directory, 'table')),
-      tableFromArrays({ text: vectorFromArray(['red apple'], new Utf8()) }));
+      tableFromArrays({ text: vectorFromArray(['red apple'], 'utf8') }));
     const match = { match: { terms: 'red' } };
     let deep = match;
     for (let i = 0; i < 66; i++) deep = { boolean: { must: [deep], should: [], mustNot: [] } };

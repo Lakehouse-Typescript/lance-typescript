@@ -3,20 +3,20 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Int32, List, Map_, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { LanceError } from '../dist/errors.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const field = (name, type, nullable = true) => new Field(name, type, nullable);
-const tensor = new FixedSizeList(2, field('item', new Int32(), false));
+const field = (name, type, nullable = true) => arrow.field(name, type, nullable);
+const tensor = ({ kind: 'fixedSizeList', size: 2, child: field('item', 'int32', false) });
 function schemaFor(minor) {
-  const entries = new Map_(field('entries', new Struct([
-    field('key', new Utf8(), false),
-    field('value', new Struct([field('tensor', minor === 3 ? tensor : new Int32()), field('items', new List(field('item', new Int32())))])),
-  ]), false));
-  return new Schema([field('id', new Int32(), false),
-    field('profile', new Struct([field('entries', entries), field('label', new Utf8(), false)]))]);
+  const entries = ({ kind: 'map', child: field('entries', arrow.struct([
+    field('key', 'utf8', false),
+    field('value', arrow.struct([field('tensor', minor === 3 ? tensor : 'int32'), field('items', ({ kind: 'list', child: field('item', 'int32') }))])),
+  ]), false), keysSorted: false });
+  return arrow.schema([field('id', 'int32', false),
+    field('profile', arrow.struct([field('entries', entries), field('label', 'utf8', false)]))]);
 }
 const rows = [
   { id: 0, profile: { label: 'a', entries: new Map([['a', { tensor: [1, 2], items: [1, null] }], ['b', null]]) } },
@@ -26,7 +26,6 @@ const rows = [
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -47,8 +46,8 @@ for (const minor of [2, 3]) test(`keeps scans and selections consistent for alte
       profile: { ...row.profile, entries: new Map([...row.profile.entries].map(([key, value]) =>
         [key, value === null ? null : { ...value, tensor: value.tensor?.[0] ?? null }])) },
     }));
-    const input = new Table(schema, Object.fromEntries(schema.fields.map((item) =>
-      [item.name, vectorFromArray(values.map((row) => row[item.name]), item.type)])));
+    const input = arrow.tableFromArrays(Object.fromEntries(schema.fields.map((item) =>
+      [item.name, arrow.vectorFromArray(values.map((row) => row[item.name]), item.type)])), schema);
     const dataset = await createLanceDataset(new NodeLanceStorage(directory), input, { fileVersion: { major: 2, minor } });
     const manifest = dataset.manifest;
     const fragment = manifest.fragments[0];

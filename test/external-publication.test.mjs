@@ -3,13 +3,13 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { createLanceBTreeIndex, createLanceDataset, LanceDataset, LanceError } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { readLanceBTreeCandidateIntervals } from '../dist/table/btree-query.js';
 import { formatLanceManifestPath } from '../dist/table/version-path.js';
 
-const rows = tableFromArrays({ id: vectorFromArray([1, 2], new Int32()) });
+const rows = tableFromArrays({ id: vectorFromArray([1, 2], 'int32') });
 const canonicalPath = formatLanceManifestPath(1n);
 
 async function withStorage(run) {

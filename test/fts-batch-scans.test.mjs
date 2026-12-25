@@ -3,14 +3,14 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { appendLanceDataset, createLanceDataset, createLanceFtsIndex, deleteLanceRows } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
 function table(ids, texts) {
   return tableFromArrays({
-    id: vectorFromArray(ids, new Int32()),
-    text: vectorFromArray(texts, new Utf8()),
+    id: vectorFromArray(ids, 'int32'),
+    text: vectorFromArray(texts, 'utf8'),
   });
 }
 
@@ -34,7 +34,7 @@ test('searches text across fallback batches, indexed fragments, and later append
     ];
     const search = async (dataset, query) => Array.from(
       await dataset.searchFts(1, query, { k: 20, fieldIds: [0] }),
-      (row) => row.toJSON(),
+      (row) => row,
     );
     const expected = [];
     for (const [query, matches] of queries) {

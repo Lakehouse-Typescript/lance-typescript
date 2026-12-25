@@ -1,11 +1,8 @@
-Apache Arrow JavaScript
-Copyright 2017-2025 The Apache Software Foundation
-
-This product includes software developed at The Apache Software Foundation
-(http://www.apache.org/).
-
-Apache Arrow JavaScript is distributed under the Apache License, Version 2.0.
-The license is available at https://www.apache.org/licenses/LICENSE-2.0.
+arrow-typescript
+----------------
+https://github.com/Lakehouse-Typescript/arrow-typescript
+Distributed under the Apache License, Version 2.0.
+https://www.apache.org/licenses/LICENSE-2.0
 
 multilingual-stemmer 2.1.1
 -------------------------

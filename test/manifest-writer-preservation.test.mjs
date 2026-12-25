@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { appendLanceDataset, createLanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { readProtoFields } from '../dist/protobuf/wire.js';
@@ -11,7 +11,7 @@ import { concatBytes, encodeProtoBytes, encodeProtoUint } from '../dist/protobuf
 import { readLanceManifestFile } from '../dist/table/manifest-file.js';
 import { encodeLanceManifestFragment, writeLanceManifestFile } from '../dist/table/manifest-writer.js';
 
-const table = (id) => tableFromArrays({ id: vectorFromArray([id], new Int32()) });
+const table = (id) => tableFromArrays({ id: vectorFromArray([id], 'int32') });
 const invalid = (message) => ({ lanceCode: 'INVALID_ARGUMENT', message });
 
 test('preserves parsed manifest fields and validates fragment rewrite plans', async () => {

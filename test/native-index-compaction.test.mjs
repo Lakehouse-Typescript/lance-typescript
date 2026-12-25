@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import {
   appendLanceDataset, compactLanceDataset, createLanceBTreeIndex, createLanceDataset,
 } from '../dist/index.js';
@@ -47,7 +47,7 @@ test('requires an explicit choice before dropping an unsupported index', async (
   const directory = await mkdtemp(join(tmpdir(), 'lance-index-coverage-'));
   try {
     const storage = new NodeLanceStorage(directory);
-    const table = (values) => tableFromArrays({ id: vectorFromArray(values, new Int32()) });
+    const table = (values) => tableFromArrays({ id: vectorFromArray(values, 'int32') });
     await createLanceDataset(storage, table([1, 2]));
     await appendLanceDataset(storage, table([3, 4]));
     const indexed = await createLanceBTreeIndex(storage, 0, { name: 'id_index' });

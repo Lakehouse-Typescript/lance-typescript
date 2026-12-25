@@ -3,7 +3,7 @@ import { cp, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { appendLanceDataset, compactLanceDataset, createLanceDataset, createLanceFtsIndex } from '../dist/index.js';
 import { LanceFileReader } from '../dist/file/reader.js';
 import { writeLanceFile } from '../dist/file/writer.js';
@@ -12,8 +12,8 @@ import { parseLanceRoaringDeletionVector } from '../dist/table/deletion-vector.j
 
 const encoder = new TextEncoder();
 const table = (ids) => tableFromArrays({
-  id: vectorFromArray(ids, new Int32()),
-  body: vectorFromArray(ids.map((id) => id % 2 ? 'red apple' : 'green pear'), new Utf8()),
+  id: vectorFromArray(ids, 'int32'),
+  body: vectorFromArray(ids.map((id) => id % 2 ? 'red apple' : 'green pear'), 'utf8'),
 });
 
 function uuidPath(bytes) {

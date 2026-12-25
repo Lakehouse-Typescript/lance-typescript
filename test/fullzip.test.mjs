@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
-import { Field, FixedSizeList, Int32, List, Schema, Struct, Table, Uint64, Utf8, LargeBinary, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset } from '../dist/index.js';
 import { LanceFileReader } from '../dist/file/reader.js';
 import { decodePrimitiveColumnLevelsPage } from '../dist/file/primitive-reader.js';
@@ -94,7 +94,6 @@ test('reads interleaved FullZip rows with 16-bit and 32-bit offsets', async () =
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -158,28 +157,28 @@ for (const minor of [1, 2]) {
 test('reads packed structs and interleaved nested blobs in Lance 2.2', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-fullzip-'));
   try {
-    const tensor = new FixedSizeList(4, new Field('item', new Int32(), true));
-    const packedType = new Struct([
-      new Field('label', new Utf8(), false), new Field('tensor', tensor, false),
+    const tensor = arrow.fixedSizeList('int32', 4, true);
+    const packedType = arrow.struct([
+      arrow.field('label', 'utf8', false), arrow.field('tensor', tensor, false),
     ]);
-    const blobType = new Struct([
-      new Field('data', new LargeBinary(), true), new Field('uri', new Utf8(), true),
-      new Field('position', new Uint64(), true), new Field('size', new Uint64(), true),
+    const blobType = arrow.struct([
+      arrow.field('data', 'largeBinary', true), arrow.field('uri', 'utf8', true),
+      arrow.field('position', 'uint64', true), arrow.field('size', 'uint64', true),
     ]);
-    const blobField = new Field('item', blobType, true, new Map([
+    const blobField = arrow.field('item', blobType, true, Object.fromEntries(new Map([
       ['ARROW:extension:name', 'lance.blob.v2'], ['lance-encoding:blob-inline-size-threshold', '2'],
-    ]));
-    const blobList = new List(new Field('item', new List(blobField), true));
+    ])));
+    const blobList = ({ kind: 'list', child: arrow.field('item', ({ kind: 'list', child: blobField }), true) });
     const fields = [
-      new Field('packed', packedType, true, new Map([['lance-encoding:packed', 'true']])),
-      new Field('blobs', blobList, true),
+      arrow.field('packed', packedType, true, Object.fromEntries([['lance-encoding:packed', 'true']])),
+      arrow.field('blobs', blobList, true),
     ];
     const packed = [{ label: 'first', tensor: [1, null, 3, 4] }, null, { label: 'last', tensor: [5, 6, 7, 8] }];
     const blob = (...bytes) => ({ data: Uint8Array.of(...bytes), uri: null, position: null, size: null });
     const blobs = [[[blob(1), null], [blob(2, 3, 4)]], null, [[], [blob(5, 6)]]];
-    const table = new Table(new Schema(fields), {
-      packed: vectorFromArray(packed, packedType), blobs: vectorFromArray(blobs, blobList),
-    });
+    const table = arrow.tableFromArrays({
+      packed: arrow.vectorFromArray(packed, packedType), blobs: arrow.vectorFromArray(blobs, blobList),
+    }, arrow.schema(fields));
     const dataset = await createLanceDataset(new NodeLanceStorage(directory), table, { fileVersion: { major: 2, minor: 2 } });
     const rootIds = dataset.schema.filter((field) => field.parentId === -1).map((field) => field.id);
     const actual = [];

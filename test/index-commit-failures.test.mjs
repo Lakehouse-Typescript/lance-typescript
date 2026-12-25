@@ -3,17 +3,17 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Float32, Int32, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   createLanceBTreeIndex, createLanceBitmapIndex, createLanceBloomFilterIndex, createLanceDataset,
   createLanceFtsIndex, createLanceIvfFlatIndex, createLanceZoneMapIndex, LanceDataset, updateLanceDatasetMetadata,
 } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const data = tableFromArrays({
-  id: vectorFromArray([1, 2, 3, 4], new Int32()),
-  text: vectorFromArray(['red apple', 'green pear', 'red pear', null], new Utf8()),
-  vector: vectorFromArray([[1, 2], [2, 3], [3, 4], [4, 5]], new FixedSizeList(2, new Field('item', new Float32(), true))),
+const data = arrow.tableFromArrays({
+  id: arrow.vectorFromArray([1, 2, 3, 4], 'int32'),
+  text: arrow.vectorFromArray(['red apple', 'green pear', 'red pear', null], 'utf8'),
+  vector: arrow.vectorFromArray([[1, 2], [2, 3], [3, 4], [4, 5]], arrow.fixedSizeList('float32', 2, true)),
 });
 
 const indexes = [

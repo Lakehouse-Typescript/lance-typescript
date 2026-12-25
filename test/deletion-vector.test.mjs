@@ -3,7 +3,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import * as zlib from 'node:zlib';
-import { Int32, Table, Uint16, Uint32, tableToIPC, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { parseLanceArrowDeletionVector } from '../dist/table/deletion-vector.js';
@@ -51,19 +51,19 @@ test('reads upstream Arrow deletion buffers with and without compression', async
 });
 
 test('validates Arrow IPC deletion types, values, and bounds', async () => {
-  const encode = (values, type, format) => tableToIPC(new Table({ offset: vectorFromArray(values, type) }), format);
+  const encode = (values, type, format) => arrow.tableToIPC(arrow.tableFromArrays({ offset: arrow.vectorFromArray(values, type) }), format);
   for (const format of ['file', 'stream']) {
-    const unsigned = encode([0, 2147483648, 4294967294], new Uint32(), format);
+    const unsigned = encode([0, 2147483648, 4294967294], 'uint32', format);
     assert.deepEqual(sortedValues(await parseLanceArrowDeletionVector(unsigned, 4294967295n)), [
       0n, 2147483648n, 4294967294n,
     ]);
-    const signed = encode([0, 2], new Int32(), format);
+    const signed = encode([0, 2], 'int32', format);
     assert.deepEqual(sortedValues(await parseLanceArrowDeletionVector(signed, 3n)), [0n, 2n]);
     for (const bytes of [
-      encode([-1], new Int32(), format),
-      encode([3], new Uint32(), format),
-      encode([null], new Uint32(), format),
-      encode([1], new Uint16(), format),
+      encode([-1], 'int32', format),
+      encode([3], 'uint32', format),
+      encode([null], 'uint32', format),
+      encode([1], 'uint16', format),
     ]) {
       await assert.rejects(parseLanceArrowDeletionVector(bytes, 3n), { lanceCode: 'CORRUPT_FILE' });
     }
@@ -124,7 +124,7 @@ test('scans an upstream table with a compressed deletion file', {
   const dataset = await LanceDataset.open(storage, { compressionCodecs: codecs });
   const ids = [];
   for await (const batch of dataset.scanBatches([0], { batchSize: 512 })) {
-    for (const row of batch) ids.push(row.toJSON().id);
+    for (const row of batch) ids.push(row.id);
   }
   const expected = Array.from({ length: 5003 }, (_, index) => index)
     .filter((id) => id % 41 !== 0 && ![3, 1001, 5001].includes(id));

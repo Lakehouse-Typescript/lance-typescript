@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Float32, Int32, Schema, Table, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   appendLanceDataset, createLanceDataset, createLanceIvfFlatIndex, deleteLanceRows, LanceDataset,
 } from '../dist/index.js';
@@ -13,14 +13,14 @@ import { writeLanceRoaringDeletionVector } from '../dist/table/deletion-vector.j
 import { encodeLanceManifestDataFile, writeLanceManifestFile } from '../dist/table/manifest-writer.js';
 import { formatLanceManifestPath } from '../dist/table/version-path.js';
 
-const vectorType = new FixedSizeList(2, new Field('item', new Float32(), true));
-const schema = new Schema([new Field('id', new Int32(), false), new Field('vector', vectorType, true)]);
+const vectorType = arrow.fixedSizeList('float32', 2, true);
+const schema = arrow.schema([arrow.field('id', 'int32', false), arrow.field('vector', vectorType, true)]);
 
 function table(ids, vectors) {
-  return new Table(schema, {
-    id: vectorFromArray(ids, schema.fields[0].type),
-    vector: vectorFromArray(vectors, vectorType),
-  });
+  return arrow.tableFromArrays({
+    id: arrow.vectorFromArray(ids, schema.fields[0].type),
+    vector: arrow.vectorFromArray(vectors, vectorType),
+  }, schema);
 }
 
 test('searches indexed, overlaid, deleted, and appended vector rows together', async () => {

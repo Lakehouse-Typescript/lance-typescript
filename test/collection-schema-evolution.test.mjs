@@ -3,27 +3,26 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Float32, Int32, List, Map_, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { addLanceColumns, appendLanceDataset, createLanceDataset, deleteLanceRows, replaceLanceColumns } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const id = new Field('id', new Int32(), false);
+const id = arrow.field('id', 'int32', false);
 const collections = [
-  new Field('items', new List(new Field('item', new Int32(), true)), true),
-  new Field('labels', new Map_(new Field('entries', new Struct([
-    new Field('key', new Utf8(), false), new Field('value', new Int32(), true),
-  ]), false)), true),
-  new Field('vector', new FixedSizeList(2, new Field('item', new Float32(), true)), true),
+  arrow.field('items', arrow.list('int32', true), true),
+  arrow.field('labels', ({ kind: 'map', child: arrow.field('entries', arrow.struct([
+    arrow.field('key', 'utf8', false), arrow.field('value', 'int32', true),
+  ]), false), keysSorted: false }), true),
+  arrow.field('vector', arrow.fixedSizeList('float32', 2, true), true),
 ];
 
 function table(fields, rows) {
-  return new Table(new Schema(fields), Object.fromEntries(fields.map((field) =>
-    [field.name, vectorFromArray(rows.map((row) => row[field.name]), field.type)])));
+  return arrow.tableFromArrays(Object.fromEntries(fields.map((field) =>
+    [field.name, arrow.vectorFromArray(rows.map((row) => row[field.name]), field.type)])), arrow.schema(fields));
 }
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -46,7 +45,7 @@ for (const minor of [2, 3]) {
       const options = { fileVersion: { major: 2, minor } };
       await createLanceDataset(storage, table([id], [{ id: 1 }, { id: 2 }, { id: 3 }]), options);
       await appendLanceDataset(storage, table([id], [{ id: 4 }, { id: 5 }, { id: 6 }]), options);
-      const added = await addLanceColumns(storage, new Schema(collections), options);
+      const added = await addLanceColumns(storage, arrow.schema(collections), options);
       const rows = [
         { items: [4, null], labels: new Map([['a', 4], ['b', null]]), vector: [4, null] },
         { items: [], labels: new Map(), vector: null },

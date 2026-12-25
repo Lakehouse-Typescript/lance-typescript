@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, List, Schema, Struct, Table, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -49,14 +49,14 @@ for (const minor of [2, 3]) {
   test(`validates interleaved List pages in Lance 2.${minor}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-interleaved-pages-'));
     try {
-      const type = new List(new Field('item', new Struct([
-        new Field('items', new List(new Field('item', new Int32(), true)), true),
-      ]), true));
+      const type = ({ kind: 'list', child: arrow.field('item', arrow.struct([
+        arrow.field('items', arrow.list('int32', true), true),
+      ]), true) });
       const values = [[{ items: [1, null, 2] }, null, { items: [] }], null, [{ items: null }]];
       const storage = new NodeLanceStorage(join(directory, 'table'));
-      await createLanceDataset(storage, new Table(new Schema([new Field('root', type, true)]), {
-        root: vectorFromArray(values, type),
-      }), { fileVersion: { major: 2, minor } });
+      await createLanceDataset(storage, arrow.tableFromArrays({
+        root: arrow.vectorFromArray(values, type),
+      }, arrow.schema([arrow.field('root', type, true)])), { fileVersion: { major: 2, minor } });
       const dataset = await LanceDataset.open(storage, { enableUnstableFileVersion23: minor === 3 });
       assert.deepEqual(await collect(dataset), values);
 

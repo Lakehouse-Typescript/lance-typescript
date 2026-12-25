@@ -1,4 +1,4 @@
-import { CompressionType, Int, MessageReader, RecordBatchReader } from 'apache-arrow';
+import { inspectIPCBatches, type Compression } from 'arrow-typescript';
 import { LanceError } from '../errors.js';
 import {
   DEFAULT_MAX_DECOMPRESSED_BUFFER_BYTES,
@@ -521,38 +521,10 @@ export function writeLanceRoaringDeletionVector(
   return bytes;
 }
 
-function* arrowDeletionBatches(bytes: Uint8Array, reader: RecordBatchReader) {
-  const readBatches = function* (messages: MessageReader, single: boolean) {
-    for (let message = messages.readMessage(); message !== null; message = messages.readMessage()) {
-      if (message.isSchema() && !single) continue;
-      if (!message.isRecordBatch()) corrupt('Arrow deletion file must contain record batches');
-      yield { header: message.header(), body: messages.readMessageBody(message.bodyLength) };
-      if (single) return;
-    }
-  };
-  if (!reader.isFile()) {
-    yield* readBatches(new MessageReader(bytes), false);
-    return;
-  }
-  const footer = reader.footer;
-  if (footer === null || footer.numDictionaries !== 0) corrupt('Arrow deletion file has invalid dictionaries');
-  for (const block of footer.recordBatches()) {
-    const end = block.offset + block.metaDataLength + block.bodyLength;
-    if (!Number.isSafeInteger(block.offset) || !Number.isSafeInteger(end) ||
-        block.offset < 0 || end > bytes.byteLength || end < block.offset) {
-      corrupt('Arrow deletion batch extends past the file');
-    }
-    const batches = readBatches(new MessageReader(bytes.subarray(block.offset, end)), true);
-    const batch = batches.next();
-    if (batch.done) corrupt('Arrow deletion file has a missing record batch');
-    yield batch.value;
-  }
-}
-
 async function arrowDeletionBuffer(
   body: Uint8Array,
   region: { readonly offset: number; readonly length: number },
-  compression: CompressionType | undefined,
+  compression: Compression | undefined,
   requiredLength: number,
   codecs: LanceCompressionCodecs | undefined,
   maxOutputLength: number,
@@ -573,9 +545,9 @@ async function arrowDeletionBuffer(
         throw new LanceError('UNSUPPORTED_FEATURE', 'Arrow deletion buffer exceeds the decompression limit');
       }
       const expected = Number(length);
-      if (compression === CompressionType.ZSTD) {
+      if (compression === 'zstd') {
         data = await decompressLanceBuffer(codecs, 'zstd', data, expected, maxOutputLength);
-      } else if (compression === CompressionType.LZ4_FRAME) {
+      } else if (compression === 'lz4') {
         const decode = codecs?.lz4Frame;
         if (decode === undefined) {
           throw new LanceError('UNSUPPORTED_FEATURE', 'An LZ4 frame decompressor must be supplied to read this Arrow file');
@@ -603,14 +575,15 @@ export async function parseLanceArrowDeletionVector(
     throw new LanceError('INVALID_ARGUMENT', 'Maximum decompressed buffer size must be a positive safe integer');
   }
   try {
-    const reader = RecordBatchReader.from(bytes).open();
+    const reader = inspectIPCBatches(bytes);
     if (reader.schema.fields.length !== 1) corrupt('Arrow deletion file must contain one column');
     const type = reader.schema.fields[0]!.type;
-    if (!(type instanceof Int) || type.bitWidth !== 32) {
+    if (type !== 'int32' && type !== 'uint32') {
       corrupt('Arrow deletion file column must be UInt32 or legacy nonnegative Int32');
     }
     const rows = new Set<number>();
-    for (const { header, body } of arrowDeletionBatches(bytes, reader)) {
+    for (const header of reader.batches) {
+      const { body } = header;
       const node = header.nodes[0];
       const validity = header.buffers[0];
       const values = header.buffers[1];
@@ -619,14 +592,11 @@ export async function parseLanceArrowDeletionVector(
           header.length < 0 || node.length !== header.length || node.nullCount !== 0) {
         corrupt('Arrow deletion batch has invalid values or null offsets');
       }
-      if (header.compression !== null && header.compression.method !== 0) {
-        throw new LanceError('UNSUPPORTED_FEATURE', 'Arrow deletion file uses an unsupported compression method');
-      }
       const byteLength = header.length * 4;
       if (!Number.isSafeInteger(byteLength) || byteLength > maxOutputLength) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Arrow deletion buffer exceeds the decompression limit');
       }
-      const compression = header.compression?.type;
+      const compression = header.compression;
       if (validity.length !== 0) {
         const bitmap = await arrowDeletionBuffer(body, validity, compression, Math.ceil(header.length / 8), codecs, maxOutputLength);
         for (let index = 0; index < header.length; index += 1) {
@@ -636,7 +606,7 @@ export async function parseLanceArrowDeletionVector(
       const data = await arrowDeletionBuffer(body, values, compression, byteLength, codecs, maxOutputLength);
       const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
       for (let index = 0; index < header.length; index += 1) {
-        const rowOffset = type.isSigned ? view.getInt32(index * 4, true) : view.getUint32(index * 4, true);
+        const rowOffset = type === 'int32' ? view.getInt32(index * 4, true) : view.getUint32(index * 4, true);
         if (rowOffset < 0 || BigInt(rowOffset) >= physicalRows) {
           corrupt('Arrow deletion file contains an invalid row offset');
         }

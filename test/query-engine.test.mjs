@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { Bool, Decimal, Field, Int32, Schema, Table, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceQueryEngine } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -12,15 +12,15 @@ let engine;
 
 before(async () => {
   directory = await mkdtemp(join(tmpdir(), 'lance-sql-'));
-  const docs = await createLanceDataset(new NodeLanceStorage(join(directory, 'docs')), tableFromArrays({
-    id: vectorFromArray([1, 2, 3, 4, 5], new Int32()),
-    grp: vectorFromArray(['a', 'b', 'a', 'b', null], new Utf8()),
-    score: vectorFromArray([10, 20, null, 40, 5], new Int32()),
-    active: vectorFromArray([true, false, true, null, false], new Bool()),
+  const docs = await createLanceDataset(new NodeLanceStorage(join(directory, 'docs')), arrow.tableFromArrays({
+    id: arrow.vectorFromArray([1, 2, 3, 4, 5], 'int32'),
+    grp: arrow.vectorFromArray(['a', 'b', 'a', 'b', null], 'utf8'),
+    score: arrow.vectorFromArray([10, 20, null, 40, 5], 'int32'),
+    active: arrow.vectorFromArray([true, false, true, null, false], 'bool'),
   }));
-  const events = await createLanceDataset(new NodeLanceStorage(join(directory, 'events')), tableFromArrays({
-    doc_id: vectorFromArray([1, 1, 2, 4, 6], new Int32()),
-    score: vectorFromArray([12, 10, 20, null, 1], new Int32()),
+  const events = await createLanceDataset(new NodeLanceStorage(join(directory, 'events')), arrow.tableFromArrays({
+    doc_id: arrow.vectorFromArray([1, 1, 2, 4, 6], 'int32'),
+    score: arrow.vectorFromArray([12, 10, 20, null, 1], 'int32'),
   }));
   engine = new LanceQueryEngine({ batchSize: 2 }).registerTable('docs', docs).registerTable('events', events);
 });
@@ -31,7 +31,7 @@ after(async () => {
 
 async function rows(sql, options) {
   const result = await engine.query(sql, options);
-  return Array.from(result, (row) => row.toJSON());
+  return Array.from(result);
 }
 
 test('filters, orders, and paginates with SQL null semantics', async () => {
@@ -111,9 +111,9 @@ test('preserves aggregate HAVING clauses in correlated existence checks', async 
 });
 
 test('marks expressions from the right side of a left join nullable', async () => {
-  const required = (values) => new Table(new Schema([new Field('id', new Int32(), false)]), {
-    id: vectorFromArray(values, new Int32()),
-  });
+  const required = (values) => arrow.tableFromArrays({
+    id: arrow.vectorFromArray(values, 'int32'),
+  }, arrow.schema([arrow.field('id', 'int32', false)]));
   const left = await createLanceDataset(new NodeLanceStorage(join(directory, 'required-left')), required([1, 2]));
   const right = await createLanceDataset(new NodeLanceStorage(join(directory, 'required-right')), required([1]));
   const query = new LanceQueryEngine().registerTable('l', left).registerTable('r', right);
@@ -123,7 +123,7 @@ test('marks expressions from the right side of a left join nullable', async () =
   assert.deepEqual(result.schema.fields.map((field) => [field.name, field.nullable]), [
     ['negative', true], ['incremented', true], ['combined', true], ['left_only', false], ['constant', false],
   ]);
-  assert.deepEqual(Array.from(result, (row) => row.toJSON()), [
+  assert.deepEqual(Array.from(result), [
     { negative: -1n, incremented: 2n, combined: 2n, left_only: 2n, constant: 7n },
     { negative: null, incremented: null, combined: null, left_only: 3n, constant: 7n },
   ]);
@@ -176,7 +176,7 @@ test('projects and orders joined rows with aliases and empty results', async () 
   const selected = await engine.query(`SELECT d.id AS doc, e.score AS event_score
     FROM docs d LEFT JOIN events e ON e.doc_id = d.id
     ORDER BY e.score ASC NULLS FIRST, d.id DESC`);
-  assert.deepEqual(Array.from(selected, (row) => row.toJSON()), [
+  assert.deepEqual(Array.from(selected), [
     { doc: 5, event_score: null }, { doc: 4, event_score: null },
     { doc: 3, event_score: null }, { doc: 1, event_score: 10 },
     { doc: 1, event_score: 12 }, { doc: 2, event_score: 20 },
@@ -246,26 +246,18 @@ test('evaluates grouped arithmetic, unary expressions, and aggregate filters', a
 });
 
 test('filters and sorts exact decimal values', async () => {
-  const decimalWords = (value, width) => {
-    let bits = BigInt.asUintN(width, value);
-    return Uint32Array.from({ length: width / 32 }, () => {
-      const word = Number(bits & 0xffff_ffffn);
-      bits >>= 32n;
-      return word;
-    });
-  };
   for (const width of [128, 256]) {
-    const type = new Decimal(2, 10, width);
+    const type = arrow.decimal(10, 2, width);
     const amounts = [-125n, 0n, 125n, 12345n, null];
-    const table = new Table(new Schema([
-      new Field('id', new Int32(), false), new Field('amount', type, true),
-    ]), {
-      id: vectorFromArray([1, 2, 3, 4, 5], new Int32()),
-      amount: vectorFromArray(amounts.map((value) => value === null ? null : decimalWords(value, width)), type),
-    });
+    const table = arrow.tableFromArrays({
+      id: arrow.vectorFromArray([1, 2, 3, 4, 5], 'int32'),
+      amount: arrow.vectorFromArray(amounts, type),
+    }, arrow.schema([
+      arrow.field('id', 'int32', false), arrow.field('amount', type, true),
+    ]));
     const dataset = await createLanceDataset(new NodeLanceStorage(join(directory, `decimal-${width}`)), table);
     const decimalEngine = new LanceQueryEngine().registerTable('amounts', dataset);
-    const ids = async (sql) => Array.from(await decimalEngine.query(sql), (row) => row.toJSON().id);
+    const ids = async (sql) => Array.from(await decimalEngine.query(sql), (row) => row.id);
     assert.deepEqual(await ids('SELECT id FROM amounts WHERE amount >= 1.25 ORDER BY id'), [3, 4]);
     assert.deepEqual(await ids('SELECT id FROM amounts WHERE amount < -1.2 ORDER BY id'), [1]);
     assert.deepEqual(await ids('SELECT id FROM amounts WHERE amount IN (0, 1.25, 1.2345e2) ORDER BY amount DESC'), [4, 3, 2]);

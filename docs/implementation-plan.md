@@ -64,11 +64,10 @@ and random-access I/O primitives.
 - Arrow schema conversion preserves `lance.bfloat16` extension metadata through
   nested FixedSizeLists; table reads and writes retain its raw 16-bit values,
   and vector index paths decode those values for numeric ranking.
-- Arrow `Utf8View` and `BinaryView` arrays map to Lance `string` and `binary`
-  logical types for root and nested fields. Arrow JSON text accepts `Utf8View`,
-  while scans keep the existing Utf8 and Binary output types.
+- Arrow `utf8` and `binary` arrays map to Lance `string` and `binary`
+  logical types for root and nested fields.
 - Lance `json` fields preserve raw `lance.json` LargeBinary values and convert
-  `arrow.json` Utf8, Utf8View, or LargeUtf8 text to JSONB on write. Scans return compact
+  `arrow.json` Utf8 or LargeUtf8 text to JSONB on write. Scans return compact
   Utf8 `arrow.json` values, including JSON fields nested in Arrow structs, lists,
   fixed-size lists, and maps; storage-oriented reads retain the original JSONB
   bytes through the existing 64-bit variable-width file encodings. Scan callers

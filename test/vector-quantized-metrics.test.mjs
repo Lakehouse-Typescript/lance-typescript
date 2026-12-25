@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Float32, Int32, Schema, Table, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   createLanceDataset,
   createLanceIvfFlatIndex,
@@ -18,11 +18,11 @@ import { NodeLanceStorage } from '../dist/node.js';
 
 const vectors = Array.from({ length: 32 }, (_, row) => row === 0 ? [0, 0, 0, 0]
   : Array.from({ length: 4 }, (_, column) => Math.fround(Math.sin(row * 0.7 + column * 1.1))));
-const vectorType = new FixedSizeList(4, new Field('item', new Float32(), true));
-const table = new Table(new Schema([new Field('id', new Int32(), false), new Field('vector', vectorType, true)]), {
-  id: vectorFromArray(vectors.map((_, index) => index), new Int32()),
-  vector: vectorFromArray(vectors, vectorType),
-});
+const vectorType = arrow.fixedSizeList('float32', 4, true);
+const table = arrow.tableFromArrays({
+  id: arrow.vectorFromArray(vectors.map((_, index) => index), 'int32'),
+  vector: arrow.vectorFromArray(vectors, vectorType),
+}, arrow.schema([arrow.field('id', 'int32', false), arrow.field('vector', vectorType, true)]));
 const hnsw = { maxConnections: 4, constructionEf: 12, maxLevel: 3 };
 const variants = [
   ['flat', createLanceIvfFlatIndex, {}],
@@ -44,7 +44,7 @@ for (const [name, createIndex, indexOptions] of variants) {
         metric: 'cosine', numPartitions: 1, maxIterations: 3, sampleRate: 2, ...indexOptions,
       });
       const options = { k: vectors.length, nprobes: 1, ef: vectors.length, fieldIds: [0], metric: 'cosine' };
-      const rows = (batch) => Array.from(batch, (row) => [row.toJSON().id, row.toJSON()._distance]);
+      const rows = (batch) => Array.from(batch, (row) => [row.id, row._distance]);
       for (const query of [[0, 0, 0, 0], [1, 0, 0, 0]]) {
         const expected = rows(await exact.searchVector(1, query, options));
         assert.deepEqual(rows(await indexed.searchVector(1, query, options)), expected, `${name}: ${query}`);

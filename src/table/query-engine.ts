@@ -1,25 +1,8 @@
 import {
-  Bool,
-  Decimal,
-  FixedSizeList,
-  Field as ArrowField,
-  Float64,
-  Int64,
-  LargeList,
-  List,
-  Map_,
-  Null,
-  RecordBatch,
-  Schema as ArrowSchema,
-  Struct,
-  Table as ArrowTable,
-  Uint64,
-  Utf8,
-  type DataType as ArrowDataType,
-  Vector as ArrowVector,
-  makeData,
-  vectorFromArray,
-} from 'apache-arrow';
+  decimal as makeDecimal, field as makeField, schema as makeSchema, RecordBatch, Table as ArrowTable,
+  vectorFromArray, type Schema as ArrowSchema,
+  type DataType as ArrowDataType, type Vector as ArrowVector,
+} from 'arrow-typescript';
 import { LanceError } from '../errors.js';
 import { parseLanceDecimalType } from '../file/decimal.js';
 import type { LancePrimitiveValue } from '../file/primitive-reader.js';
@@ -1506,13 +1489,13 @@ function collectSqlExpressionFields(
 }
 
 function sqlArrowType(valueKind: SqlValueKind): ArrowDataType {
-  if (valueKind === 'int64') return new Int64();
-  if (valueKind === 'uint64') return new Uint64();
-  if (valueKind === 'float64') return new Float64();
-  if (valueKind === 'bool') return new Bool();
-  if (valueKind === 'string') return new Utf8();
+  if (valueKind === 'int64') return 'int64';
+  if (valueKind === 'uint64') return 'uint64';
+  if (valueKind === 'float64') return 'float64';
+  if (valueKind === 'bool') return 'bool';
+  if (valueKind === 'string') return 'utf8';
   if (valueKind === 'decimal') throw new LanceError('INTERNAL_ERROR', 'SQL decimal output is missing its type');
-  return new Null();
+  return 'null';
 }
 
 const SQL_INT64_MIN = -(1n << 63n);
@@ -1653,20 +1636,20 @@ function sqlProjectionSchema(
       if (sourceField === undefined) {
         throw new LanceError('INTERNAL_ERROR', 'SQL projection schema is missing an input field');
       }
-      return new ArrowField(
+      return makeField(
         projection.name,
         sourceField.type,
         sourceField.nullable,
         sourceField.metadata ?? undefined,
       );
     }
-    return new ArrowField(
+    return makeField(
       projection.name,
       sqlArrowType(sqlExpressionOutputKind(expression)),
       expression.nullable,
     );
   });
-  return new ArrowSchema(fields, inputSchema.metadata ?? undefined);
+  return makeSchema(fields, inputSchema.metadata ?? undefined);
 }
 
 function projectSqlBatch(
@@ -1692,19 +1675,7 @@ function projectSqlBatch(
       sqlArrowType(sqlExpressionOutputKind(projection.expression)),
     ) as ArrowVector<ArrowDataType>;
   });
-  const children = vectors.map((vector) => {
-    const data = vector.data[0];
-    if (data === undefined || vector.data.length !== 1 || data.length !== batch.numRows) {
-      throw new LanceError('INTERNAL_ERROR', 'SQL output columns must align with their input batch');
-    }
-    return data;
-  });
-  return new RecordBatch(schema, makeData({
-    type: new Struct([...schema.fields]),
-    length: batch.numRows,
-    nullCount: 0,
-    children,
-  }));
+  return new RecordBatch(schema, vectors, batch.numRows);
 }
 
 function isBigIntLogicalType(logicalType: string): boolean {
@@ -2027,32 +1998,9 @@ function sqlOrderValue(
   rowIndex: number,
   logicalType: string,
 ): LancePrimitiveValue {
-  if (!vector.isValid(rowIndex)) return null;
-  let sourceOffset = 0;
-  for (const data of vector.data) {
-    if (rowIndex < sourceOffset + data.length) {
-      const localIndex = rowIndex - sourceOffset;
-      if (logicalType.startsWith('decimal:')) {
-        const decimalType = parseLanceDecimalType(logicalType, 'CORRUPT_FILE');
-        if (decimalType === undefined) throw new LanceError('CORRUPT_FILE', 'Decimal sort field has an invalid type');
-        const wordsPerValue = decimalType.bitWidth / 32;
-        const values = data.values as Uint32Array;
-        const valueOffset = (data.offset + localIndex) * data.stride;
-        let unscaled = 0n;
-        for (let word = wordsPerValue - 1; word >= 0; word -= 1) {
-          unscaled = (unscaled << 32n) | BigInt(values[valueOffset + word]!);
-        }
-        return BigInt.asIntN(decimalType.bitWidth, unscaled);
-      }
-      if (logicalType.startsWith('timestamp:') || logicalType.startsWith('duration:') ||
-          logicalType === 'int64' || logicalType === 'uint64' || logicalType === 'date64:ms' ||
-          logicalType === 'time64:us' || logicalType === 'time64:ns') {
-        const value = data.values[data.offset + localIndex];
-        if (typeof value === 'bigint') return value;
-      }
-      break;
-    }
-    sourceOffset += data.length;
+  if (logicalType === 'date32:day') {
+    const day = vector.get(rowIndex);
+    return day === null ? null : Number(day) * 86_400_000;
   }
   return vector.get(rowIndex) as LancePrimitiveValue;
 }
@@ -2073,28 +2021,6 @@ function sqlPredicateLogicalValue(value: SqlRuntimeValue, logicalType: string): 
   return value;
 }
 
-function sqlArrowOutputValue(value: unknown, type: ArrowDataType): unknown {
-  if (value === null || value === undefined) return null;
-  if (type instanceof List || type instanceof LargeList || type instanceof FixedSizeList) {
-    if (ArrowVector.isVector(value) || Array.isArray(value)) {
-      return Array.from(value as Iterable<unknown>, (item) => sqlArrowOutputValue(item, type.valueType));
-    }
-  } else if (type instanceof Struct) {
-    const row = value as Readonly<Record<string, unknown>>;
-    return Object.fromEntries(type.children.map((field) =>
-      [field.name, sqlArrowOutputValue(row[field.name], field.type)]));
-  } else if (type instanceof Map_) {
-    const entry = type.children[0]?.type;
-    if (entry instanceof Struct && entry.children.length === 2) {
-      const [key, item] = entry.children;
-      return new Map(Array.from(value as Iterable<readonly [unknown, unknown]>, ([k, v]) => [
-        sqlArrowOutputValue(k, key!.type), sqlArrowOutputValue(v, item!.type),
-      ]));
-    }
-  }
-  return value;
-}
-
 function sqlOutputVector(
   values: readonly unknown[],
   type: ArrowDataType,
@@ -2106,7 +2032,7 @@ function sqlOutputVector(
       sqlPredicateLogicalValue(value as SqlRuntimeValue, logicalType) as LancePrimitiveValue);
     return makeArrowPrimitiveVector(logicalValues, logicalType);
   }
-  return vectorFromArray(values.map((value) => sqlArrowOutputValue(value, type)), type) as ArrowVector<ArrowDataType>;
+  return vectorFromArray(values, type) as ArrowVector<ArrowDataType>;
 }
 
 interface SqlMaterializedRelation {
@@ -2279,16 +2205,16 @@ function sqlJoinedProjectionSchema(
         throw new LanceError('INTERNAL_ERROR', 'SQL join projection schema is missing an input field');
       }
       const nullable = sourceField.nullable || (joinKind === 'left' && expression.sourceIndex === 1);
-      return new ArrowField(projection.name, sourceField.type, nullable, sourceField.metadata ?? undefined);
+      return makeField(projection.name, sourceField.type, nullable, sourceField.metadata ?? undefined);
     }
     const nullable = expression.nullable || (joinKind === 'left' && sqlExpressionUsesSource(expression, 1));
-    return new ArrowField(
+    return makeField(
       projection.name,
       sqlArrowType(sqlExpressionOutputKind(expression)),
       nullable,
     );
   });
-  return new ArrowSchema(fields);
+  return makeSchema(fields);
 }
 
 function makeSqlJoinedTable(
@@ -2314,19 +2240,7 @@ function makeSqlJoinedTable(
     const logicalType = expression.kind === 'field' ? expression.field.logicalType : undefined;
     return sqlOutputVector(values, schema.fields[index]!.type, logicalType);
   });
-  const children = vectors.map((vector) => {
-    const data = vector.data[0];
-    if (data === undefined || vector.data.length !== 1 || data.length !== rows.length) {
-      throw new LanceError('INTERNAL_ERROR', 'SQL join output columns do not align with the result rows');
-    }
-    return data;
-  });
-  const batch = new RecordBatch(schema, makeData({
-    type: new Struct([...schema.fields]),
-    length: rows.length,
-    nullCount: 0,
-    children,
-  }));
+  const batch = new RecordBatch(schema, vectors, rows.length);
   return new ArrowTable(schema, [batch]);
 }
 
@@ -2628,7 +2542,7 @@ function sqlGroupedProjectionSchema(
       if (definition?.resultLogicalType !== undefined) {
         const decimal = parseLanceDecimalType(definition.resultLogicalType);
         if (decimal === undefined) throw new LanceError('INTERNAL_ERROR', 'SQL decimal output has an invalid type');
-        return new ArrowField(projection.name, new Decimal(decimal.scale, decimal.precision, decimal.bitWidth), expression.nullable);
+        return makeField(projection.name, makeDecimal(decimal.precision, decimal.scale, decimal.bitWidth), expression.nullable);
       }
     }
     if (source !== undefined) {
@@ -2639,15 +2553,15 @@ function sqlGroupedProjectionSchema(
       }
       const nullable = sourceField.nullable || expression.nullable ||
         (leftJoin && source.sourceIndex === 1);
-      return new ArrowField(projection.name, sourceField.type, nullable, sourceField.metadata ?? undefined);
+      return makeField(projection.name, sourceField.type, nullable, sourceField.metadata ?? undefined);
     }
-    return new ArrowField(
+    return makeField(
       projection.name,
       sqlArrowType(sqlExpressionOutputKind(expression)),
       expression.nullable,
     );
   });
-  return new ArrowSchema(fields, inputs.length === 1 ? inputs[0]!.schema.metadata ?? undefined : undefined);
+  return makeSchema(fields, inputs.length === 1 ? inputs[0]!.schema.metadata ?? undefined : undefined);
 }
 
 function makeSqlGroupedTable(
@@ -2691,19 +2605,7 @@ function makeSqlGroupedTable(
     const values = rows.map((row) => sqlGroupedExpressionValue(projection.expression, row, plan));
     return sqlOutputVector(values, schema.fields[index]!.type, sqlExpressionLogicalType(projection.expression, plan.aggregates));
   });
-  const children = vectors.map((vector) => {
-    const data = vector.data[0];
-    if (data === undefined || vector.data.length !== 1 || data.length !== rows.length) {
-      throw new LanceError('INTERNAL_ERROR', 'SQL grouped output columns do not align with result rows');
-    }
-    return data;
-  });
-  const batch = new RecordBatch(schema, makeData({
-    type: new Struct([...schema.fields]),
-    length: rows.length,
-    nullCount: 0,
-    children,
-  }));
+  const batch = new RecordBatch(schema, vectors, rows.length);
   return new ArrowTable(schema, [batch]);
 }
 

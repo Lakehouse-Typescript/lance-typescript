@@ -3,13 +3,12 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Int32, List, Map_, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -17,15 +16,15 @@ function plain(value) {
 }
 
 function mapType(value) {
-  return new Map_(new Field('entries', new Struct([
-    new Field('key', new Utf8(), false), new Field('value', value, true),
-  ]), false));
+  return ({ kind: 'map', child: arrow.field('entries', arrow.struct([
+    arrow.field('key', 'utf8', false), arrow.field('value', value, true),
+  ]), false), keysSorted: false });
 }
 
 function mapColumn(valueFields, values) {
-  const type = mapType(new Struct(valueFields));
-  const vector = vectorFromArray(values, type);
-  return { table: new Table(new Schema([new Field('attributes', type, true)]), { attributes: vector }),
+  const type = mapType(arrow.struct(valueFields));
+  const vector = arrow.vectorFromArray(values, type);
+  return { table: arrow.tableFromArrays({ attributes: vector }, arrow.schema([arrow.field('attributes', type, true)])),
     expected: Array.from(vector, plain) };
 }
 
@@ -60,13 +59,13 @@ for (const minor of [2, 3]) {
     const directory = await mkdtemp(join(tmpdir(), 'lance-map-evolution-'));
     try {
       const options = { fileVersion: { major: 2, minor } };
-      const label = new Field('label', new Utf8(), true);
-      const oldFields = [new Field('count', new Int32(), true),
-        new Field('nested', new Struct([label]), true)];
-      const newFields = [oldFields[0], new Field('nested', new Struct([label, new Field('rank', new Int32(), true)]), true),
-        new Field('score', new Int32(), true),
-        new Field('tags', new List(new Field('item', new Utf8(), true)), true),
-        new Field('extra', new Struct([new Field('number', new Int32(), false)]), true)];
+      const label = arrow.field('label', 'utf8', true);
+      const oldFields = [arrow.field('count', 'int32', true),
+        arrow.field('nested', arrow.struct([label]), true)];
+      const newFields = [oldFields[0], arrow.field('nested', arrow.struct([label, arrow.field('rank', 'int32', true)]), true),
+        arrow.field('score', 'int32', true),
+        arrow.field('tags', arrow.list('utf8', true), true),
+        arrow.field('extra', arrow.struct([arrow.field('number', 'int32', false)]), true)];
       const old = mapColumn(oldFields, [null, new Map(), new Map([
         ['a', { count: 1, nested: { label: 'one' } }], ['b', null], ['c', { count: null, nested: null }],
       ])]);
@@ -75,11 +74,9 @@ for (const minor of [2, 3]) {
         ['e', { count: null, nested: null, score: null, tags: [], extra: null }],
       ]), null]);
       const view = await evolvedView(directory, old.table, updated.table, options);
-      const upgraded = old.expected.map((row) => row === null ? null : Object.fromEntries(
-        Object.entries(row).map(([key, value]) => [key, value === null ? null :
+      const upgraded = old.expected.map((row) => row === null ? null : row.map(([key, value]) => [key, value === null ? null :
           { ...value, nested: value.nested === null ? null : { ...value.nested, rank: null },
-            score: null, tags: null, extra: null }]),
-      ));
+            score: null, tags: null, extra: null }]));
       await checkView(view, [...upgraded, ...updated.expected]);
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
@@ -87,32 +84,32 @@ for (const minor of [2, 3]) {
   test(`reads evolved Struct values inside nested Maps in Lance 2.${minor}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-recursive-map-evolution-'));
     try {
-      const count = new Field('count', new Int32(), true);
-      const oldType = mapType(mapType(new Struct([count])));
-      const newType = mapType(mapType(new Struct([count, new Field('score', new Int32(), true)])));
+      const count = arrow.field('count', 'int32', true);
+      const oldType = mapType(mapType(arrow.struct([count])));
+      const newType = mapType(mapType(arrow.struct([count, arrow.field('score', 'int32', true)])));
       const oldValues = [new Map([['outer', new Map([['a', { count: 1 }], ['b', null]])], ['none', null]]), null, new Map()];
       const newValues = [new Map([['outer', new Map([['a', { count: 1, score: null }], ['b', null]])], ['none', null]]),
         null, new Map(), new Map([['next', new Map([['c', { count: 2, score: 3 }]])]]), null];
-      const table = (type, values) => new Table(new Schema([new Field('attributes', type, true)]), {
-        attributes: vectorFromArray(values, type),
-      });
+      const table = (type, values) => arrow.tableFromArrays({
+        attributes: arrow.vectorFromArray(values, type),
+      }, arrow.schema([arrow.field('attributes', type, true)]));
       const view = await evolvedView(directory, table(oldType, oldValues), table(newType, newValues.slice(3)),
         { fileVersion: { major: 2, minor } });
-      await checkView(view, Array.from(vectorFromArray(newValues, newType), plain));
+      await checkView(view, Array.from(arrow.vectorFromArray(newValues, newType), plain));
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 
   test(`reads additions inside Lists of Structs in Map values in Lance 2.${minor}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-map-list-evolution-'));
     try {
-      const count = new Field('count', new Int32(), true);
-      const item = (fields) => new Field('items', new List(new Field('item', new Struct(fields), true)), true);
+      const count = arrow.field('count', 'int32', true);
+      const item = (fields) => arrow.field('items', ({ kind: 'list', child: arrow.field('item', arrow.struct(fields), true) }), true);
       const old = mapColumn([item([count])], [new Map([['a', { items: [null, { count: 1 }] }],
         ['b', { items: null }], ['c', null]]), null, new Map()]);
-      const updated = mapColumn([item([count, new Field('note', new Utf8(), true)])], [
+      const updated = mapColumn([item([count, arrow.field('note', 'utf8', true)])], [
         new Map([['d', { items: [{ count: 2, note: 'two' }, null] }]]), null,
       ]);
-      const upgraded = mapColumn([item([count, new Field('note', new Utf8(), true)])], [
+      const upgraded = mapColumn([item([count, arrow.field('note', 'utf8', true)])], [
         new Map([['a', { items: [null, { count: 1, note: null }] }], ['b', { items: null }], ['c', null]]),
         null, new Map(),
       ]);
@@ -124,8 +121,8 @@ for (const minor of [2, 3]) {
   test(`reads a new Map inside a Map value Struct in Lance 2.${minor}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-map-child-evolution-'));
     try {
-      const count = new Field('count', new Int32(), true);
-      const labels = new Field('labels', mapType(new Int32()), true);
+      const count = arrow.field('count', 'int32', true);
+      const labels = arrow.field('labels', mapType('int32'), true);
       const old = mapColumn([count], [new Map([['a', { count: 1 }], ['b', null]]), null, new Map()]);
       const updated = mapColumn([count, labels], [new Map([
         ['c', { count: 2, labels: new Map([['x', 3], ['y', null]]) }], ['d', { count: null, labels: null }],
@@ -139,13 +136,13 @@ for (const minor of [2, 3]) {
   test(`reads evolved Maps under nullable Structs in Lance 2.${minor}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-map-parent-evolution-'));
     try {
-      const count = new Field('count', new Int32(), true);
-      const oldMap = mapType(new Struct([count]));
-      const newMap = mapType(new Struct([count, new Field('score', new Int32(), true)]));
-      const root = (map) => new Struct([new Field('label', new Utf8(), true), new Field('attributes', map, true)]);
-      const table = (type, values) => new Table(new Schema([new Field('root', type, true)]), {
-        root: vectorFromArray(values, type),
-      });
+      const count = arrow.field('count', 'int32', true);
+      const oldMap = mapType(arrow.struct([count]));
+      const newMap = mapType(arrow.struct([count, arrow.field('score', 'int32', true)]));
+      const root = (map) => arrow.struct([arrow.field('label', 'utf8', true), arrow.field('attributes', map, true)]);
+      const table = (type, values) => arrow.tableFromArrays({
+        root: arrow.vectorFromArray(values, type),
+      }, arrow.schema([arrow.field('root', type, true)]));
       const old = table(root(oldMap), [{ label: 'a', attributes: new Map([['x', { count: 1 }], ['y', null]]) },
         null, { label: null, attributes: null }]);
       const updated = table(root(newMap), [{ label: 'b', attributes: new Map([['z', { count: 2, score: 3 }]]) }, null]);
@@ -159,14 +156,14 @@ for (const minor of [2, 3]) {
   test(`reads evolved Maps inside Lists in Lance 2.${minor}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-map-list-parent-evolution-'));
     try {
-      const count = new Field('count', new Int32(), true);
-      const list = (value) => new List(new Field('item', mapType(new Struct(value)), true));
+      const count = arrow.field('count', 'int32', true);
+      const list = (value) => ({ kind: 'list', child: arrow.field('item', mapType(arrow.struct(value)), true) });
       const oldType = list([count]);
-      const newType = list([count, new Field('score', new Int32(), true),
-        new Field('extra', new Struct([new Field('number', new Int32(), false)]), true)]);
-      const table = (type, values) => new Table(new Schema([new Field('root', type, true)]), {
-        root: vectorFromArray(values, type),
-      });
+      const newType = list([count, arrow.field('score', 'int32', true),
+        arrow.field('extra', arrow.struct([arrow.field('number', 'int32', false)]), true)]);
+      const table = (type, values) => arrow.tableFromArrays({
+        root: arrow.vectorFromArray(values, type),
+      }, arrow.schema([arrow.field('root', type, true)]));
       const old = table(oldType, [[new Map([['x', { count: 1 }], ['y', null]]), null], null, []]);
       const updated = table(newType, [[new Map([['z', { count: 2, score: 3, extra: { number: 4 } }]])], null]);
       const upgraded = table(newType, [[new Map([['x', { count: 1, score: null, extra: null }], ['y', null]]), null], null, []]);
@@ -185,8 +182,8 @@ for (const minor of [2, 3]) {
 test('reads a new tensor field alongside older Map fragments', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-map-tensor-evolution-'));
   try {
-    const count = new Field('count', new Int32(), true);
-    const tensor = new Field('tensor', new FixedSizeList(2, new Field('item', new Int32(), true)), true);
+    const count = arrow.field('count', 'int32', true);
+    const tensor = arrow.field('tensor', arrow.fixedSizeList('int32', 2, true), true);
     const old = mapColumn([count], [new Map([['a', { count: 1 }], ['b', null]]), null, new Map()]);
     const updated = mapColumn([count, tensor], [new Map([['c', { count: 2, tensor: [3, null] }]]), null]);
     const upgraded = mapColumn([count, tensor], [new Map([['a', { count: 1, tensor: null }], ['b', null]]), null, new Map()]);
@@ -199,9 +196,9 @@ test('reads a new tensor field alongside older Map fragments', async () => {
 test('rejects a missing required Map value field', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-map-required-evolution-'));
   try {
-    const count = new Field('count', new Int32(), true);
+    const count = arrow.field('count', 'int32', true);
     const old = mapColumn([count], [new Map([['a', { count: 1 }]])]);
-    const updated = mapColumn([count, new Field('required', new Int32(), false)], [
+    const updated = mapColumn([count, arrow.field('required', 'int32', false)], [
       new Map([['b', { count: 2, required: 3 }]]),
     ]);
     const view = await evolvedView(directory, old.table, updated.table, { fileVersion: { major: 2, minor: 2 } });
@@ -215,9 +212,9 @@ test('rejects a missing required Map value field', async () => {
 test('rejects incompatible Map value field types and incomplete physical mappings', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-map-schema-mismatch-'));
   try {
-    const count = new Field('count', new Int32(), true);
+    const count = arrow.field('count', 'int32', true);
     const old = mapColumn([count], [new Map([['a', { count: 1 }]])]);
-    const changed = mapColumn([new Field('count', new Utf8(), true)], [new Map([['b', { count: 'two' }]])]);
+    const changed = mapColumn([arrow.field('count', 'utf8', true)], [new Map([['b', { count: 'two' }]])]);
     const view = await evolvedView(directory, old.table, changed.table, { fileVersion: { major: 2, minor: 2 } });
     const rejectsBoth = async (dataset) => {
       await assert.rejects(async () => {
@@ -242,13 +239,13 @@ test('rejects incompatible Map value field types and incomplete physical mapping
 test('rejects a required Map value addition inside a List', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-list-map-required-'));
   try {
-    const count = new Field('count', new Int32(), true);
-    const list = (fields) => new List(new Field('item', mapType(new Struct(fields)), true));
-    const table = (type, values) => new Table(new Schema([new Field('root', type, true)]), {
-      root: vectorFromArray(values, type),
-    });
+    const count = arrow.field('count', 'int32', true);
+    const list = (fields) => ({ kind: 'list', child: arrow.field('item', mapType(arrow.struct(fields)), true) });
+    const table = (type, values) => arrow.tableFromArrays({
+      root: arrow.vectorFromArray(values, type),
+    }, arrow.schema([arrow.field('root', type, true)]));
     const old = table(list([count]), [[new Map([['a', { count: 1 }]])]]);
-    const updated = table(list([count, new Field('required', new Int32(), false)]), [
+    const updated = table(list([count, arrow.field('required', 'int32', false)]), [
       [new Map([['b', { count: 2, required: 3 }]])],
     ]);
     const view = await evolvedView(directory, old, updated, { fileVersion: { major: 2, minor: 2 } });

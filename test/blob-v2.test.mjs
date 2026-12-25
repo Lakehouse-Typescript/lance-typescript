@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { Field, Int32, LargeBinary, LargeList, List, Map_, Schema, Struct, Table, Uint64, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { addLanceColumns, appendLanceDataset, compactLanceDataset, createLanceBranch, createLanceDataset, deleteLanceRows, LanceDataset, replaceLanceColumns, updateLanceDatasetMetadata, updateLanceRows } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { concatBytes, encodeProtoBytes, encodeProtoUint } from '../dist/protobuf/writer.js';
@@ -16,20 +16,20 @@ const bytes = (...values) => Uint8Array.of(...values);
 const blob = (data = null, uri = null, position = null, size = null) => ({ data, uri, position, size });
 
 function blobField(complete = true) {
-  const children = [new Field('data', new LargeBinary(), true), new Field('uri', new Utf8(), true)];
-  if (complete) children.push(new Field('position', new Uint64(), true), new Field('size', new Uint64(), true));
-  return new Field('image', new Struct(children), true, new Map([
+  const children = [arrow.field('data', 'largeBinary', true), arrow.field('uri', 'utf8', true)];
+  if (complete) children.push(arrow.field('position', 'uint64', true), arrow.field('size', 'uint64', true));
+  return arrow.field('image', arrow.struct(children), true, Object.fromEntries(new Map([
     ['ARROW:extension:name', 'lance.blob.v2'],
     ['lance-encoding:blob-inline-size-threshold', '2'],
     ['lance-encoding:blob-dedicated-size-threshold', '8'],
-  ]));
+  ])));
 }
 
 function table(values, { complete = true, managed = false } = {}) {
   const field = blobField(complete);
-  const schema = new Schema([field], managed ? new Map([['lance.blob.managed', 'true']]) : undefined);
+  const schema = arrow.schema([field], managed ? { 'lance.blob.managed': 'true' } : {});
   const normalized = complete ? values : values.map((value) => value === null ? null : { data: value.data, uri: value.uri });
-  return new Table(schema, { image: vectorFromArray(normalized, field.type) });
+  return arrow.tableFromArrays({ image: arrow.vectorFromArray(normalized, field.type) }, schema);
 }
 
 async function collect(iterable) {
@@ -40,7 +40,6 @@ async function collect(iterable) {
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') return Array.from(value, plain);
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, plain(item)]));
 }
@@ -81,10 +80,10 @@ test('rejects covered Blob overlays and reads empty overlay coverage', async () 
 
 test('reads nullable Blobs across old and backfilled fragments', async () => {
   await withStorage(async (storage) => {
-    const ids = (values) => tableFromArrays({ id: vectorFromArray(values, new Int32()) });
+    const ids = (values) => arrow.tableFromArrays({ id: arrow.vectorFromArray(values, 'int32') });
     await createLanceDataset(storage, ids([1, 2, 3]));
     await appendLanceDataset(storage, ids([4, 5]));
-    const added = await addLanceColumns(storage, new Schema([blobField()]));
+    const added = await addLanceColumns(storage, arrow.schema([blobField()]));
     const fieldId = added.schema.find((field) => field.name === 'image').id;
     assert.deepEqual(await collect(added.scanBlobColumn(fieldId)), [null, null, null, null, null]);
     const replaced = await replaceLanceColumns(storage, [{ fragmentId: 1n, rows: table([blob(bytes(1, 2)), null]) }]);
@@ -98,17 +97,17 @@ test('reads nullable Blobs across old and backfilled fragments', async () => {
 
 test('projects nullable Structs containing newly added Blobs', async () => {
   await withStorage(async (storage) => {
-    const ids = (values) => tableFromArrays({ id: vectorFromArray(values, new Int32()) });
+    const ids = (values) => arrow.tableFromArrays({ id: arrow.vectorFromArray(values, 'int32') });
     await createLanceDataset(storage, ids([1, 2]));
     await appendLanceDataset(storage, ids([3, 4, 5]));
-    const profile = new Field('profile', new Struct([blobField()]), true);
-    const group = new Field('group', new Struct([profile]), true);
-    const added = await addLanceColumns(storage, new Schema([group]));
+    const profile = arrow.field('profile', arrow.struct([blobField()]), true);
+    const group = arrow.field('group', arrow.struct([profile]), true);
+    const added = await addLanceColumns(storage, arrow.schema([group]));
     const groupId = added.schema.find((field) => field.name === 'group').id;
     const input = [{ profile: { image: blob(bytes(7)) } }, { profile: null }, null];
-    const replaced = await replaceLanceColumns(storage, [{ fragmentId: 1n, rows: new Table(new Schema([group]), {
-      group: vectorFromArray(input, group.type),
-    }) }]);
+    const replaced = await replaceLanceColumns(storage, [{ fragmentId: 1n, rows: arrow.tableFromArrays({
+      group: arrow.vectorFromArray(input, group.type),
+    }, arrow.schema([group])) }]);
     const scan = async (dataset) => {
       const result = [];
       for await (const batch of dataset.scanBatches([groupId], { batchSize: 2 })) {
@@ -364,7 +363,7 @@ test('validates managed Blob metadata changes before publishing', async () => {
     assert.deepEqual(await collect(disabled.scanBlobColumn(id)), [bytes(1, 2, 3)]);
   });
   await withStorage(async (storage) => {
-    const original = await createLanceDataset(storage, tableFromArrays({ id: vectorFromArray([1], new Int32()) }),
+    const original = await createLanceDataset(storage, arrow.tableFromArrays({ id: arrow.vectorFromArray([1], 'int32') }),
       { fileVersion: { major: 2, minor: 1 } });
     await assert.rejects(() => updateLanceDatasetMetadata(storage, {
       schemaMetadata: { updates: new Map([['lance.blob.managed', 'true']]) },
@@ -403,8 +402,8 @@ for (const minor of [2, 3]) {
     for (const rootNullable of [false, true]) for (const innerNullable of [false, true]) {
       await withStorage(async (storage) => {
         const image = blobField();
-        const inner = new Field('inner', new Struct([image]), innerNullable);
-        const root = new Field('group', new Struct([inner]), rootNullable);
+        const inner = arrow.field('inner', arrow.struct([image]), innerNullable);
+        const root = arrow.field('group', arrow.struct([inner]), rootNullable);
         const values = [
           { inner: { image: blob(bytes(1)) } },
           rootNullable ? null : { inner: { image: null } },
@@ -417,7 +416,7 @@ for (const minor of [2, 3]) {
           { inner: innerNullable ? null : { image: null } },
           { inner: { image: bytes(2, 3, 4) } },
         ];
-        const input = new Table(new Schema([root]), { group: vectorFromArray(values, root.type) });
+        const input = arrow.tableFromArrays({ group: arrow.vectorFromArray(values, root.type) }, arrow.schema([root]));
         const dataset = await createLanceDataset(storage, input, { fileVersion: { major: 2, minor } });
         const innerId = dataset.schema.find((field) => field.name === 'inner').id;
         const imageId = dataset.schema.find((field) => field.name === 'image').id;
@@ -440,21 +439,21 @@ for (const minor of [2, 3]) {
 
   test(`writes and reads nested Blob fields in Lance 2.${minor}`, async () => {
     const image = blobField();
-    const item = new Field('item', image.type, true, image.metadata);
+    const item = arrow.field('item', image.type, true, image.metadata);
     const shapes = [
-      { type: new Struct([image]), values: [{ image: blob(bytes(1)) }, null, { image: blob(bytes(2, 3, 4)) }],
+      { type: arrow.struct([image]), values: [{ image: blob(bytes(1)) }, null, { image: blob(bytes(2, 3, 4)) }],
         expected: [bytes(1), null, bytes(2, 3, 4)], batchExpected: [{ image: bytes(1) }, null, { image: bytes(2, 3, 4) }] },
-      ...[List, LargeList].map((ListType) => ({ type: new ListType(item),
+      ...['list', 'largeList'].map((listKind) => ({ type: ({ kind: listKind, child: item }),
         values: [[blob(bytes(1)), null, blob(bytes(2, 3, 4))], null, []],
         expected: [[bytes(1), null, bytes(2, 3, 4)], null, []] })),
-      { type: new List(new Field('item', new Struct([image]), true)),
+      { type: ({ kind: 'list', child: arrow.field('item', arrow.struct([image]), true) }),
         values: [[{ image: blob(bytes(1)) }, null, { image: blob(bytes(2, 3, 4)) }], null, []],
         expected: [[{ image: bytes(1) }, null, { image: bytes(2, 3, 4) }], null, []] },
     ];
     for (const { type, values, expected, batchExpected = expected } of shapes) {
       await withStorage(async (storage) => {
-        const root = new Field('group', type, true);
-        const input = new Table(new Schema([root]), { group: vectorFromArray(values, type) });
+        const root = arrow.field('group', type, true);
+        const input = arrow.tableFromArrays({ group: arrow.vectorFromArray(values, type) }, arrow.schema([root]));
         const dataset = await createLanceDataset(storage, input, { fileVersion: { major: 2, minor } });
         const id = dataset.schema.find((field) =>
           new TextDecoder().decode(field.metadata.get('ARROW:extension:name')) === 'lance.blob.v2').id;
@@ -475,9 +474,9 @@ for (const minor of [2, 3]) {
   test(`round-trips interleaved Lists, Structs, and Blobs in Lance 2.${minor}`, async () => {
     await withStorage(async (storage) => {
       const image = blobField();
-      const images = new List(new Field('item', image.type, true, image.metadata));
-      const group = new Struct([new Field('name', new Utf8(), true), new Field('images', images, true)]);
-      const type = new List(new Field('item', group, true));
+      const images = ({ kind: 'list', child: arrow.field('item', image.type, true, image.metadata) });
+      const group = arrow.struct([arrow.field('name', 'utf8', true), arrow.field('images', images, true)]);
+      const type = arrow.list(group, true);
       const values = [
         [{ name: 'a', images: [blob(bytes(1)), null, blob(bytes(2, 3, 4))] }, null,
           { name: 'b', images: null }, { name: 'c', images: [] }],
@@ -488,8 +487,8 @@ for (const minor of [2, 3]) {
           { name: 'b', images: null }, { name: 'c', images: [] }],
         null, [], [{ name: null, images: [bytes(5, 6, 7, 8, 9, 10, 11, 12, 13)] }],
       ];
-      const root = new Field('groups', type, true);
-      const input = new Table(new Schema([root]), { groups: vectorFromArray(values, type) });
+      const root = arrow.field('groups', type, true);
+      const input = arrow.tableFromArrays({ groups: arrow.vectorFromArray(values, type) }, arrow.schema([root]));
       const dataset = await createLanceDataset(storage, input, { fileVersion: { major: 2, minor } });
       const rows = [];
       for await (const batch of dataset.scanBatches([0], { batchSize: 2 })) {
@@ -501,7 +500,7 @@ for (const minor of [2, 3]) {
         [expected[3], expected[0], expected[1], expected[3]].map(plain));
 
       const replacement = [[{ name: 'updated', images: [blob(bytes(20, 21, 22)), null] }]];
-      const replacementTable = new Table(new Schema([root]), { groups: vectorFromArray(replacement, type) });
+      const replacementTable = arrow.tableFromArrays({ groups: arrow.vectorFromArray(replacement, type) }, arrow.schema([root]));
       const updated = await updateLanceRows(storage, [{ fragmentId: 0n, rowOffsets: [0], rows: replacementTable }], {
         fileVersion: { major: 2, minor },
       });
@@ -524,9 +523,9 @@ for (const minor of [2, 3]) {
   test(`reads Blobs in Struct Lists with nullable ancestors in Lance 2.${minor}`, async () => {
     await withStorage(async (storage) => {
       const image = blobField();
-      const images = new List(new Field('item', image.type, true, image.metadata));
-      const inner = new Struct([new Field('images', images, true)]);
-      const type = new Struct([new Field('label', new Utf8(), true), new Field('inner', inner, true)]);
+      const images = ({ kind: 'list', child: arrow.field('item', image.type, true, image.metadata) });
+      const inner = arrow.struct([arrow.field('images', images, true)]);
+      const type = arrow.struct([arrow.field('label', 'utf8', true), arrow.field('inner', inner, true)]);
       const values = [
         { label: 'a', inner: { images: [blob(bytes(1)), null, blob(bytes(2, 3, 4))] } },
         null, { label: 'b', inner: null }, { label: null, inner: { images: null } },
@@ -537,8 +536,8 @@ for (const minor of [2, 3]) {
         null, { label: 'b', inner: null }, { label: null, inner: { images: null } },
         { label: 'c', inner: { images: [] } },
       ].map(plain);
-      const root = new Field('group', type, true);
-      const input = new Table(new Schema([root]), { group: vectorFromArray(values, type) });
+      const root = arrow.field('group', type, true);
+      const input = arrow.tableFromArrays({ group: arrow.vectorFromArray(values, type) }, arrow.schema([root]));
       const dataset = await createLanceDataset(storage, input, { fileVersion: { major: 2, minor } });
       const rows = [];
       for await (const batch of dataset.scanBatches([0], { batchSize: 2 })) rows.push(...Array.from(batch.getChildAt(0), plain));
@@ -553,16 +552,16 @@ for (const minor of [2, 3]) {
   test(`rewrites nested Blobs through nullable Structs and Lists in Lance 2.${minor}`, async () => {
     await withStorage(async (storage) => {
       const image = blobField();
-      const cover = new Field('cover', image.type, true, image.metadata);
-      const profile = new Struct([image, cover]);
-      const gallery = new List(new Field('item', new Struct([image]), true));
-      const group = new Struct([
-        new Field('label', new Utf8(), true),
-        new Field('profile', profile, true),
-        new Field('gallery', gallery, true),
+      const cover = arrow.field('cover', image.type, true, image.metadata);
+      const profile = arrow.struct([image, cover]);
+      const gallery = ({ kind: 'list', child: arrow.field('item', arrow.struct([image]), true) });
+      const group = arrow.struct([
+        arrow.field('label', 'utf8', true),
+        arrow.field('profile', profile, true),
+        arrow.field('gallery', gallery, true),
       ]);
-      const root = new Field('group', group, true);
-      const input = (values) => new Table(new Schema([root]), { group: vectorFromArray(values, group) });
+      const root = arrow.field('group', group, true);
+      const input = (values) => arrow.tableFromArrays({ group: arrow.vectorFromArray(values, group) }, arrow.schema([root]));
       const options = { fileVersion: { major: 2, minor }, blobPackFileSizeThreshold: 7 };
       const first = [
         { label: 'first', profile: { image: blob(bytes(1)), cover: blob(bytes(2, 3, 4)) },
@@ -604,12 +603,12 @@ for (const minor of [2, 3]) {
 for (const minor of [2, 3]) {
   test(`rejects unsupported Blob paths through Maps in Lance 2.${minor}`, async () => {
     const image = blobField();
-    const blobItem = new Field('item', image.type, true, image.metadata);
-    const mapType = (value) => new Map_(new Field('entries', new Struct([
-      new Field('key', new Utf8(), false), value,
-    ]), false));
-    const direct = mapType(new Field('value', image.type, true, image.metadata));
-    const lists = mapType(new Field('value', new List(blobItem), true));
+    const blobItem = arrow.field('item', image.type, true, image.metadata);
+    const mapType = (value) => ({ kind: 'map', child: arrow.field('entries', arrow.struct([
+      arrow.field('key', 'utf8', false), value,
+    ]), false), keysSorted: false });
+    const direct = mapType(arrow.field('value', image.type, true, image.metadata));
+    const lists = mapType(arrow.field('value', ({ kind: 'list', child: blobItem }), true));
     const cases = [
       {
         type: direct, values: [new Map([['a', blob(bytes(1))], ['b', null]]), null, new Map(), new Map([['c', blob(bytes(2, 3, 4))]])],
@@ -620,15 +619,15 @@ for (const minor of [2, 3]) {
         expected: [{ a: [bytes(1), null], b: [] }, null, {}, { c: null }],
       },
       {
-        type: new List(new Field('item', direct, true)),
+        type: arrow.list(direct, true),
         values: [[new Map([['a', blob(bytes(1))], ['b', null]]), null, new Map()], null, [], [new Map([['c', blob(bytes(2, 3, 4))]])]],
         expected: [[{ a: bytes(1), b: null }, null, {}], null, [], [{ c: bytes(2, 3, 4) }]],
       },
     ];
     for (const { type, values } of cases) {
       await withStorage(async (storage) => {
-        const root = new Field('value', type, true);
-        const input = new Table(new Schema([root]), { value: vectorFromArray(values, type) });
+        const root = arrow.field('value', type, true);
+        const input = arrow.tableFromArrays({ value: arrow.vectorFromArray(values, type) }, arrow.schema([root]));
         await assert.rejects(() => createLanceDataset(storage, input, { fileVersion: { major: 2, minor } }),
           { lanceCode: 'UNSUPPORTED_FEATURE' });
       });
@@ -638,16 +637,21 @@ for (const minor of [2, 3]) {
 
 test('rejects nulls in required ancestors and nested Blobs', async () => {
   const image = blobField();
-  const requiredImage = new Field('image', image.type, false, image.metadata);
+  const requiredImage = arrow.field('image', image.type, false, image.metadata);
   const shapes = [
-    { field: new Field('group', new Struct([image]), false), values: [null] },
-    { field: new Field('group', new List(new Field('item', image.type, true, image.metadata)), false), values: [null] },
-    { field: new Field('group', new Struct([requiredImage]), true), values: [{ image: null }] },
-    { field: new Field('group', new List(new Field('item', new Struct([image]), false)), true), values: [[null]] },
+    { field: arrow.field('group', arrow.struct([image]), false), values: [null] },
+    { field: arrow.field('group', ({ kind: 'list', child: arrow.field('item', image.type, true, image.metadata) }), false), values: [null] },
+    { field: arrow.field('group', arrow.struct([requiredImage]), true), values: [{ image: null }] },
+    { field: arrow.field('group', ({ kind: 'list', child: arrow.field('item', arrow.struct([image]), false) }), true), values: [[null]] },
   ];
   for (const { field, values } of shapes) {
     await withStorage(async (storage) => {
-      const input = new Table(new Schema([field]), { group: vectorFromArray(values, field.type) });
+      // Model a foreign batch whose values violate its declared nullability.
+      const type = field.type.kind === 'struct'
+        ? arrow.struct(field.type.fields.map(child => ({ ...child, nullable: true })))
+        : { ...field.type, child: { ...field.type.child, nullable: true } };
+      const input = arrow.tableFromArrays({ group: arrow.vectorFromArray(values, type) });
+      input.schema.fields[0] = field;
       await assert.rejects(() => createLanceDataset(storage, input), { lanceCode: 'INVALID_ARGUMENT' });
     });
   }

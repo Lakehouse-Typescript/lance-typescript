@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, List, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { concatBytes, encodeProtoBytes, encodeProtoUint } from '../dist/protobuf/writer.js';
@@ -11,16 +11,15 @@ import { writeLanceRoaringDeletionVector } from '../dist/table/deletion-vector.j
 import { encodeLanceManifestDataFile, writeLanceManifestFile } from '../dist/table/manifest-writer.js';
 import { formatLanceManifestPath } from '../dist/table/version-path.js';
 
-const type = new Struct([
-  new Field('name', new Utf8(), true),
-  new Field('inner', new Struct([new Field('n', new Int32(), true)]), true),
-  new Field('items', new List(new Field('item', new Int32(), true)), true),
+const type = arrow.struct([
+  arrow.field('name', 'utf8', true),
+  arrow.field('inner', arrow.struct([arrow.field('n', 'int32', true)]), true),
+  arrow.field('items', arrow.list('int32', true), true),
 ]);
-const schema = new Schema([new Field('value', type, true)]);
-const table = (values) => new Table(schema, { value: vectorFromArray(values, type) });
+const schema = arrow.schema([arrow.field('value', type, true)]);
+const table = (values) => arrow.tableFromArrays({ value: arrow.vectorFromArray(values, type) }, schema);
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }

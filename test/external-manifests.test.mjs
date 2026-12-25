@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { appendLanceDataset, createLanceDataset, LanceDataset, LanceError, LanceNamespaceExternalManifestStore } from '../dist/index.js';
 import { resolveExternalManifestPath } from '../dist/table/external-manifest-store.js';
 import { writeLanceManifestFile } from '../dist/table/manifest-writer.js';
@@ -29,7 +29,7 @@ test('publishes and opens versions through a namespace manifest store', async ()
       async getTableTagVersion({ tag }) { return { version: tag === 'first' ? 1n : 2n, branch: 'main' }; },
     };
     const externalManifestStore = new LanceNamespaceExternalManifestStore(namespace, ['analytics', 'events']);
-    const table = (values) => tableFromArrays({ id: vectorFromArray(values, new Int32()) });
+    const table = (values) => tableFromArrays({ id: vectorFromArray(values, 'int32') });
     await createLanceDataset(storage, table([1, 2]), { externalManifestStore });
     const latest = await appendLanceDataset(storage, table([3]), { externalManifestStore });
     assert.equal(await latest.countRows(), 3n);
@@ -59,7 +59,7 @@ test('rejects inconsistent external manifest records and file versions', async (
   const directory = await mkdtemp(join(tmpdir(), 'lance-external-records-'));
   try {
     const storage = new NodeLanceStorage(directory);
-    const data = tableFromArrays({ id: vectorFromArray([1, 2], new Int32()) });
+    const data = tableFromArrays({ id: vectorFromArray([1, 2], 'int32') });
     const base = await createLanceDataset(storage, data);
     const path = formatLanceManifestPath(2n);
     assert.equal(await storage.writeIfAbsent(path, writeLanceManifestFile(base.manifest)), true);

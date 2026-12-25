@@ -3,18 +3,17 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Int32, LargeList, List, Map_, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { addLanceColumns, appendLanceDataset, createLanceDataset, deleteLanceRows, LanceDataset, replaceLanceColumns } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const map = (value) => new Map_(new Field('entries', new Struct([
-  new Field('key', new Utf8(), false), new Field('value', value, true),
-]), false));
-const list = (item, ListType = List) => new ListType(new Field('item', item, true));
+const map = (value) => ({ kind: 'map', child: arrow.field('entries', arrow.struct([
+  arrow.field('key', 'utf8', false), arrow.field('value', value, true),
+]), false), keysSorted: false });
+const list = (item, listKind = 'list') => ({ kind: listKind, child: arrow.field('item', item, true) });
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -25,14 +24,14 @@ for (const minor of [2, 3]) {
   test(`reads added recursive Maps across fragments in Lance 2.${minor}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-added-recursive-map-'));
     const options = { fileVersion: { major: 2, minor } };
-    const ids = (values) => new Table(new Schema([new Field('id', new Int32(), false)]), {
-      id: vectorFromArray(values, new Int32()),
-    });
-    const type = map(map(new Int32()));
-    const schema = new Schema([new Field('value', type, true)]);
+    const ids = (values) => arrow.tableFromArrays({
+      id: arrow.vectorFromArray(values, 'int32'),
+    }, arrow.schema([arrow.field('id', 'int32', false)]));
+    const type = map(map('int32'));
+    const schema = arrow.schema([arrow.field('value', type, true)]);
     const values = [new Map([['a', new Map([['x', 1], ['y', null]])], ['b', null]]), null, new Map()];
-    const vector = vectorFromArray(values, type);
-    const rows = new Table(schema, { value: vector });
+    const vector = arrow.vectorFromArray(values, type);
+    const rows = arrow.tableFromArrays({ value: vector }, schema);
     const expected = Array.from(vector, plain);
     const scan = async (dataset, fieldId) => {
       const result = [];
@@ -62,17 +61,17 @@ for (const minor of [2, 3]) {
   test(`handles fixed-size tensor values in nested Maps in Lance 2.${minor}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-map-tensors-'));
     try {
-      const tensor = new FixedSizeList(2, new Field('item', new Int32(), true));
+      const tensor = arrow.fixedSizeList('int32', 2, true);
       const inner = map(tensor);
       const nested = new Map([['x', [1, null]], ['y', null]]);
-      const wrapped = (type) => new Struct([new Field('entries', type, true)]);
-      const structured = map(new Struct([new Field('tensor', tensor, true)]));
+      const wrapped = (type) => arrow.struct([arrow.field('entries', type, true)]);
+      const structured = map(arrow.struct([arrow.field('tensor', tensor, true)]));
       const structuredEntries = new Map([
         ['a', { tensor: [2, null] }], ['b', null], ['c', { tensor: null }], ['d', { tensor: [4, 5] }],
       ]);
-      const matrix = new FixedSizeList(2, new Field('item', tensor, true));
-      const nestedStruct = new Struct([
-        new Field('inner', new Struct([new Field('matrix', matrix, true)]), true),
+      const matrix = arrow.fixedSizeList(tensor, 2, true);
+      const nestedStruct = arrow.struct([
+        arrow.field('inner', arrow.struct([arrow.field('matrix', matrix, true)]), true),
       ]);
       const nestedEntries = new Map([
         ['a', { inner: { matrix: [[1, null], [2, 3]] } }], ['b', { inner: null }],
@@ -89,8 +88,8 @@ for (const minor of [2, 3]) {
       ];
       for (const [index, [type, values]] of cases.entries()) {
         const storage = new NodeLanceStorage(join(directory, String(index)));
-        const vector = vectorFromArray(values, type);
-        const input = new Table(new Schema([new Field('value', type, true)]), { value: vector });
+        const vector = arrow.vectorFromArray(values, type);
+        const input = arrow.tableFromArrays({ value: vector }, arrow.schema([arrow.field('value', type, true)]));
         const expected = Array.from(vector, plain);
         await createLanceDataset(storage, input, { fileVersion: { major: 2, minor } });
         const dataset = await LanceDataset.open(storage, { enableUnstableFileVersion23: minor === 3 });
@@ -109,16 +108,16 @@ for (const minor of [2, 3]) {
   test(`round-trips Maps inside Map value Lists in Lance 2.${minor}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-recursive-maps-'));
     try {
-      const inner = map(new Int32());
+      const inner = map('int32');
       const cases = [
         [map(inner), [new Map([['a', new Map([['x', 1], ['y', null]])], ['b', null]]), null, new Map()]],
         [map(list(inner)), [new Map([['a', [new Map([['x', 1]]), null, new Map()]], ['b', null], ['c', []]]), null, new Map()]],
-        [map(list(list(inner, LargeList))), [new Map([['a', [[new Map([['x', 2]])], null, []]], ['b', null]]), null, new Map()]],
+        [map(list(list(inner, 'largeList'))), [new Map([['a', [[new Map([['x', 2]])], null, []]], ['b', null]]), null, new Map()]],
       ];
       for (const [index, [type, values]] of cases.entries()) {
         const storage = new NodeLanceStorage(join(directory, String(index)));
-        const vector = vectorFromArray(values, type);
-        const input = new Table(new Schema([new Field('value', type, true)]), { value: vector });
+        const vector = arrow.vectorFromArray(values, type);
+        const input = arrow.tableFromArrays({ value: vector }, arrow.schema([arrow.field('value', type, true)]));
         const expected = Array.from(vector, plain);
         const options = { fileVersion: { major: 2, minor } };
         await createLanceDataset(storage, input, options);
@@ -140,9 +139,9 @@ for (const minor of [2, 3]) {
   test(`round-trips Lists inside nested Map Struct values in Lance 2.${minor}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-map-struct-lists-'));
     try {
-      const value = new Struct([
-        new Field('label', new Utf8(), true),
-        new Field('items', list(new Int32()), true),
+      const value = arrow.struct([
+        arrow.field('label', 'utf8', true),
+        arrow.field('items', list('int32'), true),
       ]);
       const inner = map(value);
       const entries = new Map([
@@ -156,8 +155,8 @@ for (const minor of [2, 3]) {
       ];
       for (const [index, [type, values]] of cases.entries()) {
         const storage = new NodeLanceStorage(join(directory, String(index)));
-        const vector = vectorFromArray(values, type);
-        const input = new Table(new Schema([new Field('value', type, true)]), { value: vector });
+        const vector = arrow.vectorFromArray(values, type);
+        const input = arrow.tableFromArrays({ value: vector }, arrow.schema([arrow.field('value', type, true)]));
         const expected = Array.from(vector, plain);
         const options = { fileVersion: { major: 2, minor } };
         await createLanceDataset(storage, input, options);

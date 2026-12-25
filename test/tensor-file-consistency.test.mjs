@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Field, FixedSizeList, Int32, Schema, Struct, Table, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { test } from 'node:test';
 import { createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
@@ -15,13 +15,12 @@ for (const packed of [false, true]) {
   test(`checks ${packed ? 'packed' : 'direct'} tensor schemas and mappings`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-tensor-consistency-'));
     try {
-      const tensor = new Field('tensor', new FixedSizeList(2, new Field('item', new Int32(), true)), false);
+      const tensor = arrow.field('tensor', arrow.fixedSizeList('int32', 2, true), false);
       const root = packed
-        ? new Field('root', new Struct([tensor, new Field('number', new Int32(), false)]), true,
-          new Map([['lance-encoding:packed', 'true']]))
+        ? arrow.field('root', arrow.struct([tensor, arrow.field('number', 'int32', false)]), true, Object.fromEntries([['lance-encoding:packed', 'true']]))
         : tensor;
       const values = packed ? [{ tensor: [1, null], number: 2 }, null] : [[1, null], [3, 4]];
-      const input = new Table(new Schema([root]), { [root.name]: vectorFromArray(values, root.type) });
+      const input = arrow.tableFromArrays({ [root.name]: arrow.vectorFromArray(values, root.type) }, arrow.schema([root]));
       const dataset = await createLanceDataset(new NodeLanceStorage(directory), input, { fileVersion: { major: 2, minor: 3 } });
       const field = dataset.schema.find((candidate) => candidate.name === 'tensor');
       const fragment = dataset.manifest.fragments[0];

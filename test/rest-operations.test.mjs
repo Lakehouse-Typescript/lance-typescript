@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { inspect } from 'node:util';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, tableFromIPC, tableToIPC, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { LanceRestCatalog } from '../dist/index.js';
 
 const id = ['analytics', 'events'];
-const data = tableFromArrays({ id: vectorFromArray([1, 2], new Int32()) });
+const data = arrow.tableFromArrays({ id: arrow.vectorFromArray([1, 2], 'int32') });
 const version = { version: '9', manifest_path: 'versions/9', manifest_size: '128', e_tag: 'etag' };
 
 test('uses namespace wire fields for credentials, properties and query vectors', async () => {
@@ -16,7 +16,7 @@ test('uses namespace wire fields for credentials, properties and query vectors',
       const url = new URL(input);
       const body = typeof init.body === 'string' ? JSON.parse(init.body) : init.body;
       calls.push({ url, body, headers: init.headers });
-      if (url.pathname.endsWith('/query')) return new Response(tableToIPC(data, 'file'));
+      if (url.pathname.endsWith('/query')) return new Response(arrow.tableToIPC(data, 'file'));
       return new Response(JSON.stringify({ location: 'events.lance', storage_options: { token: 'vended' }, properties: { owner: 'data' } }));
     },
   });
@@ -75,7 +75,7 @@ test('serializes structured queries and returns Arrow results and plans', async 
     bodies.push(body);
     if (route === 'query') {
       assert.equal(init.headers.get('accept'), 'application/vnd.apache.arrow.file');
-      return new Response(tableToIPC(data, 'file'));
+      return new Response(arrow.tableToIPC(data, 'file'));
     }
     return new Response(route === 'explain_plan' ? 'scan' : 'rows=2');
   });
@@ -173,7 +173,7 @@ test('serializes index, schema, backfill, and merge operations', async () => {
   assert.equal((await client.alterTableDropColumns({ id, columns: ['old'] })).version, 9n);
   assert.deepEqual(await client.alterTableBackfillColumns({ id, column: 'key', readVersion: 8n, concurrency: 2 }), { jobId: 'job' });
   assert.deepEqual(await client.mergeInsertIntoTable({ id, data, on: ['id'], whenMatchedUpdateAll: true }), { numUpdatedRows: 2n, numInsertedRows: 1n, version: 9n });
-  assert.equal(tableFromIPC(calls.at(-1).body).numRows, 2);
+  assert.equal(arrow.tableFromIPC(calls.at(-1).body).numRows, 2);
   assert.equal(calls.at(-1).url.searchParams.get('on'), 'id');
   await assert.rejects(() => client.createTableIndex({ id, column: 'id', indexType: '', numPartitions: 0 }), { lanceCode: 'INVALID_ARGUMENT' });
   await assert.rejects(() => client.alterTableAddColumns({ id, newColumns: [{ name: 'x' }] }), { lanceCode: 'INVALID_ARGUMENT' });
@@ -339,7 +339,7 @@ test('manages REST namespaces, table registrations, and version listings', async
     { location: 'events.lance', version: 9n, properties: { owner: 'data' }, storageOptions: { region: 'local' }, transactionId: 'tx' });
   assert.deepEqual(JSON.parse(calls.at(-1).url.searchParams.get('properties')), { owner: 'data' });
   await assert.rejects(() => client.createTable({ id, data, location: 'events.lance' }), { lanceCode: 'UNSUPPORTED_FEATURE' });
-  assert.equal(tableFromIPC(calls.at(-1).body).numRows, 2);
+  assert.equal(arrow.tableFromIPC(calls.at(-1).body).numRows, 2);
   assert.deepEqual(await client.insertIntoTable({ id, data, branch: 'feature' }), { numInsertedRows: 2, version: 10n });
   assert.equal(calls.at(-1).url.searchParams.get('branch'), 'feature');
   assert.deepEqual(await client.deleteFromTable({ id, predicate: 'id = 1', branch: 'feature' }), { version: 11n, transactionId: 'tx' });

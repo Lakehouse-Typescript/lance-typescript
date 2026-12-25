@@ -3,18 +3,18 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { appendLanceDataset, createLanceDataset, createLanceFtsIndex, deleteLanceRows } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
 function table(ids, texts) {
   return tableFromArrays({
-    id: vectorFromArray(ids, new Int32()),
-    text: vectorFromArray(texts, new Utf8()),
+    id: vectorFromArray(ids, 'int32'),
+    text: vectorFromArray(texts, 'utf8'),
   });
 }
 
-const rows = (batch) => Array.from(batch, (row) => row.toJSON());
+const rows = (batch) => Array.from(batch);
 
 async function checkPages(dataset, query, pageSize) {
   const options = { fieldIds: [0] };

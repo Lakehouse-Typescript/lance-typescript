@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Float32, Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, createLanceIvfPqIndex } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -14,9 +14,9 @@ test('refines quantized candidates with the original vectors', async () => {
       Math.fround(Math.sin(i * 0.7)), Math.fround(Math.cos(i * 0.4)),
       Math.fround(Math.sin(i * 0.3)), Math.fround(Math.cos(i * 0.9)),
     ]);
-    const table = tableFromArrays({
-      id: vectorFromArray(vectors.map((_, i) => i), new Int32()),
-      embedding: vectorFromArray(vectors, new FixedSizeList(4, new Field('item', new Float32(), true))),
+    const table = arrow.tableFromArrays({
+      id: arrow.vectorFromArray(vectors.map((_, i) => i), 'int32'),
+      embedding: arrow.vectorFromArray(vectors, arrow.fixedSizeList('float32', 4, true)),
     });
     const storage = new NodeLanceStorage(directory);
     const initial = await createLanceDataset(storage, table);

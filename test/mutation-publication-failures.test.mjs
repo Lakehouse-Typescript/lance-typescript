@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, Schema, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   addLanceColumns, appendLanceDataset, compactLanceDataset, createLanceDataset, deleteLanceRows,
   LanceDataset, migrateLanceStableRowIds, projectLanceSchema, replaceLanceColumns,
@@ -11,8 +11,8 @@ import {
 } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const table = (values, name = 'id') => tableFromArrays({ [name]: vectorFromArray(values, new Int32()) });
-const rankSchema = new Schema([new Field('rank', new Int32(), true)]);
+const table = (values, name = 'id') => arrow.tableFromArrays({ [name]: arrow.vectorFromArray(values, 'int32') });
+const rankSchema = arrow.schema([arrow.field('rank', 'int32', true)]);
 
 async function withDataset(run) {
   const directory = await mkdtemp(join(tmpdir(), 'lance-publication-'));

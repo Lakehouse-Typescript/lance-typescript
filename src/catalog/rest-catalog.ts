@@ -1,4 +1,4 @@
-import { tableFromIPC, tableToIPC, type Table as ArrowTable } from 'apache-arrow';
+import { tableFromIPC, tableToIPC, type Table as ArrowTable } from 'arrow-typescript';
 import { LanceError, type LanceErrorCode } from '../errors.js';
 import type {
   LanceDirectoryCatalogDeclareTableRequest,

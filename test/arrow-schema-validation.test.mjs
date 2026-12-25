@@ -1,44 +1,44 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Int32, IntervalDayTime, List, Map_, Null, Schema, Struct, Table, Utf8 } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset } from '../dist/index.js';
 
-const field = (name, type, nullable = true, metadata) => new Field(name, type, nullable, metadata);
-const list = (type) => new List(field('item', type));
-const entries = (children, nullable = false) => field('entries', new Struct(children), nullable);
-const key = (type = new Utf8(), nullable = false) => field('key', type, nullable);
+const field = (name, type, nullable = true, metadata) => ({ name, type, nullable, metadata: Object.fromEntries(metadata ?? []) });
+const list = (type) => ({ kind: 'list', child: field('item', type) });
+const entries = (children, nullable = false) => field('entries', arrow.struct(children), nullable);
+const key = (type = 'utf8', nullable = false) => field('key', type, nullable);
 const value = (type) => field('value', type);
-const map = (children, nullable = false, sorted = false) => new Map_(entries(children, nullable), sorted);
-const tensor = (type) => new FixedSizeList(2, field('item', type));
+const map = (children, nullable = false, sorted = false) => ({ kind: 'map', child: entries(children, nullable), keysSorted: sorted });
+const tensor = (type) => ({ kind: 'fixedSizeList', size: 2, child: field('item', type) });
 const json = (name) => new Map([['ARROW:extension:name', name]]);
 
 test('validates Arrow schemas before accessing storage', async () => {
-  const sorted = map([key(), value(new Int32())], false, true);
+  const sorted = map([key(), value('int32')], false, true);
   const cases = [
-    [new Struct([]), 'UNSUPPORTED_FEATURE', /Empty Arrow Struct/],
-    [new Struct([field('empty', new Struct([]))]), 'UNSUPPORTED_FEATURE', /Empty Arrow Struct/],
-    [tensor(new Utf8()), 'UNSUPPORTED_FEATURE', /FixedSizeList creation requires/],
-    [list(tensor(new Utf8())), 'UNSUPPORTED_FEATURE', /FixedSizeList creation requires/],
-    [new IntervalDayTime(), 'UNSUPPORTED_FEATURE', /does not support Interval/],
+    [arrow.struct([]), 'UNSUPPORTED_FEATURE', /Empty Arrow Struct/],
+    [arrow.struct([field('empty', arrow.struct([]))]), 'UNSUPPORTED_FEATURE', /Empty Arrow Struct/],
+    [tensor('utf8'), 'UNSUPPORTED_FEATURE', /FixedSizeList creation requires/],
+    [list(tensor('utf8')), 'UNSUPPORTED_FEATURE', /FixedSizeList creation requires/],
+    [({ kind: 'interval' }), 'UNSUPPORTED_FEATURE', /does not support interval/i],
     [sorted, 'UNSUPPORTED_FEATURE', /unordered keys/],
-    [new Struct([field('map', sorted)]), 'UNSUPPORTED_FEATURE', /unordered keys/],
+    [arrow.struct([field('map', sorted)]), 'UNSUPPORTED_FEATURE', /unordered keys/],
     [list(sorted), 'UNSUPPORTED_FEATURE', /unordered keys/],
-    [map([key(), value(new Int32())], true), 'INVALID_ARGUMENT', /non-nullable key\/value Struct/],
-    [map([key(new Utf8(), true), value(new Int32())]), 'INVALID_ARGUMENT', /non-nullable key\/value Struct/],
+    [map([key(), value('int32')], true), 'INVALID_ARGUMENT', /non-nullable key\/value Struct/],
+    [map([key('utf8', true), value('int32')]), 'INVALID_ARGUMENT', /non-nullable key\/value Struct/],
     [map([key()]), 'INVALID_ARGUMENT', /key\/value Struct/],
-    ...[new Null(), new Struct([field('x', new Int32())]), list(new Int32()), tensor(new Int32())].map((type) =>
-      [map([key(type), value(new Int32())]), 'UNSUPPORTED_FEATURE', /keys currently require primitive scalar/]),
-    [map([key(), value(new Struct([]))]), 'UNSUPPORTED_FEATURE', /Map Struct values require/],
-    [map([key(), value(list(new Struct([])))]), 'UNSUPPORTED_FEATURE', /Map List Struct values require/],
-    [map([key(), value(list(new Struct([field('nested', new Struct([]))])))]), 'UNSUPPORTED_FEATURE', /Map List Struct values require/],
-    [map([key(), value(list(new Struct([field('tensor', tensor(new Utf8()))])))]), 'UNSUPPORTED_FEATURE', /FixedSizeList creation requires/],
+    ...['null', arrow.struct([field('x', 'int32')]), list('int32'), tensor('int32')].map((type) =>
+      [map([key(type), value('int32')]), 'UNSUPPORTED_FEATURE', /keys currently require primitive scalar/]),
+    [map([key(), value(arrow.struct([]))]), 'UNSUPPORTED_FEATURE', /Map Struct values require/],
+    [map([key(), value(list(arrow.struct([])))]), 'UNSUPPORTED_FEATURE', /Map List Struct values require/],
+    [map([key(), value(list(arrow.struct([field('nested', arrow.struct([]))])))]), 'UNSUPPORTED_FEATURE', /Map List Struct values require/],
+    [map([key(), value(list(arrow.struct([field('tensor', tensor('utf8'))])))]), 'UNSUPPORTED_FEATURE', /FixedSizeList creation requires/],
   ];
   for (const [index, [type, code, message]] of cases.entries()) {
-    const input = new Table(new Schema([field('value', type)]));
+    const input = new arrow.Table({ fields: [field('value', type)], metadata: {} }, []);
     await assert.rejects(() => createLanceDataset({}, input), { lanceCode: code, message }, `case ${index}`);
   }
   for (const extension of ['lance.json', 'arrow.json']) {
-    const input = new Table(new Schema([field('value', new Int32(), true, json(extension))]));
+    const input = new arrow.Table(arrow.schema([field('value', 'int32', true, json(extension))]), []);
     await assert.rejects(() => createLanceDataset({}, input), { lanceCode: 'INVALID_ARGUMENT', message: /JSON/ });
   }
 });

@@ -3,21 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import {
-  Field,
-  FixedSizeList,
-  Int32,
-  List,
-  makeData,
-  Map_,
-  RecordBatch,
-  Schema,
-  Struct,
-  Table,
-  Utf8,
-  tableFromArrays,
-  vectorFromArray,
-} from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   appendLanceDataset,
   createLanceBranch,
@@ -35,11 +21,11 @@ test('create, append, reopen, and scan a Lance dataset through the package entry
   const temporaryDirectory = await mkdtemp(join(tmpdir(), 'lance-typescript-'));
   try {
     const storage = new NodeLanceStorage(join(temporaryDirectory, 'table'));
-    const initial = tableFromArrays({ id: [1, 2], label: ['oak', 'elm'] });
+    const initial = arrow.tableFromArrays({ id: [1, 2], label: ['oak', 'elm'] });
     const created = await createLanceDataset(storage, initial);
     assert.equal(await created.countRows(), 2n);
 
-    const appended = await appendLanceDataset(storage, tableFromArrays({ id: [3], label: ['ash'] }));
+    const appended = await appendLanceDataset(storage, arrow.tableFromArrays({ id: [3], label: ['ash'] }));
     assert.equal(await appended.countRows(), 3n);
 
     const reopened = await LanceDataset.open(storage);
@@ -85,21 +71,16 @@ test('create, append, reopen, and scan a Lance dataset through the package entry
 });
 
 test('returns List and FixedSizeList fields in Arrow batches', async () => {
-  const itemsType = new List(new Field('item', new Int32(), true));
-  const pairType = new FixedSizeList(2, new Field('item', new Int32(), true));
-  const itemsField = new Field('items', itemsType, true);
-  const pairField = new Field('pair', pairType, true);
+  const itemsType = arrow.list('int32', true);
+  const pairType = arrow.fixedSizeList('int32', 2, true);
+  const itemsField = arrow.field('items', itemsType, true);
+  const pairField = arrow.field('pair', pairType, true);
   const itemValues = [[1, 2], null, [], [3, null]];
   const pairValues = [[10, 20], null, [30, null], [40, 50]];
-  const items = vectorFromArray(itemValues, itemsType);
-  const pairs = vectorFromArray(pairValues, pairType);
-  const schema = new Schema([itemsField, pairField]);
-  const data = makeData({
-    type: new Struct([itemsField, pairField]),
-    length: items.length,
-    children: [items.data[0], pairs.data[0]],
-  });
-  const table = new Table(new RecordBatch(schema, data));
+  const items = arrow.vectorFromArray(itemValues, itemsType);
+  const pairs = arrow.vectorFromArray(pairValues, pairType);
+  const schema = arrow.schema([itemsField, pairField]);
+  const table = new arrow.Table(schema, [new arrow.RecordBatch(schema, [items, pairs])]);
   const temporaryDirectory = await mkdtemp(join(tmpdir(), 'lance-arrow-list-scan-'));
   try {
     const storage = new NodeLanceStorage(join(temporaryDirectory, 'table'));
@@ -251,20 +232,20 @@ test('reads upstream Lance 2.0, 2.1, and 2.2 file fixtures', async () => {
 });
 
 test('round-trips Lists inside Struct values in nested Maps', async () => {
-  const valueType = new Struct([
-    new Field('tags', new List(new Field('item', new Int32(), true)), true),
+  const valueType = arrow.struct([
+    arrow.field('tags', arrow.list('int32', true), true),
   ]);
-  const innerEntries = new Struct([
-    new Field('key', new Utf8(), false),
-    new Field('value', valueType, true),
+  const innerEntries = arrow.struct([
+    arrow.field('key', 'utf8', false),
+    arrow.field('value', valueType, true),
   ]);
-  const innerMap = new Map_(new Field('entries', innerEntries, false));
-  const outerEntries = new Struct([
-    new Field('key', new Utf8(), false),
-    new Field('value', innerMap, true),
+  const innerMap = ({ kind: 'map', child: arrow.field('entries', innerEntries, false), keysSorted: false });
+  const outerEntries = arrow.struct([
+    arrow.field('key', 'utf8', false),
+    arrow.field('value', innerMap, true),
   ]);
-  const outerMap = new Map_(new Field('entries', outerEntries, false));
-  const attrs = new Field('attrs', outerMap, true);
+  const outerMap = ({ kind: 'map', child: arrow.field('entries', outerEntries, false), keysSorted: false });
+  const attrs = arrow.field('attrs', outerMap, true);
   const values = [
     new Map([
       ['north', new Map([
@@ -281,14 +262,9 @@ test('round-trips Lists inside Struct values in nested Maps', async () => {
       ])],
     ]),
   ];
-  const vector = vectorFromArray(values, outerMap);
-  const schema = new Schema([attrs]);
-  const data = makeData({
-    type: new Struct([attrs]),
-    length: vector.length,
-    children: [vector.data[0]],
-  });
-  const table = new Table(new RecordBatch(schema, data));
+  const vector = arrow.vectorFromArray(values, outerMap);
+  const schema = arrow.schema([attrs]);
+  const table = new arrow.Table(schema, [new arrow.RecordBatch(schema, [vector])]);
   const temporaryDirectory = await mkdtemp(join(tmpdir(), 'lance-nested-map-'));
   try {
     const storage = new NodeLanceStorage(join(temporaryDirectory, 'table'));
@@ -320,7 +296,7 @@ test('creates and opens a shallow branch with the source rows', async () => {
   const temporaryDirectory = await mkdtemp(join(tmpdir(), 'lance-branch-'));
   try {
     const storage = new NodeLanceStorage(join(temporaryDirectory, 'table'));
-    await createLanceDataset(storage, tableFromArrays({ id: [1, 2], label: ['oak', 'elm'] }));
+    await createLanceDataset(storage, arrow.tableFromArrays({ id: [1, 2], label: ['oak', 'elm'] }));
 
     const branch = await createLanceBranch(storage, 'feature/search');
     assert.equal(await branch.countRows(), 2n);
@@ -338,7 +314,7 @@ test('clears the branch reference when shallow branch publication fails', async 
   const temporaryDirectory = await mkdtemp(join(tmpdir(), 'lance-branch-failure-'));
   try {
     const storage = new NodeLanceStorage(join(temporaryDirectory, 'table'));
-    await createLanceDataset(storage, tableFromArrays({ id: [1], label: ['oak'] }));
+    await createLanceDataset(storage, arrow.tableFromArrays({ id: [1], label: ['oak'] }));
     const failingStorage = new Proxy(storage, {
       get(target, property) {
         if (property === 'writeIfAbsent') {
@@ -394,25 +370,25 @@ test('clears the branch reference when shallow branch publication fails', async 
 });
 
 test('round-trips Maps inside Lists in Struct values in nested Maps', async () => {
-  const nestedEntries = new Struct([
-    new Field('key', new Utf8(), false),
-    new Field('value', new Int32(), true),
+  const nestedEntries = arrow.struct([
+    arrow.field('key', 'utf8', false),
+    arrow.field('value', 'int32', true),
   ]);
-  const nestedMap = new Map_(new Field('entries', nestedEntries, false));
-  const valueType = new Struct([
-    new Field('items', new List(new Field('item', nestedMap, true)), true),
+  const nestedMap = ({ kind: 'map', child: arrow.field('entries', nestedEntries, false), keysSorted: false });
+  const valueType = arrow.struct([
+    arrow.field('items', arrow.list(nestedMap, true), true),
   ]);
-  const innerEntries = new Struct([
-    new Field('key', new Utf8(), false),
-    new Field('value', valueType, true),
+  const innerEntries = arrow.struct([
+    arrow.field('key', 'utf8', false),
+    arrow.field('value', valueType, true),
   ]);
-  const innerMap = new Map_(new Field('entries', innerEntries, false));
-  const outerEntries = new Struct([
-    new Field('key', new Utf8(), false),
-    new Field('value', innerMap, true),
+  const innerMap = ({ kind: 'map', child: arrow.field('entries', innerEntries, false), keysSorted: false });
+  const outerEntries = arrow.struct([
+    arrow.field('key', 'utf8', false),
+    arrow.field('value', innerMap, true),
   ]);
-  const outerMap = new Map_(new Field('entries', outerEntries, false));
-  const attrs = new Field('attrs', outerMap, true);
+  const outerMap = ({ kind: 'map', child: arrow.field('entries', outerEntries, false), keysSorted: false });
+  const attrs = arrow.field('attrs', outerMap, true);
   const values = [new Map([
     ['north', new Map([
       ['city', { items: [new Map([['oak', 1], ['elm', 2]]), null, new Map()] }],
@@ -420,14 +396,9 @@ test('round-trips Maps inside Lists in Struct values in nested Maps', async () =
       ['coast', { items: null }],
     ])],
   ])];
-  const vector = vectorFromArray(values, outerMap);
-  const schema = new Schema([attrs]);
-  const data = makeData({
-    type: new Struct([attrs]),
-    length: vector.length,
-    children: [vector.data[0]],
-  });
-  const table = new Table(new RecordBatch(schema, data));
+  const vector = arrow.vectorFromArray(values, outerMap);
+  const schema = arrow.schema([attrs]);
+  const table = new arrow.Table(schema, [new arrow.RecordBatch(schema, [vector])]);
   const temporaryDirectory = await mkdtemp(join(tmpdir(), 'lance-nested-map-list-'));
   try {
     for (const minor of [2, 3]) {
@@ -470,7 +441,7 @@ test('fragment batches isolate snapshot data and respect deletions and predicate
   const path = await mkdtemp(join(tmpdir(), 'lance-fragment-'));
   t.after(() => rm(path, {recursive: true, force: true}));
   const storage = new NodeLanceStorage(path);
-  const data = ids => new Table({id: vectorFromArray(ids, new Int32())});
+  const data = ids => arrow.tableFromArrays({id: arrow.vectorFromArray(ids, 'int32')});
   const first = await createLanceDataset(storage, data([1, 2, 3]));
   const appended = await appendLanceDataset(storage, data([4, 5]));
   const [a, b] = appended.manifest.fragments;

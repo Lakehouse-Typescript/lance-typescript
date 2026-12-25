@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { Bool, Int32, Int64, Table, Utf8, tableFromIPC, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   appendLanceDataset,
   createLanceDataset,
@@ -25,18 +25,18 @@ function rootIds(dataset) {
 }
 
 function nestedRow(batch, index) {
-  const row = batch.get(index).toJSON();
+  const row = batch.get(index);
   return {
     id: row.id,
     items: row.items === null ? null : Array.from(row.items),
-    detail: row.detail === null ? null : row.detail.toJSON(),
-    attrs: row.attrs === null ? null : row.attrs.toJSON(),
+    detail: row.detail,
+    attrs: row.attrs === null ? null : Object.fromEntries(row.attrs),
   };
 }
 
 function plainValue(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plainValue(value.toJSON());
+  if (typeof value.toJSON === 'function') return plainValue(value);
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plainValue);
   }
@@ -55,7 +55,7 @@ test('scans scalar columns from upstream Lance 2.0, 2.1, and 2.2 tables', async 
     assert.deepEqual(dataset.schema.map((field) => field.kind), ['leaf', 'leaf', 'leaf', 'leaf']);
     const rows = [];
     for await (const batch of dataset.scanBatches(rootIds(dataset), { batchSize: 2 })) {
-      for (const row of batch) rows.push(row.toJSON());
+      for (const row of batch) rows.push(row);
     }
     assert.deepEqual(rows, [
       { id: 1, name: 'oak', active: true, total: 9007199254740993n },
@@ -95,15 +95,15 @@ test('reads upstream nested Struct, List of Struct, and Map of Struct pages', as
       events: [{ a: 1, b: 'x' }, null],
       detail: { a: 1, nested: { b: 'x', c: 2n } },
       group: { a: 1, items: [1, null] },
-      properties: { x: { a: 1, b: 'x' }, y: null },
+      properties: [['x', { a: 1, b: 'x' }], ['y', null]],
     },
     { events: null, detail: null, group: null, properties: null },
-    { events: [], detail: { a: null, nested: null }, group: { a: null, items: null }, properties: {} },
+    { events: [], detail: { a: null, nested: null }, group: { a: null, items: null }, properties: [] },
     {
       events: [{ a: null, b: 'y' }],
       detail: { a: 2, nested: { b: null, c: 3n } },
       group: { a: 2, items: [] },
-      properties: { z: { a: null, b: 'y' } },
+      properties: [['z', { a: null, b: 'y' }]],
     },
   ];
   for (const version of ['v2.1-complex', 'v2.2-complex']) {
@@ -144,7 +144,7 @@ test('reads nested FixedSizeLists from upstream stable file versions', async () 
 
 test('selects nested Lists inside Structs in Lance 2.0 files', async () => {
   const bytes = await readFile(new URL('./fixtures/upstream-datasets/datasets/v2.0-struct-list.arrow', import.meta.url));
-  const expected = plainRows(tableFromIPC(bytes));
+  const expected = plainRows(arrow.tableFromIPC(bytes));
   const dataset = await LanceDataset.open(new NodeLanceStorage(fixture('v2.0-struct-list')));
   const rows = [];
   for await (const batch of dataset.scanBatches(rootIds(dataset))) rows.push(...plainRows(batch));
@@ -156,7 +156,7 @@ test('selects nested Lists inside Structs in Lance 2.0 files', async () => {
 
 test('selects legacy Lists, nested Lists, and all-valid Struct items by page', async () => {
   const bytes = await readFile(new URL('./fixtures/upstream-datasets/datasets/v2.0-lists.arrow', import.meta.url));
-  const expected = plainRows(tableFromIPC(bytes));
+  const expected = plainRows(arrow.tableFromIPC(bytes));
   const dataset = await LanceDataset.open(new NodeLanceStorage(fixture('v2.0-lists')));
   const indices = [4, 0, 2, 1, 3, 0];
   for (const fieldId of rootIds(dataset)) {
@@ -168,7 +168,7 @@ test('selects legacy Lists, nested Lists, and all-valid Struct items by page', a
 });
 
 test('selects a Lance 2.0 Struct and its List through marker columns', async () => {
-  const reference = tableFromIPC(await readFile(new URL('./fixtures/upstream-datasets/datasets/v2.0-lists.arrow', import.meta.url)));
+  const reference = arrow.tableFromIPC(await readFile(new URL('./fixtures/upstream-datasets/datasets/v2.0-lists.arrow', import.meta.url)));
   const dataset = await LanceDataset.open(new NodeLanceStorage(fixture('v2.0-lists')));
   const group = dataset.schema.find((field) => field.name === 'group' && field.parentId === -1);
   const expected = plainRows(reference).map((row) => row.group);
@@ -185,7 +185,7 @@ test('selects a Lance 2.0 Struct and its List through marker columns', async () 
 
 test('reads RLE-compressed upstream structural levels', async () => {
   const bytes = await readFile(new URL('./fixtures/upstream-datasets/datasets/v2.2-rle.arrow', import.meta.url));
-  const expected = plainRows(tableFromIPC(bytes));
+  const expected = plainRows(arrow.tableFromIPC(bytes));
   const dataset = await LanceDataset.open(new NodeLanceStorage(fixture('v2.2-rle')));
   const rows = [];
   for await (const batch of dataset.scanBatches(rootIds(dataset), { batchSize: 13 })) {
@@ -199,7 +199,7 @@ test('reads RLE-compressed upstream structural levels', async () => {
 
 test('writes nullable Struct values inside Lists and Maps from Arrow IPC', async () => {
   const bytes = await readFile(new URL('./fixtures/upstream-datasets/datasets/v2.2-rle.arrow', import.meta.url));
-  const input = tableFromIPC(bytes);
+  const input = arrow.tableFromIPC(bytes);
   const expected = plainRows(input);
   const directory = await mkdtemp(join(tmpdir(), 'lance-nested-write-'));
   try {
@@ -216,7 +216,7 @@ test('writes nullable Struct values inside Lists and Maps from Arrow IPC', async
 
 test('reads and writes non-nullable Lists masked by nullable Structs', async () => {
   const bytes = await readFile(new URL('./fixtures/upstream-datasets/datasets/v2.2-masked-list.arrow', import.meta.url));
-  const input = tableFromIPC(bytes);
+  const input = arrow.tableFromIPC(bytes);
   const expected = plainRows(input);
   const upstream = await LanceDataset.open(new NodeLanceStorage(fixture('v2.2-masked-list')));
   const directory = await mkdtemp(join(tmpdir(), 'lance-masked-list-'));
@@ -238,7 +238,7 @@ test('reads and writes non-nullable Lists masked by nullable Structs', async () 
 
 test('reads and writes Maps nested in Lists and nullable Structs', async () => {
   const bytes = await readFile(new URL('./fixtures/upstream-datasets/datasets/v2.2-nested-maps.arrow', import.meta.url));
-  const input = tableFromIPC(bytes);
+  const input = arrow.tableFromIPC(bytes);
   const expected = plainRows(input);
   const upstream = await LanceDataset.open(new NodeLanceStorage(fixture('v2.2-nested-maps')));
   const directory = await mkdtemp(join(tmpdir(), 'lance-nested-maps-'));
@@ -259,7 +259,7 @@ test('reads and writes Maps nested in Lists and nullable Structs', async () => {
 
 for (const name of ['v2.2-shapes', 'v2.3-shapes']) {
   test(`reads and selects interleaved nested shapes from ${name}`, async () => {
-    const reference = tableFromIPC(await readFile(new URL(`./fixtures/upstream-datasets/datasets/${name}.arrow`, import.meta.url)));
+    const reference = arrow.tableFromIPC(await readFile(new URL(`./fixtures/upstream-datasets/datasets/${name}.arrow`, import.meta.url)));
     const dataset = await LanceDataset.open(new NodeLanceStorage(fixture(name)), { enableUnstableFileVersion23: name === 'v2.3-shapes' });
     const expected = plainRows(reference);
     const fields = rootIds(dataset);
@@ -279,7 +279,7 @@ for (const name of ['v2.2-shapes', 'v2.3-shapes']) {
 
 for (const name of ['v2.3-empty-lists', 'v2.3-masked-fixed', 'v2.3-masked-struct']) {
   test(`reads upstream ${name} with masked sparse domains`, async () => {
-    const reference = tableFromIPC(await readFile(new URL(`./fixtures/upstream-datasets/datasets/${name}.arrow`, import.meta.url)));
+    const reference = arrow.tableFromIPC(await readFile(new URL(`./fixtures/upstream-datasets/datasets/${name}.arrow`, import.meta.url)));
     const dataset = await LanceDataset.open(new NodeLanceStorage(fixture(name)), { enableUnstableFileVersion23: true });
     const expected = plainRows(reference);
     const fields = rootIds(dataset);
@@ -295,7 +295,7 @@ for (const name of ['v2.3-empty-lists', 'v2.3-masked-fixed', 'v2.3-masked-struct
 for (const name of ['v2.2-masked-fields', 'v2.2-masked-struct', 'v2.2-constant-levels']) {
   test(`reads and writes ${name} structural levels`, async () => {
     const bytes = await readFile(new URL(`./fixtures/upstream-datasets/datasets/${name}.arrow`, import.meta.url));
-    const input = tableFromIPC(bytes);
+    const input = arrow.tableFromIPC(bytes);
     const expected = plainRows(input);
     const upstream = await LanceDataset.open(new NodeLanceStorage(fixture(name)));
     const directory = await mkdtemp(join(tmpdir(), 'lance-levels-'));
@@ -332,11 +332,11 @@ test('appends, deletes, indexes, and queries an upstream table', async () => {
     const path = join(temporaryDirectory, 'table');
     await cp(fixture('v2.2'), path, { recursive: true });
     const storage = new NodeLanceStorage(path);
-    const added = new Table({
-      id: vectorFromArray([4], new Int32()),
-      name: vectorFromArray(['ash'], new Utf8()),
-      active: vectorFromArray([true], new Bool()),
-      total: vectorFromArray([123n], new Int64()),
+    const added = arrow.tableFromArrays({
+      id: arrow.vectorFromArray([4], 'int32'),
+      name: arrow.vectorFromArray(['ash'], 'utf8'),
+      active: arrow.vectorFromArray([true], 'bool'),
+      total: arrow.vectorFromArray([123n], 'int64'),
     });
     const appended = await appendLanceDataset(storage, added);
     assert.equal(await appended.countRows(), 4n);
@@ -349,13 +349,13 @@ test('appends, deletes, indexes, and queries an upstream table', async () => {
     for await (const batch of indexed.scanBatches([id.id], {
       predicate: { fieldId: id.id, operator: 'gte', value: 3 },
     })) {
-      for (const row of batch) rows.push(row.toJSON());
+      for (const row of batch) rows.push(row);
     }
     assert.deepEqual(rows, [{ id: 3 }, { id: 4 }]);
 
     const engine = new LanceQueryEngine().registerTable('items', indexed);
     const result = await engine.query('SELECT id FROM items WHERE id >= 3 ORDER BY id DESC');
-    assert.deepEqual(Array.from(result, (row) => row.toJSON()), [{ id: 4 }, { id: 3 }]);
+    assert.deepEqual(Array.from(result), [{ id: 4 }, { id: 3 }]);
   } finally {
     await rm(temporaryDirectory, { recursive: true, force: true });
   }

@@ -3,32 +3,31 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, List, Map_, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   appendLanceDataset, compactLanceDataset, createLanceDataset, deleteLanceRows,
   LanceDataset, projectLanceSchema, updateLanceRows,
 } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const field = (name, type, nullable = true) => new Field(name, type, nullable);
-const schema = (rankName) => new Schema([
-  field('id', new Int32(), false),
-  field('profile', new Struct([
-    field(rankName, new Int32()),
-    field('items', new List(field('item', new Int32()))),
-    field('labels', new Map_(field('entries', new Struct([
-      field('key', new Utf8(), false), field('value', new Int32()),
-    ]), false))),
+const field = (name, type, nullable = true) => arrow.field(name, type, nullable);
+const schema = (rankName) => arrow.schema([
+  field('id', 'int32', false),
+  field('profile', arrow.struct([
+    field(rankName, 'int32'),
+    field('items', ({ kind: 'list', child: field('item', 'int32') })),
+    field('labels', ({ kind: 'map', child: field('entries', arrow.struct([
+      field('key', 'utf8', false), field('value', 'int32'),
+    ]), false), keysSorted: false })),
   ])),
 ]);
 function table(rankName, rows) {
   const current = schema(rankName);
-  return new Table(current, Object.fromEntries(current.fields.map((item) =>
-    [item.name, vectorFromArray(rows.map((row) => row[item.name]), item.type)])));
+  return arrow.tableFromArrays(Object.fromEntries(current.fields.map((item) =>
+    [item.name, arrow.vectorFromArray(rows.map((row) => row[item.name]), item.type)])), current);
 }
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }

@@ -3,14 +3,13 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, List, Map_, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceDataset, LanceFileReader } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { readProtoFields } from '../dist/protobuf/wire.js';
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -19,25 +18,25 @@ function plain(value) {
 
 test('round-trips nested Lists, Structs, and Maps with mixed empty and null values', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-dense-nested-'));
-  const list = (type) => new List(new Field('item', type, true));
-  const map = (type) => new Map_(new Field('entries', new Struct([
-    new Field('key', new Utf8(), false), new Field('value', type, true),
-  ]), false));
+  const list = (type) => arrow.list(type, true);
+  const map = (type) => ({ kind: 'map', child: arrow.field('entries', arrow.struct([
+    arrow.field('key', 'utf8', false), arrow.field('value', type, true),
+  ]), false), keysSorted: false });
   const cases = [
-    [list(list(new Int32())), (i) => [null, [], [i, null, i + 1], [i + 2]]],
-    [list(new Struct([new Field('text', new Utf8(), true)])), (i) =>
+    [list(list('int32')), (i) => [null, [], [i, null, i + 1], [i + 2]]],
+    [list(arrow.struct([arrow.field('text', 'utf8', true)])), (i) =>
       [{ text: `shared value ${i % 7}` }, { text: i % 2 ? null : 'é' }]],
-    [map(list(new Int32())), (i) => new Map([['a', [i, null]], ['b', i % 2 ? [] : [i + 1]]])],
-    [list(map(new Utf8())), (i) => [new Map(), new Map([['a', `value-${i % 5}`], ['b', null]])]],
+    [map(list('int32')), (i) => new Map([['a', [i, null]], ['b', i % 2 ? [] : [i + 1]]])],
+    [list(map('utf8')), (i) => [new Map(), new Map([['a', `value-${i % 5}`], ['b', null]])]],
   ];
   try {
     for (const [index, [type, make]] of cases.entries()) {
       const values = Array.from({ length: 96 }, (_, i) => i % 11 === 0 ? null : i % 13 === 0
-        ? type instanceof Map_ ? new Map() : []
+        ? type.kind === 'map' ? new Map() : []
         : make(i));
-      const vector = vectorFromArray(values, type);
+      const vector = arrow.vectorFromArray(values, type);
       const expected = Array.from(vector, plain);
-      const input = new Table(new Schema([new Field('value', type, true)]), { value: vector });
+      const input = arrow.tableFromArrays({ value: vector }, arrow.schema([arrow.field('value', type, true)]));
       const storage = new NodeLanceStorage(join(directory, String(index)));
       await createLanceDataset(storage, input, { fileVersion: { major: 2, minor: 3 } });
       const dataset = await LanceDataset.open(storage, { enableUnstableFileVersion23: true });

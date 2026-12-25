@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Field, Float64, Int32, Schema, Table, Uint32, Uint64, tableFromIPC, tableToIPC, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { writeLanceRoaringDeletionVector } from '../dist/table/deletion-vector.js';
 import { prepareLanceZoneWriteSeeds, readLanceZoneWriteSeeds, readLanceZoneWriteSeedNullBitmap } from '../dist/table/zone-write-seeds.js';
 
@@ -10,15 +10,15 @@ const field = (logicalType) => ({
 const hex = (bytes) => Buffer.from(bytes).toString('hex');
 
 function seedReader({ logicalType = 'int32', names, types, values, metadata, numRows = 4n } = {}) {
-  const valueType = logicalType === 'double' ? new Float64() : new Int32();
-  const columnTypes = types ?? [valueType, valueType, new Uint32(), new Uint32(), new Uint32(), new Uint64()];
+  const valueType = logicalType === 'double' ? 'float64' : 'int32';
+  const columnTypes = types ?? [valueType, valueType, 'uint32', 'uint32', 'uint32', 'uint64'];
   const columnNames = names ?? ['min', 'max', 'null_count', 'nan_count', 'negative_nan_count', 'zone_length'];
   const columnValues = values ?? [[1, 3], [2, 4], [0, 0], [0, 0], [0, 0], [2n, 2n]];
-  const fields = columnNames.map((name, index) => new Field(name, columnTypes[index], index < 2));
-  const schema = new Schema(fields, new Map(metadata ?? [['version', '1']]));
+  const fields = columnNames.map((name, index) => arrow.field(name, columnTypes[index], index < 2));
+  const schema = arrow.schema(fields, Object.fromEntries(new Map(metadata ?? [['version', '1']])));
   const columns = Object.fromEntries(fields.map((column, index) =>
-    [column.name, vectorFromArray(columnValues[index], column.type)]));
-  const bytes = tableToIPC(new Table(schema, columns), 'file');
+    [column.name, arrow.vectorFromArray(columnValues[index], column.type)]));
+  const bytes = arrow.tableToIPC(arrow.tableFromArrays(columns, schema), 'file');
   return {
     schema: { fields: [field(logicalType)], metadata: new Map([['lance.seed.value', new TextEncoder().encode('1:2')]]) },
     footer: { numGlobalBuffers: 2 }, numRows,
@@ -31,7 +31,7 @@ test('validates zone seed schemas, bounds, counts, and coverage', async () => {
   assert.equal((await readLanceZoneWriteSeeds(valid, field('int32'), 2)).length, 2);
   const cases = [
     [{ names: ['wrong', 'max', 'null_count', 'nan_count', 'negative_nan_count', 'zone_length'] }, /schema/u],
-    [{ types: [new Int32(), new Int32(), new Uint64(), new Uint32(), new Uint32(), new Uint64()],
+    [{ types: ['int32', 'int32', 'uint64', 'uint32', 'uint32', 'uint64'],
       values: [[1, 3], [2, 4], [0n, 0n], [0, 0], [0, 0], [2n, 2n]] }, /field types/u],
     [{ values: [[1, 3], [2, 4], [3, 0], [0, 0], [0, 0], [2n, 2n]] }, /counts/u],
     [{ values: [[1, 3], [2, 4], [0, 0], [0, 0], [1, 0], [2n, 2n]] }, /counts/u],
@@ -83,10 +83,10 @@ test('reads temporal and decimal bounds across Arrow record batches', async () =
       { fields: [valueField], metadata: new Map() }, [{ fieldId: 0, values }], [],
       new Map([[0, { rowsPerZone: 1, storeNullBitmap: false }]]), 1,
     );
-    const table = tableFromIPC(prepared.globalBuffers[0]);
+    const table = arrow.tableFromIPC(prepared.globalBuffers[0]);
     const batches = [...table.slice(0, 2).batches, ...table.slice(2).batches];
-    const bytes = tableToIPC(new Table(table.schema, batches), 'file');
-    assert.equal(tableFromIPC(bytes).getChildAt(0).data.length, 2);
+    const bytes = arrow.tableToIPC(new arrow.Table(table.schema, batches), 'file');
+    assert.equal(arrow.tableFromIPC(bytes).batches.length, 2);
     const reader = {
       schema: prepared.schema, footer: { numGlobalBuffers: 2 }, numRows: 4n,
       async readGlobalBuffer() { return bytes; },

@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Binary, Bool, Field, Float64, Int32, Int64, Schema, Table, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { appendLanceDataset, createLanceBitmapIndex, createLanceDataset, deleteLanceRows, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { LanceFileReader } from '../dist/file/reader.js';
@@ -12,12 +12,12 @@ import { parseLanceRowAddrTreeMap } from '../dist/table/row-addr-tree-map.js';
 import { readLanceBitmapCandidateIntervals } from '../dist/table/bitmap-query.js';
 
 const types = {
-  id: new Int32(), flag: new Bool(), count: new Int64(), text: new Utf8(), bytes: new Binary(), score: new Float64(),
+  id: 'int32', flag: 'bool', count: 'int64', text: 'utf8', bytes: 'binary', score: 'float64',
 };
 
 function table(columns) {
-  return tableFromArrays(Object.fromEntries(Object.entries(columns).map(([name, values]) =>
-    [name, vectorFromArray(values, types[name])])));
+  return arrow.tableFromArrays(Object.fromEntries(Object.entries(columns).map(([name, values]) =>
+    [name, arrow.vectorFromArray(values, types[name])])));
 }
 
 async function matchingIds(dataset, predicate) {
@@ -82,10 +82,10 @@ test('indexes missing nullable fields and validates required fragment mappings',
   const directory = await mkdtemp(join(tmpdir(), 'lance-bitmap-missing-'));
   try {
     const storage = new NodeLanceStorage(directory);
-    const schema = new Schema([new Field('required', new Int32(), false), new Field('optional', new Int32(), true)]);
-    const dataset = await createLanceDataset(storage, new Table(schema, {
-      required: vectorFromArray([1, 2, 3], new Int32()), optional: vectorFromArray([4, 5, 6], new Int32()),
-    }));
+    const schema = arrow.schema([arrow.field('required', 'int32', false), arrow.field('optional', 'int32', true)]);
+    const dataset = await createLanceDataset(storage, arrow.tableFromArrays({
+      required: arrow.vectorFromArray([1, 2, 3], 'int32'), optional: arrow.vectorFromArray([4, 5, 6], 'int32'),
+    }, schema));
     const [required, optional] = dataset.schema;
     const fragment = dataset.manifest.fragments[0];
     const view = (files) => LanceDataset.createWriterView(dataset, { ...dataset.manifest,

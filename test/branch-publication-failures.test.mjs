@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { completeLanceBranch, createLanceBranch, createLanceDataset, reserveLanceBranch } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { readExact } from '../dist/io/random-access-file.js';
@@ -13,7 +13,7 @@ async function withStorage(run) {
   const directory = await mkdtemp(join(tmpdir(), 'lance-branch-publication-'));
   const storage = new NodeLanceStorage(join(directory, 'table'));
   try {
-    const table = tableFromArrays({ id: vectorFromArray([1, 2], new Int32()) });
+    const table = tableFromArrays({ id: vectorFromArray([1, 2], 'int32') });
     const dataset = await createLanceDataset(storage, table);
     await run(storage, dataset);
   } finally { await rm(directory, { recursive: true, force: true }); }

@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Bool, Float64, Int32, Int64, Uint32, Uint64, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { createLanceDataset, LanceQueryEngine } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -11,16 +11,16 @@ test('projects SQL literals and validates comparisons against field types', asyn
   const directory = await mkdtemp(join(tmpdir(), 'lance-sql-literals-'));
   try {
     const dataset = await createLanceDataset(new NodeLanceStorage(directory), tableFromArrays({
-      id: vectorFromArray([1, 2, 3], new Int32()),
-      unsigned: vectorFromArray([0, 1, 2], new Uint32()),
-      big: vectorFromArray([0n, 1n, 2n], new Int64()),
-      big_unsigned: vectorFromArray([0n, 1n, 2n], new Uint64()),
-      label: vectorFromArray(['A', 'B', null], new Utf8()),
-      flag: vectorFromArray([true, false, null], new Bool()),
-      fraction: vectorFromArray([0.5, 1.25, 2], new Float64()),
+      id: vectorFromArray([1, 2, 3], 'int32'),
+      unsigned: vectorFromArray([0, 1, 2], 'uint32'),
+      big: vectorFromArray([0n, 1n, 2n], 'int64'),
+      big_unsigned: vectorFromArray([0n, 1n, 2n], 'uint64'),
+      label: vectorFromArray(['A', 'B', null], 'utf8'),
+      flag: vectorFromArray([true, false, null], 'bool'),
+      fraction: vectorFromArray([0.5, 1.25, 2], 'float64'),
     }));
     const engine = new LanceQueryEngine().registerTable('samples', dataset);
-    const rows = async (sql) => Array.from(await engine.query(sql), (row) => row.toJSON());
+    const rows = async (sql) => Array.from(await engine.query(sql));
 
     assert.deepEqual(await rows(`SELECT 'it''s fine' AS text, TRUE AS yes, FALSE AS no, NULL AS missing
       FROM samples ORDER BY id LIMIT 1`), [{ text: "it's fine", yes: true, no: false, missing: null }]);

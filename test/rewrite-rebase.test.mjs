@@ -3,14 +3,14 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import {
   appendLanceDataset, compactLanceDataset, createLanceBTreeIndex, createLanceDataset, deleteLanceRows, LanceDataset,
   projectLanceSchema, replaceLanceColumns, updateLanceDatasetMetadata,
 } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const table = (values) => tableFromArrays({ id: vectorFromArray(values, new Int32()) });
+const table = (values) => tableFromArrays({ id: vectorFromArray(values, 'int32') });
 
 async function withStorage(run) {
   const directory = await mkdtemp(join(tmpdir(), 'lance-rewrite-rebase-'));

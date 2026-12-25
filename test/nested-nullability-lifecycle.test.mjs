@@ -3,28 +3,27 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Int32, List, Map_, Null, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { appendLanceDataset, compactLanceDataset, createLanceBTreeIndex, createLanceDataset, deleteLanceRows,
   LanceDataset, replaceLanceColumns } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const field = (name, type, nullable = true) => new Field(name, type, nullable);
-const tensor = new FixedSizeList(2, field('item', new Int32(), false));
-const entries = new Map_(field('entries', new Struct([
-  field('key', new Utf8(), false),
-  field('value', new Struct([field('tensor', tensor), field('nulls', new List(field('item', new Null())))])),
-]), false));
-const profile = field('profile', new Struct([field('entries', entries), field('label', new Utf8(), false)]));
-const schema = new Schema([field('id', new Int32(), false), profile]);
+const field = (name, type, nullable = true) => arrow.field(name, type, nullable);
+const tensor = ({ kind: 'fixedSizeList', size: 2, child: field('item', 'int32', false) });
+const entries = ({ kind: 'map', child: field('entries', arrow.struct([
+  field('key', 'utf8', false),
+  field('value', arrow.struct([field('tensor', tensor), field('nulls', ({ kind: 'list', child: field('item', 'null') }))])),
+]), false), keysSorted: false });
+const profile = field('profile', arrow.struct([field('entries', entries), field('label', 'utf8', false)]));
+const schema = arrow.schema([field('id', 'int32', false), profile]);
 
 function table(rows, fields = schema.fields) {
-  return new Table(new Schema(fields), Object.fromEntries(fields.map((item) =>
-    [item.name, vectorFromArray(rows.map((row) => row[item.name]), item.type)])));
+  return arrow.tableFromArrays(Object.fromEntries(fields.map((item) =>
+    [item.name, arrow.vectorFromArray(rows.map((row) => row[item.name]), item.type)])), arrow.schema(fields));
 }
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }

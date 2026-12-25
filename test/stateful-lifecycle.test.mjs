@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, Schema, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   addLanceColumns, appendLanceDataset, compactLanceDataset, createLanceBTreeIndex,
   createLanceBitmapIndex, createLanceDataset, createLanceZoneMapIndex, deleteLanceRows,
@@ -11,18 +11,18 @@ import {
 } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const field = (name, type, nullable = true) => new Field(name, type, nullable);
-const baseFields = [field('id', new Int32(), false), field('bucket', new Int32()), field('label', new Utf8())];
-const rankField = field('rank', new Int32());
-const table = (rows, fields = baseFields) => new Table(new Schema(fields), Object.fromEntries(fields.map((item) =>
-  [item.name, vectorFromArray(rows.map((row) => row[item.name] ?? null), item.type)])));
+const field = (name, type, nullable = true) => arrow.field(name, type, nullable);
+const baseFields = [field('id', 'int32', false), field('bucket', 'int32'), field('label', 'utf8')];
+const rankField = field('rank', 'int32');
+const table = (rows, fields = baseFields) => arrow.tableFromArrays(Object.fromEntries(fields.map((item) =>
+  [item.name, arrow.vectorFromArray(rows.map((row) => row[item.name] ?? null), item.type)])), arrow.schema(fields));
 const row = (id) => ({ id, bucket: id % 4 === 0 ? null : id % 3, label: id % 5 === 0 ? null : `label-${id}` });
 const byId = (a, b) => a.id - b.id;
 
 async function scan(dataset, ids) {
   const result = [];
   for await (const batch of dataset.scanBatches(ids, { batchSize: 3 })) {
-    result.push(...Array.from(batch, (item) => item.toJSON()));
+    result.push(...Array.from(batch));
   }
   return result;
 }
@@ -49,7 +49,7 @@ async function check(dataset, model, fields) {
   if (rows.length) {
     const indices = [rows.length - 1, 0, Math.floor(rows.length / 2), 0];
     const taken = await dataset.take(indices.map(BigInt), ids);
-    assert.deepEqual(Array.from(taken, (item) => item.toJSON()), indices.map((index) => rows[index]));
+    assert.deepEqual(Array.from(taken), indices.map((index) => rows[index]));
   }
   const bucket = ids[1];
   for (const value of [0, 1, 2, 9, null]) {
@@ -66,7 +66,7 @@ async function check(dataset, model, fields) {
   }
   const engine = new LanceQueryEngine({ batchSize: 2 }).registerTable('items', dataset);
   const selected = await engine.query(`SELECT id FROM items WHERE ${fields[1].name} = 1 ORDER BY id`);
-  assert.deepEqual(Array.from(selected, (item) => item.toJSON().id),
+  assert.deepEqual(Array.from(selected, (item) => item.id),
     [...model.values()].filter((entry) => entry[fields[1].name] === 1).map((entry) => entry.id).sort((a, b) => a - b));
 }
 
@@ -110,12 +110,12 @@ for (const minor of [2, 3]) {
       const selected = current.manifest.fragments.slice(0, 2).map((fragment) => fragment.id);
       current = await compactLanceDataset(storage, { ...readOptions, fragmentIds: selected, targetRowsPerFragment: 3 });
       await check(current, model, fields);
-      current = await addLanceColumns(storage, new Schema([rankField]), readOptions);
+      current = await addLanceColumns(storage, arrow.schema([rankField]), readOptions);
       fields.push(rankField);
       for (const [id, item] of model) model.set(id, { ...item, rank: null });
       await check(current, model, fields);
       current = await projectLanceSchema(storage, { renames: [{ fieldId: 2, name: 'title' }] }, readOptions);
-      fields[2] = field('title', new Utf8());
+      fields[2] = field('title', 'utf8');
       for (const [id, { label, ...item }] of model) model.set(id, { ...item, title: label });
       await check(current, model, fields);
 

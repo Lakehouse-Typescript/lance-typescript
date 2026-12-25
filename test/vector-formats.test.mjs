@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeBinary, FixedSizeList, Float16, Float32, Float64, Int32, Schema, Table, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, createLanceIvfFlatIndex, createLanceIvfPqIndex, createLanceIvfRqIndex } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -29,10 +29,10 @@ test('searches RQ codes at every bit width across block boundaries and metrics',
       const metric = ['l2', 'cosine', 'dot'][(bits - 1) % 3];
       const vectors = Array.from({ length: 20 }, (_, row) => Array.from({ length: dimension }, (_, col) =>
         Math.fround(1 + Math.sin(row * 0.6 + col * 0.3) + row / 30)));
-      const vectorType = new FixedSizeList(dimension, new Field('item', new Float32(), true));
-      const input = new Table(new Schema([new Field('id', new Int32(), false), new Field('vector', vectorType, true)]), {
-        id: vectorFromArray(vectors.map((_, i) => i), new Int32()), vector: vectorFromArray(vectors, vectorType),
-      });
+      const vectorType = arrow.fixedSizeList('float32', dimension, true);
+      const input = arrow.tableFromArrays({
+        id: arrow.vectorFromArray(vectors.map((_, i) => i), 'int32'), vector: arrow.vectorFromArray(vectors, vectorType),
+      }, arrow.schema([arrow.field('id', 'int32', false), arrow.field('vector', vectorType, true)]));
       const initial = await createLanceDataset(storage, input);
       const vector = initial.schema.find((field) => field.name === 'vector').id;
       const id = initial.schema.find((field) => field.name === 'id').id;
@@ -56,9 +56,9 @@ test('searches and trains indexes for half, bfloat16, and double vectors', async
     return Uint8Array.of(high & 255, high >>> 8);
   };
   const cases = [
-    [new Float16(), undefined, (value) => value],
-    [new FixedSizeBinary(2), new Map([['ARROW:extension:name', 'lance.bfloat16']]), bfloat],
-    [new Float64(), undefined, (value) => value],
+    ['float16', undefined, (value) => value],
+    [({ kind: 'fixedSizeBinary', byteWidth: 2 }), new Map([['ARROW:extension:name', 'lance.bfloat16']]), bfloat],
+    ['float64', undefined, (value) => value],
   ];
   for (const [scalar, metadata, encode] of cases) {
     for (const [createIndex, options] of [
@@ -69,11 +69,11 @@ test('searches and trains indexes for half, bfloat16, and double vectors', async
       await withStorage(async (storage) => {
         const vectors = Array.from({ length: 20 }, (_, row) => Array.from({ length: 4 }, (_, col) =>
           (1 + ((row * (col + 3)) % 17)) / 4));
-        const type = new FixedSizeList(4, new Field('item', scalar, true, metadata));
-        const input = new Table(new Schema([new Field('id', new Int32(), false), new Field('vector', type, true)]), {
-          id: vectorFromArray(vectors.map((_, i) => i), new Int32()),
-          vector: vectorFromArray(vectors.map((row) => row.map(encode)), type),
-        });
+        const type = ({ kind: 'fixedSizeList', size: 4, child: arrow.field('item', scalar, true, Object.fromEntries(metadata ?? [])) });
+        const input = arrow.tableFromArrays({
+          id: arrow.vectorFromArray(vectors.map((_, i) => i), 'int32'),
+          vector: arrow.vectorFromArray(vectors.map((row) => row.map(encode)), type),
+        }, arrow.schema([arrow.field('id', 'int32', false), arrow.field('vector', type, true)]));
         const initial = await createLanceDataset(storage, input);
         const vector = initial.schema.find((field) => field.name === 'vector').id;
         const id = initial.schema.find((field) => field.name === 'id').id;

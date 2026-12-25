@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, FixedSizeList, Float32, Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   appendLanceDataset,
   compactLanceDataset,
@@ -29,10 +29,10 @@ const vectors = Array.from({ length: 32 }, (_, index) => [
   Math.fround(2 + Math.cos(index * 0.9)),
 ]);
 
-const vectorType = new FixedSizeList(4, new Field('item', new Float32(), true));
-const table = tableFromArrays({
-  id: vectorFromArray(vectors.map((_, index) => index), new Int32()),
-  embedding: vectorFromArray(vectors, vectorType),
+const vectorType = arrow.fixedSizeList('float32', 4, true);
+const table = arrow.tableFromArrays({
+  id: arrow.vectorFromArray(vectors.map((_, index) => index), 'int32'),
+  embedding: arrow.vectorFromArray(vectors, vectorType),
 });
 
 const hnsw = { maxConnections: 4, constructionEf: 12, maxLevel: 3 };

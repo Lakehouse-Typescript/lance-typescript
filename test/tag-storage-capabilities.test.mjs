@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { tableFromArrays } from 'apache-arrow';
+import { tableFromArrays } from 'arrow-typescript';
 import { appendLanceDataset, createLanceDataset, createLanceTag, deleteLanceTag, readLanceTag, updateLanceTag } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 

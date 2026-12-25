@@ -3,9 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import {
-  Field, FixedSizeList, Float32, Int32, makeData, makeVector, Schema, Table,
-} from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, createLanceIvfFlatIndex, createLanceIvfHnswFlatIndex, createLanceIvfPqIndex } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
@@ -36,17 +34,15 @@ function timed(work) {
 
 const data = Float32Array.from({ length: rows * dimension }, random);
 const query = data.slice(0, dimension);
-const scalar = new Float32();
-const vector = new FixedSizeList(dimension, new Field('item', scalar, false));
+const scalar = 'float32';
+const vector = arrow.fixedSizeList(scalar, dimension, false);
 const ids = Int32Array.from({ length: rows }, (_, index) => index);
-const table = new Table(new Schema([
-  new Field('id', new Int32(), false), new Field('vector', vector, false),
-]), {
-  id: makeVector(makeData({ type: new Int32(), length: rows, data: ids })),
-  vector: makeVector(makeData({
-    type: vector, length: rows, child: makeData({ type: scalar, data }),
-  })),
-});
+const table = arrow.tableFromArrays({
+  id: arrow.vectorFromBuffers('int32', { length: rows, data: ids }),
+  vector: arrow.vectorFromBuffers(vector, { length: rows, children: [arrow.vectorFromBuffers(scalar, { length: data.length, data })] }),
+}, arrow.schema([
+  arrow.field('id', 'int32', false), arrow.field('vector', vector, false),
+]));
 
 function nearestIds(query) {
   const nearest = [];

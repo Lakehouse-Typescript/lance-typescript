@@ -3,17 +3,17 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Field, Int32, List, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, LanceQueryEngine } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
 test('validates SQL references, grouping, and join key types', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-query-binding-'));
   try {
-    const dataset = await createLanceDataset(new NodeLanceStorage(directory), tableFromArrays({
-      id: vectorFromArray([1, 2], new Int32()),
-      name: vectorFromArray(['a', 'b'], new Utf8()),
-      items: vectorFromArray([[1, 2], [3]], new List(new Field('item', new Int32(), true))),
+    const dataset = await createLanceDataset(new NodeLanceStorage(directory), arrow.tableFromArrays({
+      id: arrow.vectorFromArray([1, 2], 'int32'),
+      name: arrow.vectorFromArray(['a', 'b'], 'utf8'),
+      items: arrow.vectorFromArray([[1, 2], [3]], arrow.list('int32', true)),
     }));
     const engine = new LanceQueryEngine().registerTable('docs', dataset).registerTable('events', dataset);
     const cases = [

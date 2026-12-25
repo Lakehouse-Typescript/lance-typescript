@@ -4,9 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  Field, FixedSizeList, Float32, Int32, tableFromArrays, vectorFromArray,
-} from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { createLanceDataset, createLanceIvfPqIndex, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { LanceVectorTopK, readLanceIvfFlatCandidates } from '../dist/table/vector-index-search.js';
@@ -22,10 +20,10 @@ try {
   };
   const vectors = Array.from({ length: 2048 }, () =>
     Array.from({ length: 16 }, () => Math.fround(random())));
-  const type = new FixedSizeList(16, new Field('item', new Float32(), false));
-  const table = tableFromArrays({
-    id: vectorFromArray(vectors.map((_, index) => index), new Int32()),
-    vector: vectorFromArray(vectors, type),
+  const type = arrow.fixedSizeList('float32', 16, false);
+  const table = arrow.tableFromArrays({
+    id: arrow.vectorFromArray(vectors.map((_, index) => index), 'int32'),
+    vector: arrow.vectorFromArray(vectors, type),
   });
   const storage = new NodeLanceStorage(join(directory, 'typescript'));
   const dataset = await createLanceDataset(storage, table);

@@ -3,12 +3,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, Utf8, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { createLanceDataset, LanceQueryEngine } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const integers = (values) => vectorFromArray(values, new Int32());
-const strings = (values) => vectorFromArray(values, new Utf8());
+const integers = (values) => vectorFromArray(values, 'int32');
+const strings = (values) => vectorFromArray(values, 'utf8');
 
 test('evaluates correlated and uncorrelated joins inside EXISTS', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-correlated-joins-'));

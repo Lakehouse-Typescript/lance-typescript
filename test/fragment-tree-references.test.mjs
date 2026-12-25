@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Int32, tableFromArrays, vectorFromArray } from 'apache-arrow';
+import { tableFromArrays, vectorFromArray } from 'arrow-typescript';
 import { createLanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 import { readLanceFragmentTreeFragments } from '../dist/table/fragment-tree-reader.js';
@@ -13,7 +13,7 @@ test('validates fragment-tree child references and routing', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-tree-references-'));
   try {
     const storage = new NodeLanceStorage(join(directory, 'table'));
-    const base = await createLanceDataset(storage, tableFromArrays({ value: vectorFromArray([1, 2], new Int32()) }));
+    const base = await createLanceDataset(storage, tableFromArrays({ value: vectorFromArray([1, 2], 'int32') }));
     const snapshot = writeLanceFragmentTreeSnapshot(base.manifest.fragments, '_bt/leaf/references.lance', { major: 2, minor: 2 });
     for (const object of snapshot.objects) await storage.writeIfAbsent(object.path, object.contents);
     const root = snapshot.tree.root.value;
@@ -58,7 +58,7 @@ test('validates fragment-tree mutations and data-file mappings', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-tree-mappings-'));
   try {
     const storage = new NodeLanceStorage(join(directory, 'table'));
-    const base = await createLanceDataset(storage, tableFromArrays({ value: vectorFromArray([1, 2], new Int32()) }));
+    const base = await createLanceDataset(storage, tableFromArrays({ value: vectorFromArray([1, 2], 'int32') }));
     const fragment = base.manifest.fragments[0];
     const snapshot = writeLanceFragmentTreeSnapshot([fragment], '_bt/leaf/mappings.lance', { major: 2, minor: 2 });
     for (const object of snapshot.objects) await storage.writeIfAbsent(object.path, object.contents);

@@ -4,19 +4,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { Field, Int32, LargeList, List, Map_, Null, Schema, Struct, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { appendLanceDataset, createLanceDataset, LanceDataset } from '../dist/index.js';
 import { NodeLanceStorage } from '../dist/node.js';
 
-const struct = (fields) => new Struct(fields.map(([name, type, nullable = true]) => new Field(name, type, nullable)));
-const list = (type, ListType = List) => new ListType(new Field('item', type, true));
-const map = (type) => new Map_(new Field('entries', struct([
-  ['key', new Utf8(), false], ['value', type],
-]), false));
+const struct = (fields) => arrow.struct(fields.map(([name, type, nullable = true]) => arrow.field(name, type, nullable)));
+const list = (type, listKind = 'list') => ({ kind: listKind, child: arrow.field('item', type, true) });
+const map = (type) => ({ kind: 'map', child: arrow.field('entries', struct([
+  ['key', 'utf8', false], ['value', type],
+]), false), keysSorted: false });
 
 function plain(value) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.toJSON === 'function') return plain(value.toJSON());
   if (Array.isArray(value) || ArrayBuffer.isView(value) || typeof value[Symbol.iterator] === 'function') {
     return Array.from(value, plain);
   }
@@ -27,11 +26,11 @@ for (const minor of [1, 2, 3]) {
   test(`round-trips Null fields beneath nullable Structs in Lance 2.${minor}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lance-null-struct-'));
     try {
-      const type = struct([['nothing', new Null()], ['number', new Int32()]]);
+      const type = struct([['nothing', 'null'], ['number', 'int32']]);
       const values = [
         { nothing: null, number: 1 }, null, { nothing: null, number: null }, { nothing: null, number: 2 },
       ];
-      const input = new Table(new Schema([new Field('value', type, true)]), { value: vectorFromArray(values, type) });
+      const input = arrow.tableFromArrays({ value: arrow.vectorFromArray(values, type) }, arrow.schema([arrow.field('value', type, true)]));
       const dataset = await createLanceDataset(new NodeLanceStorage(directory), input, {
         fileVersion: { major: 2, minor },
       });
@@ -66,36 +65,36 @@ for (const minor of [2, 3]) {
     const directory = await mkdtemp(join(tmpdir(), 'lance-nested-shapes-'));
     try {
       const cases = [
-        ...[List, LargeList].map((ListType) => [
-          struct([['number', new Int32(), false], ['value', struct([
-            ['number', new Int32(), false], ['value', list(new Int32(), ListType)],
+        ...['list', 'largeList'].map((listKind) => [
+          struct([['number', 'int32', false], ['value', struct([
+            ['number', 'int32', false], ['value', list('int32', listKind)],
           ])]]),
           [{ number: 1, value: { number: 2, value: [3, null] } }, null,
             { number: 4, value: null }, { number: 5, value: { number: 6, value: [] } }],
         ]),
         [
-          struct([['number', new Int32(), false], ['value', struct([
-            ['number', new Int32(), false], ['value', map(new Int32())],
+          struct([['number', 'int32', false], ['value', struct([
+            ['number', 'int32', false], ['value', map('int32')],
           ])]]),
           [{ number: 1, value: { number: 2, value: new Map([['a', 3], ['b', null]]) } }, null,
             { number: 4, value: null }, { number: 5, value: { number: 6, value: new Map() } }],
         ],
         [
-          map(struct([['number', new Int32(), false], ['value', map(new Int32())]])),
+          map(struct([['number', 'int32', false], ['value', map('int32')]])),
           [new Map([['a', { number: 1, value: new Map([['x', 2], ['y', null]]) }],
             ['b', { number: 3, value: new Map() }]]), null,
           new Map([['c', null], ['d', { number: 4, value: null }]]), new Map()],
         ],
         [
-          map(map(struct([['number', new Int32(), false], ['value', new Int32()]]))),
+          map(map(struct([['number', 'int32', false], ['value', 'int32']]))),
           [new Map([['a', new Map([['x', { number: 1, value: 2 }], ['y', null]])],
             ['b', new Map([['z', { number: 3, value: null }]])]]), null,
           new Map([['c', null], ['d', new Map()]]), new Map()],
         ],
       ];
       for (const [index, [type, inputValues]] of cases.entries()) {
-        const vector = vectorFromArray(inputValues, type);
-        const input = new Table(new Schema([new Field('value', type, true)]), { value: vector });
+        const vector = arrow.vectorFromArray(inputValues, type);
+        const input = arrow.tableFromArrays({ value: vector }, arrow.schema([arrow.field('value', type, true)]));
         const expected = Array.from(vector, plain);
         const storage = new NodeLanceStorage(join(directory, String(index)));
         const options = { fileVersion: { major: 2, minor } };

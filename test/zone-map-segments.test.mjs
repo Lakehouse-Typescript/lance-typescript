@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Binary, Bool, Field, Float64, Int32, Schema, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { addLanceColumns, appendLanceDataset, createLanceDataset } from '../dist/index.js';
 import { LanceFileReader } from '../dist/file/reader.js';
 import { NodeLanceStorage } from '../dist/node.js';
@@ -16,8 +16,8 @@ const uuid = { text: '00000000-0000-0000-0000-000000000000', bytes: new Uint8Arr
 const zoneSize = 3;
 
 function table(fields, values) {
-  return new Table(new Schema(fields), Object.fromEntries(fields.map((field, index) =>
-    [field.name, vectorFromArray(values[index], field.type)])));
+  return arrow.tableFromArrays(Object.fromEntries(fields.map((field, index) =>
+    [field.name, arrow.vectorFromArray(values[index], field.type)])), arrow.schema(fields));
 }
 
 function compare(left, right) {
@@ -35,8 +35,8 @@ test('builds zone records and null bitmaps across scalar types and missing colum
   const directory = await mkdtemp(join(tmpdir(), 'lance-zone-segments-'));
   try {
     const storage = new NodeLanceStorage(join(directory, 'table'));
-    const fields = [new Int32(), new Bool(), new Utf8(), new Binary(), new Float64()]
-      .map((type, index) => new Field(`value${index}`, type, true));
+    const fields = ['int32', 'bool', 'utf8', 'binary', 'float64']
+      .map((type, index) => arrow.field(`value${index}`, type, true));
     const bytes = (...values) => Uint8Array.of(...values);
     const first = [
       [null, null, 8, 3, null, 5, null, null, 2],
@@ -50,8 +50,8 @@ test('builds zone records and null bitmaps across scalar types and missing colum
       [null, bytes(2), bytes(1), null], [null, -2, 0, 8],
     ];
     await createLanceDataset(storage, table(fields, first));
-    const added = new Field('added', new Int32(), true);
-    await addLanceColumns(storage, new Schema([added]));
+    const added = arrow.field('added', 'int32', true);
+    await addLanceColumns(storage, arrow.schema([added]));
     const dataset = await appendLanceDataset(storage, table([...fields, added], [...second, [1, null, 3, 4]]));
     const fragmentRows = new Map(dataset.manifest.fragments.map((fragment) => [fragment.id, fragment.physicalRows]));
 
