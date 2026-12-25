@@ -12,7 +12,7 @@ if (!['1', '2', '3'].includes(minor)) throw new Error('Expected Lance version 2.
 for (const name of (await readdir(input)).filter((entry) => entry.endsWith('.arrow')).sort()) {
   const table = tableFromIPC(await readFile(join(input, name)));
   const compressed = table.schema.fields.some((field) =>
-    field.metadata.get('lance-encoding:compression') === 'zstd');
+    field.metadata['lance-encoding:compression'] === 'zstd');
   const storage = new NodeLanceStorage(join(output, name.slice(0, -6)));
   const options = {
     fileVersion: { major: 2, minor: Number(minor) },

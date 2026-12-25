@@ -3,6 +3,7 @@
 ## Work with datasets
 
 - Create tables, write records and query stored rows with SQL.
+- Read and write `arrow-typescript` batches with field metadata, nested values and exact timestamps.
 - Organize datasets using the catalog API and build indexes for repeated queries.
 
 ## Search records
