@@ -5,7 +5,7 @@ Node.js 22.15+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
 Read and write Lance data from TypeScript and JavaScript. The package includes
 vector and full-text search, SQL queries, index creation, and catalog APIs.
 
-[Quick start](#quick-start) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/FEATURES.md) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
 
 ## Quick start
 
