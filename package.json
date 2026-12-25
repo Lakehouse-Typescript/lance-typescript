@@ -1,7 +1,15 @@
 {
   "name": "lance-typescript",
   "version": "0.3.1",
-  "description": "Read and write Lance lakehouse data in TypeScript.",
+  "description": "Read, write, and search Lance datasets in TypeScript with vector and full-text queries.",
+  "keywords": [
+    "lance",
+    "columnar",
+    "data-lake",
+    "typescript",
+    "vector-search",
+    "full-text-search"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/lance-typescript.git"

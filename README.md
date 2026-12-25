@@ -1,5 +1,7 @@
 # lance-typescript
 
+Node.js 22.15+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 Read and write Lance data from TypeScript and JavaScript. The package includes
 vector and full-text search, SQL queries, index creation, and catalog APIs.
 
@@ -7,26 +9,37 @@ vector and full-text search, SQL queries, index creation, and catalog APIs.
 
 ## Quick start
 
-Use Node.js 22.15 or newer. Install the package and open a local Lance table:
+Use Node.js 22.15 or newer. Create a temporary Lance table with two scores,
+read them back, and remove the table when finished.
 
 ```sh
-npm install lance-typescript
+npm install lance-typescript apache-arrow
 ```
+
+Save this as `scores.mts` and run `node --experimental-strip-types scores.mts`.
 
 ```ts
-import { LanceDataset } from "lance-typescript";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { tableFromArrays } from "apache-arrow";
+import { createLanceDataset } from "lance-typescript";
 import { NodeLanceStorage } from "lance-typescript/node";
 
-const dataset = await LanceDataset.open(new NodeLanceStorage("./my-table"));
-const score = dataset.schema.find((field) => field.name === "score");
-const rowCount = await dataset.countRows();
-console.log(`Rows: ${rowCount}`);
-
-if (score === undefined) throw new Error("score field is missing");
-for await (const value of dataset.scanPrimitiveColumn(score.id)) {
-  console.log(value);
+const dir = await mkdtemp(join(tmpdir(), "lance-"));
+try {
+  const table = tableFromArrays({ score: new Int32Array([12, 34]) });
+  const dataset = await createLanceDataset(new NodeLanceStorage(dir), table);
+  console.log("Rows:", String(await dataset.countRows()));
+  for await (const score of dataset.scanPrimitiveColumn(0)) {
+    console.log(score);
+  }
+} finally {
+  await rm(dir, { recursive: true, force: true });
 }
 ```
+
+The output is `Rows: 2`, followed by `12` and `34` on separate lines.
 
 See the [quick-start and API guide](docs/guide.md) for storage setup, scans,
 SQL, vector search, full-text indexes, table writes, and catalogs. The
@@ -44,3 +57,6 @@ See the [build and package notes](docs/guide.md#build).
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES).
+
+[lh-pkg]: https://www.npmjs.com/package/lance-typescript
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
