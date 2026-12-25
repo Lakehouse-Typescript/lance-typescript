@@ -45,6 +45,15 @@ See the [quick-start and API guide](docs/guide.md) for storage setup, scans,
 SQL, vector search, full-text indexes, table writes, and catalogs. The
 [documentation index](docs/index.md) groups examples by task.
 
+## Read compressed objects from S3
+
+Install `npm install lance-typescript @aws-sdk/client-s3` for
+`import { S3LanceStorage } from 'lance-typescript/s3'`. For a custom
+`LanceCompressionCodecs` decoder, check `maxOutputLength` before allocating
+and enforce it while expanding the data. The reader also checks the returned
+byte count. An oversized result raises `UNSUPPORTED_FEATURE` and a result
+shorter than its declared length raises `CORRUPT_FILE`.
+
 ## Development
 
 ```sh

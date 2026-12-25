@@ -109,3 +109,20 @@ test('rejects malformed compression metadata and codec results', async () => {
   }
   await assert.rejects(() => decompressLanceBuffer(undefined, 'lz4', lz4), { lanceCode: 'CORRUPT_FILE' });
 });
+
+test('custom codecs receive the output ceiling and oversized results are rejected', async () => {
+  for (const scheme of ['lz4', 'zstd']) {
+    const encoded = new Uint8Array(scheme === 'lz4' ? 5 : 9);
+    encoded[0] = 4;
+    const decode = (length) => decompressLanceBuffer({
+      [scheme]: async (_, expected, maximum) => {
+        assert.equal(expected, 4);
+        assert.equal(maximum, 4);
+        return new Uint8Array(length);
+      },
+    }, scheme, encoded, 4, 4);
+    assert.equal((await decode(4)).byteLength, 4);
+    await assert.rejects(decode(5), { lanceCode: 'UNSUPPORTED_FEATURE' });
+    await assert.rejects(decode(3), { lanceCode: 'CORRUPT_FILE' });
+  }
+});
