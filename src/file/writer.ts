@@ -1,3 +1,4 @@
+import { bufferChecksums, bufferChecksumsField } from './buffer-checksum.js';
 import { LanceError } from '../errors.js';
 import { lanceLogicalTypeUsesDecimal32Or64 } from './decimal.js';
 import type {
@@ -43,6 +44,8 @@ export interface WriteLanceFileInput {
   readonly numRows: bigint;
   readonly columns: readonly LanceColumnWriteInput[];
   readonly globalBuffers?: readonly Uint8Array[];
+  /** Include CRC-32 for every page and column buffer. Enabled for dataset writes. */
+  readonly bufferChecksums?: boolean;
   readonly version?: LanceFileVersion;
 }
 
@@ -147,7 +150,7 @@ function encodeDirect(typeUrl: string, value: Uint8Array): Uint8Array {
   return encodeProtoBytes(2, direct);
 }
 
-function encodePage(page: LancePageWriteInput, buffers: readonly Range[]): Uint8Array {
+function encodePage(page: LancePageWriteInput, buffers: readonly Range[], checksums: boolean): Uint8Array {
   if (buffers.length !== page.buffers.length) {
     throw new LanceError('INTERNAL_ERROR', 'Page buffer range count changed');
   }
@@ -158,6 +161,7 @@ function encodePage(page: LancePageWriteInput, buffers: readonly Range[]): Uint8
   return concatBytes([
     encodePackedUint64(1, offsets),
     encodePackedUint64(2, sizes),
+    checksums ? encodeProtoBytes(bufferChecksumsField, bufferChecksums(page.buffers)) : new Uint8Array(0),
     page.numRows === 0n ? new Uint8Array(0) : encodeProtoUint(3, page.numRows),
     encodeProtoBytes(4, encodeDirect(page.typeUrl, page.encoding)),
     page.priority === 0n ? new Uint8Array(0) : encodeProtoUint(5, page.priority),
@@ -168,6 +172,7 @@ function encodeColumn(
   column: LanceColumnWriteInput,
   columnRanges: readonly Range[],
   pageRanges: readonly (readonly Range[])[],
+  checksums: boolean,
 ): Uint8Array {
   const chunks: Uint8Array[] = [];
   if (column.typeUrl !== undefined && column.encoding !== undefined) {
@@ -181,10 +186,11 @@ function encodeColumn(
     )));
   }
   for (let index = 0; index < column.pages.length; index += 1) {
-    chunks.push(encodeProtoBytes(2, encodePage(column.pages[index]!, pageRanges[index]!)));
+    chunks.push(encodeProtoBytes(2, encodePage(column.pages[index]!, pageRanges[index]!, checksums)));
   }
   chunks.push(encodePackedUint64(3, columnRanges.map((range) => range.offset)));
   chunks.push(encodePackedUint64(4, columnRanges.map((range) => range.length)));
+  if (checksums && column.buffers?.length) chunks.push(encodeProtoBytes(bufferChecksumsField, bufferChecksums(column.buffers)));
   return concatBytes(chunks);
 }
 
@@ -305,6 +311,7 @@ export function* writeLanceFileChunks(input: WriteLanceFileInput): Generator<Uin
       { ...input.columns[index]!, pages: columnPages[index]! },
       columnBufferRanges[index]!,
       pageBufferRanges[index]!,
+      input.bufferChecksums === true,
     );
     metadataRanges.push(yield* append(metadata));
   }

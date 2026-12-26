@@ -4887,8 +4887,9 @@ function writeDatasetDataFile(
 async function writePrimitiveLanceFileIfAbsent(
   storage: LanceWritableStorage,
   path: string,
-  input: WritePrimitiveLanceFileInput,
+  spec: WritePrimitiveLanceFileInput,
 ): Promise<{ readonly created: boolean; readonly fileSizeBytes: bigint }> {
+  const input = { ...spec, bufferChecksums: true };
   if (storage.writeIfAbsentStream !== undefined) {
     let fileSizeBytes = 0n;
     let failure: { readonly error: unknown } | undefined;

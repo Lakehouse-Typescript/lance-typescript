@@ -1,3 +1,4 @@
+import { bufferChecksum } from './buffer-checksum.js';
 import { LanceError } from '../errors.js';
 import { lanceLogicalTypeUsesDecimal32Or64 } from './decimal.js';
 import {
@@ -12,6 +13,7 @@ import {
 } from './descriptor.js';
 import {
   parseLanceColumnMetadata,
+  type LanceByteRange,
   type LanceColumnMetadata,
 } from './column-metadata.js';
 import {
@@ -325,6 +327,17 @@ export class LanceFileReader {
     return decodePrimitiveColumnLevelsPageValues(this, columnIndex, pageIndex, page, logicalType);
   }
 
+  private async readDataBuffer(range: LanceByteRange, label: string): Promise<Uint8Array> {
+    if (range.offset + range.length > this.footer.columnMetadataStart) {
+      throw new LanceError('CORRUPT_FILE', label + ' buffer extends into file metadata');
+    }
+    const bytes = await readExact(this.file, range.offset, safeReadLength(range.length, label + ' buffer'), this.signal);
+    if (range.crc32 !== undefined && bufferChecksum(bytes) !== range.crc32) {
+      throw new LanceError('CORRUPT_FILE', label + ' buffer checksum mismatch at byte ' + range.offset);
+    }
+    return bytes;
+  }
+
   async readPageBuffers(
     columnIndex: number,
     pageIndex: number,
@@ -334,33 +347,12 @@ export class LanceFileReader {
     if (page === undefined) {
       throw new LanceError('INVALID_ARGUMENT', 'Page index is out of range');
     }
-    const buffers = await Promise.all(page.buffers.map((range) => {
-      if (range.offset + range.length > this.footer.columnMetadataStart) {
-        throw new LanceError('CORRUPT_FILE', 'Page buffer extends into file metadata');
-      }
-      return readExact(
-        this.file,
-        range.offset,
-        safeReadLength(range.length, 'Page buffer'),
-        this.signal,
-      );
-    }));
-    return buffers;
+    return Promise.all(page.buffers.map((range) => this.readDataBuffer(range, 'Page')));
   }
 
   async readColumnBuffers(columnIndex: number): Promise<readonly Uint8Array[]> {
     const column = await this.readCachedColumn(columnIndex);
-    return Promise.all(column.buffers.map((range) => {
-      if (range.offset + range.length > this.footer.columnMetadataStart) {
-        throw new LanceError('CORRUPT_FILE', 'Column buffer extends into file metadata');
-      }
-      return readExact(
-        this.file,
-        range.offset,
-        safeReadLength(range.length, 'Column buffer'),
-        this.signal,
-      );
-    }));
+    return Promise.all(column.buffers.map((range) => this.readDataBuffer(range, 'Column')));
   }
 
   streamPrimitiveColumn(

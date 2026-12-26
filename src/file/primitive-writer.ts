@@ -62,6 +62,8 @@ export interface WritePrimitiveLanceFileInput {
   readonly schema: LanceSchemaDescriptor;
   readonly columns: readonly LancePrimitiveColumnInput[];
   readonly globalBuffers?: readonly Uint8Array[];
+  /** Include CRC-32 for every page and column buffer. Enabled for dataset writes. */
+  readonly bufferChecksums?: boolean;
   readonly version?: LanceFileVersion;
   readonly compressionEncoders?: LanceCompressionEncoders;
 }
@@ -17024,6 +17026,7 @@ function preparePrimitiveLanceFileInput(input: WritePrimitiveLanceFileInput): Wr
     schema: input.schema,
     numRows: BigInt(rowCount),
     columns,
+    bufferChecksums: input.bufferChecksums === true,
     ...(input.globalBuffers === undefined ? {} : { globalBuffers: input.globalBuffers }),
     version,
   };

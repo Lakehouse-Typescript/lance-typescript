@@ -81,3 +81,13 @@ Apache-2.0. See [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES
 
 [lh-pkg]: https://www.npmjs.com/package/lance-typescript
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
+
+### Dataset buffer integrity
+
+New dataset data files include an IEEE CRC-32 per encoded page and column
+buffer in optional protobuf field 51001 of the page and column metadata.
+Reads through the buffer APIs check the stored bytes before decoding and
+raise `CORRUPT_FILE` on mismatch. Older files without checksums still read.
+This covers the buffers read by a query. It does not validate unread columns,
+external blobs or index files. Standalone file writers can request the same
+metadata with `bufferChecksums: true`.

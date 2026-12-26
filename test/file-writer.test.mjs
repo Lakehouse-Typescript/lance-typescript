@@ -60,3 +60,19 @@ test('writes aligned buffers and stops when the sink fails', async () => {
   }), (error) => error === failure);
   assert.equal(calls, 2);
 });
+
+test('checks each encoded page and column buffer before returning it', async () => {
+  const spec = { ...input([{ pages: [page], buffers: [Uint8Array.of(4, 5, 6)] }]), bufferChecksums: true };
+  const bytes = writeLanceFile(spec);
+  const reader = await LanceFileReader.open(bytes);
+  const column = await reader.readColumn(0);
+  for (const [range, read] of [
+    [column.buffers[0], () => reader.readColumnBuffers(0)],
+    [column.pages[0].buffers[0], () => reader.readPageBuffers(0, 0)],
+  ]) {
+    await read();
+    bytes[Number(range.offset)] ^= 0x80;
+    await assert.rejects(read, { lanceCode: 'CORRUPT_FILE', message: /checksum mismatch/ });
+    bytes[Number(range.offset)] ^= 0x80;
+  }
+});

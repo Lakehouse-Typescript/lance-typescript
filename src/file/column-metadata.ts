@@ -1,3 +1,4 @@
+import { bufferChecksumsField } from './buffer-checksum.js';
 import { appendValues } from '../append-values.js';
 import { LanceError } from '../errors.js';
 import {
@@ -10,6 +11,7 @@ import {
 } from '../protobuf/wire.js';
 
 export interface LanceByteRange {
+  readonly crc32?: number;
   readonly offset: bigint;
   readonly length: bigint;
 }
@@ -75,7 +77,16 @@ function readRanges(
   if (offsets.length !== sizes.length) {
     throw new LanceError('CORRUPT_FILE', 'Buffer offset and size counts differ');
   }
-  return offsets.map((offset, index) => ({ offset, length: sizes[index]! }));
+  const extensions = fields.filter((field) => field.number === bufferChecksumsField);
+  const bytes = extensions.length ? asBytes(extensions[0]!, 'buffer checksums') : undefined;
+  if (bytes === undefined) return offsets.map((offset, index) => ({ offset, length: sizes[index]! }));
+  if (extensions.length !== 1 || bytes.length !== offsets.length * 4) {
+    throw new LanceError('CORRUPT_FILE', 'Invalid buffer checksum count');
+  }
+  const checksums = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  return offsets.map((offset, index) => ({
+    offset, length: sizes[index]!, crc32: checksums.getUint32(index * 4, true),
+  }));
 }
 
 function parseEncoding(bytes: Uint8Array): LanceEncodingLocation {
