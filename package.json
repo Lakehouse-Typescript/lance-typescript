@@ -1,7 +1,7 @@
 {
   "name": "lance-typescript",
   "version": "0.5.0",
-  "description": "Read, write, and search Lance datasets in TypeScript with vector and full-text queries.",
+  "description": "Read, write, and search Lance datasets in TypeScript and JavaScript with vector search, full-text queries, and SQL.",
   "keywords": [
     "lance",
     "columnar",

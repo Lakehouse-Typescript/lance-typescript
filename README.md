@@ -1,9 +1,8 @@
-# lance-typescript
+# Lance TypeScript — Vector and full-text search
 
-Node.js 22.15+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+Read, write, and search Lance datasets in TypeScript and JavaScript with vector search, full-text queries, and SQL. Create indexes for repeated queries and manage datasets through the catalog APIs.
 
-Read and write Lance data from TypeScript and JavaScript. The package includes
-vector and full-text search, SQL queries, index creation, and catalog APIs.
+Node.js 22.15+ · [`lance-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/FEATURES.md) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
 
