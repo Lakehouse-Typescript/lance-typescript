@@ -32,7 +32,7 @@ test('filters indexed and unindexed search rows before ranking and binds text cu
     const vector = initial.schema.find((field) => field.name === 'vector').id;
     await createLanceIvfFlatIndex(storage, vector, { numPartitions: 2, sampleRate: 2, maxIterations: 4 });
     const indexed = await createLanceFtsIndex(storage, body);
-    indexed.scanFixedSizeListColumn = () => { throw new Error('Unexpected vector scan'); };
+    indexed.scanVectorFragment = () => { throw new Error('Unexpected vector scan'); };
     const indexedResult = await indexed.searchVector(vector, [0, 1], {
       k: 2, nprobes: 2, fieldIds: [id], predicate: { fieldId: id, operator: 'gte', value: 10 },
     });

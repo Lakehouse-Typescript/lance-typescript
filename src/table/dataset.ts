@@ -62,6 +62,8 @@ import {
 } from '../file/compression.js';
 import {
   decodeLegacyListPageRanges,
+  DenseFloatPage,
+  readFixedSizeListPage,
   legacyListPageItemCount,
   validateLegacySimpleStructColumn,
   type LancePrimitiveLevelItem,
@@ -96,6 +98,7 @@ import {
 import { readLanceBTreeCandidateIntervals } from './btree-query.js';
 import { readLanceBitmapCandidateIntervals } from './bitmap-query.js';
 import { readLanceBloomFilterCandidateIntervals } from './bloomfilter-query.js';
+import { readFiniteVector } from './vector-math.js';
 import {
   LanceVectorTopK,
   lanceVectorDistance,
@@ -6430,142 +6433,157 @@ export class LanceDataset {
       options.signal?.throwIfAborted();
       const deletedRows = await this.readDeletionVector(fragment, options.signal);
       const overlayValues = await this.readOverlayValues(fragment, field, options.signal);
-      const dataFile = dataFileForField(fragment, field, this.manifest.fields);
-      if (dataFile === undefined) {
-        for (let row = 0n; row < fragment.physicalRows; row += 1n) {
-          if (!deletedRows.has(row)) {
-            yield overlayValues.has(row) ? overlayValues.get(row)! : null;
-          }
+      let rowOffset = 0n;
+      for await (const page of this.readFixedSizeListPages(field, fragment, options.signal)) {
+        for (let row = 0; row < page.length; row += 1, rowOffset += 1n) {
+          if (deletedRows.has(rowOffset)) continue;
+          if (overlayValues.has(rowOffset)) yield overlayValues.get(rowOffset)!;
+          else yield page instanceof DenseFloatPage ? page.row(row) : page[row]!;
         }
-        continue;
       }
-      if (dataFile.fileMajorVersion === 0) {
-        const file = await this.openDataFile(dataFile);
-        try {
-          const reader = await LanceV1FileReader.open(
-            file,
-            this.manifest.fields,
-            dataFile.fieldIds,
-            options.signal === undefined ? {} : { signal: options.signal },
-          );
-          if (reader.numRows !== fragment.physicalRows) {
-            throw new LanceError('CORRUPT_FILE', 'Data file row count does not match its fragment');
-          }
-          let rowOffset = 0n;
-          for await (const value of reader.streamFixedSizeListColumn(fieldId)) {
-            if (value === null && !field.nullable) {
-              throw new LanceError('CORRUPT_FILE', 'Non-nullable legacy FixedSizeList contains a null row');
-            }
-            if (!deletedRows.has(rowOffset)) {
-              yield overlayValues.has(rowOffset) ? overlayValues.get(rowOffset)! : value;
-            }
-            rowOffset += 1n;
-          }
-          if (rowOffset !== fragment.physicalRows) {
-            throw new LanceError('CORRUPT_FILE', 'Legacy FixedSizeList scan row count does not match its fragment');
-          }
-        } finally {
-          await file.close?.();
-        }
-        continue;
+    }
+  }
+
+  /** Physical rows, before applying deletions and overlays. */
+  private async *readFixedSizeListPages(
+    field: LanceManifest['fields'][number],
+    fragment: LanceManifestFragment,
+    signal?: AbortSignal,
+  ): AsyncIterable<DenseFloatPage | readonly LanceScanValue[]> {
+    const dataFile = dataFileForField(fragment, field, this.manifest.fields);
+    if (dataFile === undefined) {
+      for (let remaining = fragment.physicalRows; remaining > 0n; remaining -= 1024n) {
+        yield new Array<null>(Number(remaining > 1024n ? 1024n : remaining)).fill(null);
       }
-      const columnIndex = fieldColumnIndex(dataFile, field, this.manifest.fields);
-      if (columnIndex === undefined || columnIndex < -1) {
-        throw new LanceError('CORRUPT_FILE', 'FixedSizeList field has an invalid field-to-column mapping');
-      }
-      const packedPath = columnIndex === -1 ? packedStructFieldPath(field, this.manifest.fields) : undefined;
-      if (columnIndex === -1 && packedPath === undefined) {
-        throw new LanceError('CORRUPT_FILE', 'FixedSizeList field has no packed or direct data column');
-      }
+      return;
+    }
+    if (dataFile.fileMajorVersion === 0) {
       const file = await this.openDataFile(dataFile);
       try {
-        const reader = await this.openDataFileReader(file, options.signal);
+        const reader = await LanceV1FileReader.open(
+          file,
+          this.manifest.fields,
+          dataFile.fieldIds,
+          signal === undefined ? {} : { signal },
+        );
         if (reader.numRows !== fragment.physicalRows) {
           throw new LanceError('CORRUPT_FILE', 'Data file row count does not match its fragment');
         }
         let rowOffset = 0n;
-        if (packedPath !== undefined) {
-          const packedRoot = packedPath[0]!;
-          if (dataFile.fileMajorVersion !== 2 || dataFile.fileMinorVersion > 3 ||
-              (dataFile.fileMinorVersion > 0 && dataFile.fileMinorVersion < 2)) {
-            throw new LanceError('UNSUPPORTED_VERSION', 'Packed FixedSizeList children require Lance 2.0 or 2.2 through 2.3');
+        for await (const value of reader.streamFixedSizeListColumn(field.id)) {
+          if (value === null && !field.nullable) {
+            throw new LanceError('CORRUPT_FILE', 'Non-nullable legacy FixedSizeList contains a null row');
           }
-          if (!isPackedStructRootField(packedRoot) ||
-              !isPackedStructChild(packedRoot, this.manifest.fields, dataFile.fileMinorVersion)) {
-            throw new LanceError('UNSUPPORTED_FEATURE', 'Packed Struct does not support this FixedSizeList child');
-          }
-          const rootIndex = dataFile.fieldIds.indexOf(packedRoot.id);
-          const rootColumn = rootIndex < 0 ? undefined : dataFile.columnIndices[rootIndex];
-          const packedFields = packedStructSchemaFields(packedRoot, this.manifest.fields);
-          if (rootColumn === undefined || rootColumn < 0 ||
-              !packedStructMappingsMatch(dataFile, packedFields, rootColumn)) {
-            throw new LanceError('CORRUPT_FILE', 'Packed FixedSizeList field has no encoded Struct root');
-          }
-          const storedFields = new Map(reader.schema.fields.map((candidate) => [candidate.id, candidate]));
-          for (const expected of packedFields) {
-            const stored = storedFields.get(expected.id);
-            if (stored === undefined || stored.kind !== expected.kind ||
-                stored.parentId !== expected.parentId || stored.logicalType !== expected.logicalType ||
-                stored.nullable !== expected.nullable ||
-                !fixedSizeListItemNullabilityMatches(expected, stored)) {
-              throw new LanceError('CORRUPT_FILE', 'Packed Struct schema or field mapping does not match its manifest');
-            }
-          }
-          for await (const packedValue of reader.streamPackedStructColumn(
-            rootColumn,
-            packedStructReaderFields(packedRoot, this.manifest.fields),
-            packedRoot.nullable,
-          )) {
-            if (rowOffset >= fragment.physicalRows) {
-              throw new LanceError('CORRUPT_FILE', 'Packed FixedSizeList scan has more rows than its fragment');
-            }
-            let value: LanceScanValue = packedValue;
-            for (const pathField of packedPath.slice(1)) {
-              if (value === null) break;
-              if (typeof value !== 'object' || Array.isArray(value) || value instanceof Uint8Array) {
-                throw new LanceError('CORRUPT_FILE', 'Packed FixedSizeList path has a non-Struct intermediate value');
-              }
-              const childValue: LanceScanValue | undefined = (value as LanceScanStruct)[pathField.name];
-              if (childValue === undefined) {
-                throw new LanceError('CORRUPT_FILE', `Packed Struct has no value for field ${pathField.name}`);
-              }
-              value = childValue;
-            }
-            if (value === null && !field.nullable &&
-                !hasNullableStructAncestor(field, this.manifest.fields)) {
-              throw new LanceError('CORRUPT_FILE', 'Non-nullable FixedSizeList contains a null row');
-            }
-            if (!deletedRows.has(rowOffset)) {
-              yield overlayValues.has(rowOffset) ? overlayValues.get(rowOffset)! : value;
-            }
-            rowOffset += 1n;
-          }
-        } else {
-          const stored = reader.schema.fields.find((candidate) => candidate.id === fieldId);
-          if (stored === undefined || stored.kind !== field.kind ||
-              stored.parentId !== field.parentId || stored.logicalType !== field.logicalType ||
-              stored.nullable !== field.nullable || !fixedSizeListItemNullabilityMatches(field, stored)) {
-            throw new LanceError('CORRUPT_FILE', 'Data file schema does not match its manifest FixedSizeList field');
-          }
-          for await (const value of reader.streamFixedSizeListColumn(columnIndex, field.logicalType, {
-            outerValidityLayerCount: nullableStructAncestorCount(field, this.manifest.fields),
-          })) {
-            if (value === null && !field.nullable &&
-                !hasNullableStructAncestor(field, this.manifest.fields)) {
-              throw new LanceError('CORRUPT_FILE', 'Non-nullable FixedSizeList contains a null row');
-            }
-            if (!deletedRows.has(rowOffset)) {
-              yield overlayValues.has(rowOffset) ? overlayValues.get(rowOffset)! : value;
-            }
-            rowOffset += 1n;
-          }
+          yield [value];
+          rowOffset += 1n;
         }
         if (rowOffset !== fragment.physicalRows) {
-          throw new LanceError('CORRUPT_FILE', 'FixedSizeList scan row count does not match its fragment');
+          throw new LanceError('CORRUPT_FILE', 'Legacy FixedSizeList scan row count does not match its fragment');
         }
       } finally {
         await file.close?.();
       }
+      return;
+    }
+    const columnIndex = fieldColumnIndex(dataFile, field, this.manifest.fields);
+    if (columnIndex === undefined || columnIndex < -1) {
+      throw new LanceError('CORRUPT_FILE', 'FixedSizeList field has an invalid field-to-column mapping');
+    }
+    const packedPath = columnIndex === -1 ? packedStructFieldPath(field, this.manifest.fields) : undefined;
+    if (columnIndex === -1 && packedPath === undefined) {
+      throw new LanceError('CORRUPT_FILE', 'FixedSizeList field has no packed or direct data column');
+    }
+    const file = await this.openDataFile(dataFile);
+    try {
+      const reader = await this.openDataFileReader(file, signal);
+      if (reader.numRows !== fragment.physicalRows) {
+        throw new LanceError('CORRUPT_FILE', 'Data file row count does not match its fragment');
+      }
+      let rowOffset = 0n;
+      if (packedPath !== undefined) {
+        const packedRoot = packedPath[0]!;
+        if (dataFile.fileMajorVersion !== 2 || dataFile.fileMinorVersion > 3 ||
+            (dataFile.fileMinorVersion > 0 && dataFile.fileMinorVersion < 2)) {
+          throw new LanceError('UNSUPPORTED_VERSION', 'Packed FixedSizeList children require Lance 2.0 or 2.2 through 2.3');
+        }
+        if (!isPackedStructRootField(packedRoot) ||
+            !isPackedStructChild(packedRoot, this.manifest.fields, dataFile.fileMinorVersion)) {
+          throw new LanceError('UNSUPPORTED_FEATURE', 'Packed Struct does not support this FixedSizeList child');
+        }
+        const rootIndex = dataFile.fieldIds.indexOf(packedRoot.id);
+        const rootColumn = rootIndex < 0 ? undefined : dataFile.columnIndices[rootIndex];
+        const packedFields = packedStructSchemaFields(packedRoot, this.manifest.fields);
+        if (rootColumn === undefined || rootColumn < 0 ||
+            !packedStructMappingsMatch(dataFile, packedFields, rootColumn)) {
+          throw new LanceError('CORRUPT_FILE', 'Packed FixedSizeList field has no encoded Struct root');
+        }
+        const storedFields = new Map(reader.schema.fields.map((candidate) => [candidate.id, candidate]));
+        for (const expected of packedFields) {
+          const stored = storedFields.get(expected.id);
+          if (stored === undefined || stored.kind !== expected.kind ||
+              stored.parentId !== expected.parentId || stored.logicalType !== expected.logicalType ||
+              stored.nullable !== expected.nullable ||
+              !fixedSizeListItemNullabilityMatches(expected, stored)) {
+            throw new LanceError('CORRUPT_FILE', 'Packed Struct schema or field mapping does not match its manifest');
+          }
+        }
+        for await (const packedValue of reader.streamPackedStructColumn(
+          rootColumn,
+          packedStructReaderFields(packedRoot, this.manifest.fields),
+          packedRoot.nullable,
+        )) {
+          if (rowOffset >= fragment.physicalRows) {
+            throw new LanceError('CORRUPT_FILE', 'Packed FixedSizeList scan has more rows than its fragment');
+          }
+          let value: LanceScanValue = packedValue;
+          for (const pathField of packedPath.slice(1)) {
+            if (value === null) break;
+            if (typeof value !== 'object' || Array.isArray(value) || value instanceof Uint8Array) {
+              throw new LanceError('CORRUPT_FILE', 'Packed FixedSizeList path has a non-Struct intermediate value');
+            }
+            const childValue: LanceScanValue | undefined = (value as LanceScanStruct)[pathField.name];
+            if (childValue === undefined) {
+              throw new LanceError('CORRUPT_FILE', `Packed Struct has no value for field ${pathField.name}`);
+            }
+            value = childValue;
+          }
+          if (value === null && !field.nullable &&
+              !hasNullableStructAncestor(field, this.manifest.fields)) {
+            throw new LanceError('CORRUPT_FILE', 'Non-nullable FixedSizeList contains a null row');
+          }
+          yield [value];
+          rowOffset += 1n;
+        }
+      } else {
+        const stored = reader.schema.fields.find((candidate) => candidate.id === field.id);
+        if (stored === undefined || stored.kind !== field.kind ||
+            stored.parentId !== field.parentId || stored.logicalType !== field.logicalType ||
+            stored.nullable !== field.nullable || !fixedSizeListItemNullabilityMatches(field, stored)) {
+          throw new LanceError('CORRUPT_FILE', 'Data file schema does not match its manifest FixedSizeList field');
+        }
+        const column = await reader.readColumn(columnIndex);
+        const outerValidityLayerCount = nullableStructAncestorCount(field, this.manifest.fields);
+        for (const [pageIndex, page] of column.pages.entries()) {
+          signal?.throwIfAborted();
+          const values = await readFixedSizeListPage(reader, columnIndex, pageIndex, page, field.logicalType, {
+            outerValidityLayerCount,
+          });
+          if (!(values instanceof DenseFloatPage) && !field.nullable &&
+              !hasNullableStructAncestor(field, this.manifest.fields) && values.includes(null)) {
+            throw new LanceError('CORRUPT_FILE', 'Non-nullable FixedSizeList contains a null row');
+          }
+          rowOffset += BigInt(values.length);
+          if (rowOffset > fragment.physicalRows) {
+            throw new LanceError('CORRUPT_FILE', 'FixedSizeList scan has more rows than its fragment');
+          }
+          yield values;
+        }
+      }
+      if (rowOffset !== fragment.physicalRows) {
+        throw new LanceError('CORRUPT_FILE', 'FixedSizeList scan row count does not match its fragment');
+      }
+    } finally {
+      await file.close?.();
     }
   }
 
@@ -10085,6 +10103,11 @@ export class LanceDataset {
             throw new LanceError('CORRUPT_FILE', 'Visible row selection crossed fragment boundaries');
           }
           const targetOffset = rowIndex - visibleOffset;
+          if (deletedRows.cardinality === 0n) {
+            selected.set(targetOffset, slots);
+            requestIndex += 1;
+            continue;
+          }
           while (physicalOffset < fragment.physicalRows) {
             if (!deletedRows.has(physicalOffset)) {
               if (localVisibleOffset === targetOffset) break;
@@ -10202,18 +10225,13 @@ export class LanceDataset {
                   page,
                   field.logicalType,
                 )
-                : await reader.decodeFixedSizeListPage(
-                  columnIndex,
-                  pageIndex,
-                  page,
-                  field.logicalType,
-                );
+                : await readFixedSizeListPage(reader, columnIndex, pageIndex, page, field.logicalType);
               if (BigInt(values.length) !== logicalRows) {
                 throw new LanceError('CORRUPT_FILE', 'Decoded page row count does not match its metadata');
               }
               for (const [rowOffset, slots] of selectedRows) {
                 const localOffset = Number(rowOffset - pageStart);
-                const value = values[localOffset] as LanceScanValue | undefined;
+                const value = values instanceof DenseFloatPage ? values.row(localOffset) : values[localOffset];
                 if (value === undefined) {
                   throw new LanceError('CORRUPT_FILE', 'Selected row is outside its decoded page');
                 }
@@ -10951,7 +10969,7 @@ export class LanceDataset {
   }
 
   private async scanVectorFragment(
-    fieldId: number,
+    field: LanceManifest['fields'][number],
     vectorType: FixedSizeListType,
     fragment: LanceManifestFragment,
     deletion: LanceDeletionVector,
@@ -10976,24 +10994,29 @@ export class LanceDataset {
     if (fragment.id > 0xffff_ffffn || fragment.physicalRows > 0x1_0000_0000n) {
       throw new LanceError('CORRUPT_FILE', 'Lance row address exceeds its fragment or offset range');
     }
+    signal?.throwIfAborted();
+    const overlay = await this.readOverlayValues(fragment, field, signal);
+    const base = fragment.id << 32n;
     let rowOffset = 0n;
     let visibleOffset = 0n;
-    const scanOptions = signal === undefined ? {} : { signal };
-    for await (const value of this.scanFixedSizeListColumn(fieldId, scanOptions, [fragment])) {
-      while (rowOffset < fragment.physicalRows && deletion.has(rowOffset)) rowOffset += 1n;
-      if (rowOffset >= fragment.physicalRows) {
-        throw new LanceError('CORRUPT_FILE', 'Vector scan returned too many rows');
+    const scratch = new Array<number>(vectorType.dimension);
+    for await (const page of this.readFixedSizeListPages(field, fragment, signal)) {
+      for (let row = 0; row < page.length; row += 1, rowOffset += 1n) {
+        if (deletion.has(rowOffset)) continue;
+        const rowAddress = base | rowOffset;
+        if (filterAddresses === undefined || filterAddresses.has(rowAddress)) {
+          const replacement = overlay.get(rowOffset);
+          const vector = replacement !== undefined ? scannedVector(replacement)
+            : page instanceof DenseFloatPage ? readFiniteVector(page, row, scratch)
+            : scannedVector(page[row]!);
+          if (vector !== undefined) visit(rowAddress, vector, visibleOffset);
+        }
+        visibleOffset += 1n;
       }
-      const rowAddress = (fragment.id << 32n) | rowOffset;
-      if (filterAddresses === undefined || filterAddresses.has(rowAddress)) {
-        const vector = scannedVector(value);
-        if (vector !== undefined) visit(rowAddress, vector, visibleOffset);
-      }
-      visibleOffset += 1n;
-      rowOffset += 1n;
     }
-    while (rowOffset < fragment.physicalRows && deletion.has(rowOffset)) rowOffset += 1n;
-    if (rowOffset !== fragment.physicalRows) throw new LanceError('CORRUPT_FILE', 'Vector scan returned too few rows');
+    if (rowOffset !== fragment.physicalRows) {
+      throw new LanceError('CORRUPT_FILE', 'Vector scan row count does not match its fragment');
+    }
   }
 
   private async searchVectorInternal(
@@ -11105,8 +11128,9 @@ export class LanceDataset {
             ...(options.signal === undefined ? {} : { signal: options.signal }),
             ...(this.compressionCodecs === undefined ? {} : { compressionCodecs: this.compressionCodecs }),
             enableUnstableFileVersion23: this.enableUnstableFileVersion23,
-            resolveRowAddress: (rowAddress) =>
-              translateLanceIndexRowAddress(metadata.localFragmentAliases, rowAddress),
+            ...(metadata.localFragmentAliases.size === 0 ? {} : {
+              resolveRowAddress: (rowAddress: bigint) => translateLanceIndexRowAddress(metadata.localFragmentAliases, rowAddress),
+            }),
             includeRowAddress,
             ...(options.ef === undefined ? {} : { ef: options.ef }),
           },
@@ -11182,7 +11206,7 @@ export class LanceDataset {
           deletionVectors.set(fragment.id, deletion);
         }
         if (!coveredFragments.has(fragment.id)) {
-          await this.scanVectorFragment(fieldId, vectorType, fragment, deletion, filterAddresses, options.signal,
+          await this.scanVectorFragment(field, vectorType, fragment, deletion, filterAddresses, options.signal,
             (rowAddress, vector) => topK.add({ rowAddress, distance: lanceVectorDistance(query, vector, metric) }));
         } else {
           const overlayRows = overlayRowsByFragment.get(fragment.id);
@@ -11314,7 +11338,7 @@ export class LanceDataset {
   }
 
   private async searchExactVectorGroup(
-    fieldId: number,
+    field: LanceManifest['fields'][number],
     vectorType: FixedSizeListType,
     queries: readonly LanceVectorQuery[],
     fieldIds: readonly number[],
@@ -11329,7 +11353,7 @@ export class LanceDataset {
     let visibleStart = 0n;
     for (const fragment of this.manifest.fragments) {
       const deletion = await this.readDeletionVector(fragment, options.signal);
-      await this.scanVectorFragment(fieldId, vectorType, fragment, deletion, filterAddresses, options.signal,
+      await this.scanVectorFragment(field, vectorType, fragment, deletion, filterAddresses, options.signal,
         (rowAddress, vector, visibleOffset) => {
           // Physical addresses break distance ties. take() uses visible row indices.
           const rowIndex = visibleStart + visibleOffset;
@@ -11465,7 +11489,7 @@ export class LanceDataset {
         const values = vectorQueryValues(queries[start]!);
         addResult(await this.searchVectorInternal(fieldId, values, options, true, filterAddresses));
       } else {
-        const group = await this.searchExactVectorGroup(fieldId, vectorType, queries.slice(start, start + groupSize),
+        const group = await this.searchExactVectorGroup(field, vectorType, queries.slice(start, start + groupSize),
           fieldIds, filterAddresses, options);
         for (const result of group) addResult(result);
       }

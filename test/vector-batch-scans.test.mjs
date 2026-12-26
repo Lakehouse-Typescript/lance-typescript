@@ -59,9 +59,9 @@ test('shares exact batch scans and projections across queries with filters and d
     const queries = [new Float32Array(vector(9)), new Float64Array(vector(3)), [0, 0], vector(9)];
     let scans = 0;
     let takes = 0;
-    const scan = dataset.scanFixedSizeListColumn.bind(dataset);
+    const scan = dataset.scanVectorFragment.bind(dataset);
     const take = dataset.take.bind(dataset);
-    dataset.scanFixedSizeListColumn = (...args) => { scans += 1; return scan(...args); };
+    dataset.scanVectorFragment = (...args) => { scans += 1; return scan(...args); };
     dataset.take = (...args) => { takes += 1; return take(...args); };
 
     for (const metric of ['l2', 'cosine', 'dot']) {

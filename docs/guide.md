@@ -2063,6 +2063,20 @@ The check uses the same Python environment. Run
 `node benchmarks/vector-search.mjs 100000 128 --index` to measure exact search,
 index construction, indexed search, and recall on a deterministic dataset.
 
+To compare two builds, build an earlier checkout in `../lance-base` and run
+`node benchmarks/vector-search.mjs 16384 128 --baseline=../lance-base`.
+Both builds read the same data and IVF_FLAT index. The benchmark alternates
+the run order and checks all result columns. After three warmups it reports
+the median of 11 runs for exact search with and without vectors in the
+output, eight-query batches, ten-row vector selection and IVF_FLAT search
+with 8 or 32 probes.
+
+For a closer look at one workload, run
+`node --expose-gc benchmarks/vector-search.mjs 8192 384 --baseline=../lance-base --case=ivf32 --rounds=27`.
+With `--expose-gc`, the benchmark runs garbage collection between builds,
+outside the timed section. The report includes median elapsed time, median
+process CPU time and the number of pairs where the current build was faster.
+
 Run `node benchmarks/vector-search.mjs 20000 64 --hnsw` to compare the first
 IVF_HNSW_FLAT search with the median of ten fresh queries on the same open
 dataset. The benchmark checks recall against an exact scan. Repeated searches

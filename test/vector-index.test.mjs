@@ -62,7 +62,7 @@ test('searches compatible older IVF index metadata without a vector scan', async
         numPartitions: 2, maxIterations: 4, sampleRate: 2, ...options,
       });
       indexed.indices[0].indexVersion = version;
-      indexed.scanFixedSizeListColumn = () => {
+      indexed.scanVectorFragment = () => {
         throw new Error('Vector search fell back to a full scan');
       };
       const result = await indexed.searchVector(vector, vectors[7], {

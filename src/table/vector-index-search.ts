@@ -8,7 +8,9 @@ import {
 import type { LanceFixedSizeListValue, LancePrimitiveValue } from '../file/primitive-reader.js';
 import type { LanceCompressionCodecs } from '../file/compression.js';
 import type { LanceFieldDescriptor } from '../file/descriptor.js';
-import { decodePrimitiveColumnLevelsPage } from '../file/primitive-reader.js';
+import {
+  decodePrimitiveColumnLevelsPage, DenseFloatPage, readFixedSizeListPage, type FixedSizeListPage,
+} from '../file/primitive-reader.js';
 import type { LancePageMetadata } from '../file/column-metadata.js';
 import { asBytes, asInteger, readPackedVarints, readProtoFields } from '../protobuf/wire.js';
 import type { LanceStorage } from '../io/storage.js';
@@ -16,7 +18,7 @@ import { parseLanceRoaringDeletionVector } from './deletion-vector.js';
 import type { LanceManifest, LanceManifestBasePath } from './manifest.js';
 import type { LanceIndexMetadata } from './index-section.js';
 import { projectLancePcaVector, type LancePcaModel } from './vector-pca.js';
-import { lanceCosineDistance, normalizeLanceVector } from './vector-math.js';
+import { lanceCosineDistance, normalizeLanceVector, readFiniteVector } from './vector-math.js';
 import { canSkipPqDistance, createPqDistanceLookup } from './vector-pq-lookup.js';
 import type { LanceScalarPredicate, LanceScalarPredicateExpression } from './scalar-predicate.js';
 
@@ -2443,7 +2445,8 @@ export async function readLanceIvfFlatCandidates(
     let rowAddressPageIndex = 0;
     let flatPageIndex = 0;
     let rowAddressPageValues: readonly import('../file/primitive-reader.js').LancePrimitiveValue[] | undefined;
-    let flatPageValues: readonly import('../file/primitive-reader.js').LanceFixedSizeListValue[] | undefined;
+    let flatPageValues: FixedSizeListPage | undefined;
+    const scratch = new Array<number>(flatType.dimension);
 
     for (const range of ranges) {
       let cursor = range.start;
@@ -2472,15 +2475,21 @@ export async function readLanceIvfFlatCandidates(
         }
         if (flatPageValues === undefined) {
           const page = flatMetadata.pages[flatPageIndex]!;
-          flatPageValues = await auxiliaryReader.decodeFixedSizeListPage(flatColumn, flatPageIndex, page, flatField.logicalType);
+          flatPageValues = await readFixedSizeListPage(auxiliaryReader, flatColumn, flatPageIndex, page, flatField.logicalType);
           if (BigInt(flatPageValues.length) !== page.numRows) {
             throw new LanceError('CORRUPT_FILE', 'IVF_FLAT vector page has an invalid row count');
           }
         }
         const end = [range.end, rowAddressLocation.end, flatLocation.end].reduce((left, right) => left < right ? left : right);
-        for (let row = cursor; row < end; row += 1n) {
-          const storedRowAddress = uint64(rowAddressPageValues[Number(row - rowAddressLocation.start)], 'IVF_FLAT row-address column');
-          const vector = numericVector(flatPageValues[Number(row - flatLocation.start)], flatType.dimension, flatType.itemType);
+        // Page-local offsets are bounded by the decoded array lengths.
+        const addressStart = Number(cursor - rowAddressLocation.start);
+        const vectorStart = Number(cursor - flatLocation.start);
+        const count = Number(end - cursor);
+        for (let i = 0; i < count; i += 1) {
+          const storedRowAddress = uint64(rowAddressPageValues[addressStart + i], 'IVF_FLAT row-address column');
+          const vector = flatPageValues instanceof DenseFloatPage
+            ? readFiniteVector(flatPageValues, vectorStart + i, scratch)
+            : numericVector(flatPageValues[vectorStart + i], flatType.dimension, flatType.itemType);
           const rowAddress = storedRowAddress === undefined
             ? undefined
             : resolveCandidateRowAddress(storedRowAddress, options.resolveRowAddress, options.includeRowAddress);

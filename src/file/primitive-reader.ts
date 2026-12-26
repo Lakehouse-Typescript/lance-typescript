@@ -7637,14 +7637,7 @@ async function decodePlanarPrimitivePage(
   return { numRows: page.numRows, layers: layout.layers, items };
 }
 
-async function* decodeMiniBlock(
-  reader: LanceFileReader,
-  columnIndex: number,
-  pageIndex: number,
-  page: LancePageMetadata,
-  logicalType: string,
-): AsyncIterable<LancePrimitiveValue> {
-  const decoded = await decodeMiniBlockPage(reader, columnIndex, pageIndex, page, logicalType);
+function* miniBlockValues(decoded: LancePrimitiveLevelPage): Iterable<LancePrimitiveValue> {
   if (decoded.layers.some(isListRepDefLayer)) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Primitive value streaming cannot flatten a list field');
   }
@@ -10220,6 +10213,34 @@ async function decodePlanarPackedStructColumnLevelsPageValues(
   };
 }
 
+/** A validated, row-major view of a dense FullZip float column. */
+export class DenseFloatPage {
+  constructor(
+    readonly values: Float32Array | Float64Array,
+    readonly dimension: number,
+  ) {}
+
+  get length(): number {
+    return this.values.length / this.dimension;
+  }
+
+  row(index: number): number[] {
+    const start = index * this.dimension;
+    const result = new Array<number>(this.dimension);
+    for (let i = 0; i < this.dimension; i += 1) result[i] = this.values[start + i]!;
+    return result;
+  }
+}
+
+export type FixedSizeListPage = DenseFloatPage | readonly LanceFixedSizeListValue[];
+
+function materializeFixedSizeListPage(page: FixedSizeListPage): readonly LanceFixedSizeListValue[] {
+  if (!(page instanceof DenseFloatPage)) return page;
+  const rows = new Array<number[]>(page.length);
+  for (let index = 0; index < rows.length; index += 1) rows[index] = page.row(index);
+  return rows;
+}
+
 async function decodeFullZipFixedSizeListPage(
   reader: LanceFileReader,
   columnIndex: number,
@@ -10227,7 +10248,7 @@ async function decodeFullZipFixedSizeListPage(
   page: LancePageMetadata,
   logicalType: string,
   layout: FullZipValueLayout,
-): Promise<readonly LanceFixedSizeListValue[]> {
+): Promise<FixedSizeListPage> {
   const schema = fixedSizeListShape(logicalType);
   const encoding = layout.fixedSizeList;
   if (encoding === undefined) {
@@ -10291,22 +10312,21 @@ async function decodeFullZipFixedSizeListPage(
 
   if (encoding.leafKind === 'flat' && encoding.layers.length === 1 &&
       validityBytesPerRow === 0 && (schema.itemType === 'float' || schema.itemType === 'double')) {
-    const view = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
     const width = schema.itemType === 'float' ? 4 : 8;
-    const values = littleEndian && encoded.byteOffset % width === 0
-      ? width === 4
+    if (littleEndian && encoded.byteOffset % width === 0) {
+      const values = width === 4
         ? new Float32Array(encoded.buffer, encoded.byteOffset, rowCount * itemCountPerRow)
-        : new Float64Array(encoded.buffer, encoded.byteOffset, rowCount * itemCountPerRow)
-      : undefined;
+        : new Float64Array(encoded.buffer, encoded.byteOffset, rowCount * itemCountPerRow);
+      return new DenseFloatPage(values, itemCountPerRow);
+    }
+    const view = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
     const rows: number[][] = new Array(rowCount);
     for (let row = 0; row < rowCount; row += 1) {
       const rowValues = new Array<number>(itemCountPerRow);
       const start = row * bytesPerRow;
       for (let item = 0; item < itemCountPerRow; item += 1) {
         const offset = start + item * width;
-        rowValues[item] = values
-          ? values[row * itemCountPerRow + item]!
-          : width === 4 ? view.getFloat32(offset, true) : view.getFloat64(offset, true);
+        rowValues[item] = width === 4 ? view.getFloat32(offset, true) : view.getFloat64(offset, true);
       }
       rows[row] = rowValues;
     }
@@ -11553,23 +11573,6 @@ async function decodeLegacyPackedStructEncoding(
   return values;
 }
 
-async function* decodeLegacyArrayPage(
-  reader: LanceFileReader,
-  columnIndex: number,
-  pageIndex: number,
-  page: LancePageMetadata,
-  logicalType: string,
-): AsyncIterable<LancePrimitiveValue> {
-  const payload = page.encoding.layoutPayload;
-  if (page.encoding.location.kind !== 'direct' || payload === undefined) {
-    throw new LanceError('UNSUPPORTED_FEATURE', 'Legacy array encoding must be inline');
-  }
-  const values = await decodeLegacyArrayEncoding(
-    reader, columnIndex, pageIndex, payload, logicalType, page.numRows,
-  );
-  yield* values;
-}
-
 function fixedSizeListLogicalType(logicalType: string): { readonly itemType: string; readonly dimension: number } {
   const match = /^fixed_size_list:(.+):(\d+)$/u.exec(logicalType);
   if (match === null) {
@@ -11704,6 +11707,19 @@ export async function decodeFixedSizeListPage(
   logicalType: string,
   options: LanceFixedSizeListDecodeOptions = {},
 ): Promise<readonly LanceFixedSizeListValue[]> {
+  return materializeFixedSizeListPage(await readFixedSizeListPage(
+    reader, columnIndex, pageIndex, page, logicalType, options,
+  ));
+}
+
+export async function readFixedSizeListPage(
+  reader: LanceFileReader,
+  columnIndex: number,
+  pageIndex: number,
+  page: LancePageMetadata,
+  logicalType: string,
+  options: LanceFixedSizeListDecodeOptions = {},
+): Promise<FixedSizeListPage> {
   const expected = fixedSizeListLogicalType(logicalType);
   if (reader.version.major !== 2 || reader.version.minor < 0 || reader.version.minor > 3) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'FixedSizeList columns currently support Lance 2.0–2.3 pages');
@@ -12029,16 +12045,25 @@ export async function validateLegacySimpleStructColumn(
   }
 }
 
-async function* decodePage(
+function* primitiveLevelValues(decoded: LancePrimitiveLevelPage): Iterable<LancePrimitiveValue> {
+  for (const item of decoded.items) yield item.value === undefined ? null : item.value as LancePrimitiveValue;
+}
+
+// Only fetching and decoding the page is asynchronous. Keep iteration lazy for
+// streams, and let materializing callers consume values without per-row promises.
+async function decodePage(
   reader: LanceFileReader,
   columnIndex: number,
   pageIndex: number,
   page: LancePageMetadata,
   logicalType: string,
-): AsyncIterable<LancePrimitiveValue> {
+): Promise<Iterable<LancePrimitiveValue>> {
   if (page.encoding.layout === 'legacy-array') {
-    yield* decodeLegacyArrayPage(reader, columnIndex, pageIndex, page, logicalType);
-    return;
+    const payload = page.encoding.layoutPayload;
+    if (page.encoding.location.kind !== 'direct' || payload === undefined) {
+      throw new LanceError('UNSUPPORTED_FEATURE', 'Legacy array encoding must be inline');
+    }
+    return decodeLegacyArrayEncoding(reader, columnIndex, pageIndex, payload, logicalType, page.numRows);
   }
   const valueType = primitiveValueType(logicalType);
   if (page.encoding.layout === 'planar') {
@@ -12049,23 +12074,20 @@ async function* decodePage(
     if (decoded.sparseStructure?.layers.some((layer) => layer.kind !== 'validity')) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Sparse structural values require a List or FixedSizeList scan');
     }
-    for (const item of decoded.items) yield item.value === undefined ? null : item.value as LancePrimitiveValue;
-    return;
+    return primitiveLevelValues(decoded);
   }
   const width = valueType === 'null' || isVariableWidthType(valueType)
     ? undefined
     : primitiveByteWidth(valueType);
   const layout = pageLayout(page);
   if (layout.kind === 1) {
-    yield* decodeMiniBlock(reader, columnIndex, pageIndex, page, logicalType);
-    return;
+    return miniBlockValues(await decodeMiniBlockPage(reader, columnIndex, pageIndex, page, logicalType));
   }
   if (layout.kind === 2) {
     const decoded = await decodeConstantPageLevels(
       reader, columnIndex, pageIndex, page, valueType, layout.value,
     );
-    for (const item of decoded.items) yield item.value === undefined ? null : item.value as LancePrimitiveValue;
-    return;
+    return primitiveLevelValues(decoded);
   }
   if (layout.kind !== 3) {
     throw new LanceError('UNSUPPORTED_FEATURE', 'Page layout needs a decoder that is not available');
@@ -12081,8 +12103,7 @@ async function* decodePage(
       generalScalarLayout,
       'fixed',
     );
-    for (const item of decoded.items) yield item.value === undefined ? null : item.value as LancePrimitiveValue;
-    return;
+    return primitiveLevelValues(decoded);
   }
   const variableScalarLayout = fullZipVariableScalarLayout(layout.value, valueType);
   if (variableScalarLayout !== undefined) {
@@ -12095,8 +12116,7 @@ async function* decodePage(
       variableScalarLayout,
       'variable',
     );
-    for (const item of decoded.items) yield item.value === undefined ? null : item.value as LancePrimitiveValue;
-    return;
+    return primitiveLevelValues(decoded);
   }
   const repeatedFixedScalarLayout = fullZipFlatScalarLayout(layout.value, valueType);
   if (repeatedFixedScalarLayout !== undefined) {
@@ -12109,8 +12129,7 @@ async function* decodePage(
       repeatedFixedScalarLayout,
       'flat',
     );
-    for (const item of decoded.items) yield item.value === undefined ? null : item.value as LancePrimitiveValue;
-    return;
+    return primitiveLevelValues(decoded);
   }
   const valueLayout = fullZipValueLayout(layout.value);
   if (valueLayout.fixedSizeList !== undefined) {
@@ -12136,12 +12155,22 @@ async function* decodePage(
   if (expectedLength !== BigInt(bytes.byteLength) && !padded) {
     throw new LanceError('CORRUPT_FILE', 'Full-zip buffer length does not match its row count');
   }
-  for (let row = 0n; row < page.numRows; row += 1n) {
+  return fullZipScalarValues(bytes, valueType, Number(page.numRows), width, padded);
+}
+
+function* fullZipScalarValues(
+  bytes: Uint8Array,
+  valueType: string,
+  rows: number,
+  width: number | undefined,
+  padded: boolean,
+): Iterable<LancePrimitiveValue> {
+  // The byte length check above bounds the row count, including packed booleans.
+  for (let row = 0; row < rows; row += 1) {
     if (valueType === 'bool') {
-      const bit = Number(row);
-      yield (bytes[Math.floor(bit / 8)]! & (1 << (bit % 8))) !== 0;
+      yield (bytes[Math.floor(row / 8)]! & (1 << (row % 8))) !== 0;
     } else {
-      const offset = Number(row * BigInt(width! + Number(padded)));
+      const offset = row * (width! + Number(padded));
       if (padded && bytes[offset] !== 0) {
         throw new LanceError('CORRUPT_FILE', 'Full-zip padding byte must be zero');
       }
@@ -12157,11 +12186,8 @@ export async function decodePrimitivePage(
   page: LancePageMetadata,
   logicalType: string,
 ): Promise<readonly LancePrimitiveValue[]> {
-  const values: LancePrimitiveValue[] = [];
-  for await (const value of decodePage(reader, columnIndex, pageIndex, page, logicalType)) {
-    values.push(value);
-  }
-  return values;
+  const values = await decodePage(reader, columnIndex, pageIndex, page, logicalType);
+  return Array.isArray(values) ? values : Array.from(values);
 }
 
 function validatePrimitiveLevelLogicalType(logicalType: string): void {
@@ -12183,7 +12209,7 @@ export async function* streamPrimitiveColumn(
   if (valueType !== 'null' && !isVariableWidthType(valueType)) primitiveByteWidth(valueType);
   const column = await reader.readColumn(columnIndex);
   for (let pageIndex = 0; pageIndex < column.pages.length; pageIndex += 1) {
-    yield* decodePage(
+    yield* await decodePage(
       reader,
       columnIndex,
       pageIndex,
@@ -12238,7 +12264,9 @@ export async function decodePrimitiveColumnLevelsPage(
   const dense = fullZipValueLayout(layout.value);
   const values = dense.fixedSizeList === undefined
     ? await decodePrimitivePage(reader, columnIndex, pageIndex, page, valueType)
-    : await decodeFullZipFixedSizeListPage(reader, columnIndex, pageIndex, page, valueType, dense);
+    : materializeFixedSizeListPage(await decodeFullZipFixedSizeListPage(
+      reader, columnIndex, pageIndex, page, valueType, dense,
+    ));
   return {
     numRows: page.numRows,
     layers: dense.layers,

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import * as arrow from 'arrow-typescript';
 import { createLanceDataset, createLanceIvfFlatIndex, createLanceIvfHnswFlatIndex, createLanceIvfPqIndex } from '../dist/index.js';
@@ -10,6 +11,8 @@ import { NodeLanceStorage } from '../dist/node.js';
 const positional = process.argv.slice(2).filter((arg) => !arg.startsWith('--'));
 const rows = Number(positional[0] ?? 100_000);
 const dimension = Number(positional[1] ?? 128);
+const baseline = process.argv.find((arg) => arg.startsWith('--baseline='))?.slice('--baseline='.length);
+if (baseline === '' || process.argv.includes('--baseline')) throw new RangeError('Use --baseline=<built checkout>');
 const recall = process.argv.includes('--recall');
 const buildIndex = process.argv.includes('--index');
 if (!Number.isSafeInteger(rows) || rows < 256 ||
@@ -86,6 +89,67 @@ async function measureExactBatch(dataset) {
   }
   const median = (times) => times.sort((a, b) => a - b)[2];
   return { queries: queries.length, sequentialMedianMs: median(singleTimes), batchMedianMs: median(batchTimes) };
+}
+
+async function compareReads(storage, baselineDirectory) {
+  const previous = await import(pathToFileURL(resolve(baselineDirectory, 'dist/index.js')).href);
+  const exact = await createLanceDataset(storage, table);
+  const indexed = await createLanceIvfFlatIndex(storage, 1, { numPartitions: 32, maxIterations: 8 });
+  // Both builds open the same snapshots, including the same trained partitions.
+  const datasets = [
+    {
+      exact: await previous.LanceDataset.open(storage, { version: exact.version }),
+      indexed: await previous.LanceDataset.open(storage, { version: indexed.version }),
+    },
+    { exact, indexed },
+  ];
+  const warmups = 3;
+  const rounds = Number(process.argv.find((arg) => arg.startsWith('--rounds='))?.slice('--rounds='.length) ?? 11);
+  if (!Number.isSafeInteger(rounds) || rounds < 1 || rounds > 1000) throw new RangeError('Use 1 to 1000 rounds');
+  const workload = process.argv.find((arg) => arg.startsWith('--case='))?.slice('--case='.length);
+  const queries = Array.from({ length: rounds + warmups + 7 }, () => Float32Array.from({ length: dimension }, random));
+  const indices = Array.from({ length: 10 }, (_, i) => BigInt(rows - 1 - 13 * i));
+  const options = { k: 10, fieldIds: [0] };
+  const cases = [
+    ['exact', ({ exact }, i) => exact.searchVector(1, queries[i], options)],
+    ['projected', ({ exact }, i) => exact.searchVector(1, queries[i], { k: 10 })],
+    ['batch8', ({ exact }, i) => exact.searchVectorBatch(1, queries.slice(i, i + 8), options)],
+    ['take10', ({ exact }) => exact.take(indices, [1])],
+    ['ivf8', ({ indexed }, i) => indexed.searchVector(1, queries[i], { ...options, nprobes: 8 })],
+    ['ivf32', ({ indexed }, i) => indexed.searchVector(1, queries[i], { ...options, nprobes: 32 })],
+  ].filter(([name]) => workload === undefined || name === workload);
+  if (!cases.length) throw new RangeError('Unknown comparison workload ' + workload);
+  const measurements = Object.fromEntries(cases.map(([name]) => [name, [[], []]]));
+  for (let round = 0; round < warmups + rounds; round++) {
+    for (let j = 0; j < cases.length; j++) {
+      const [name, run] = cases[(round + j) % cases.length];
+      const results = [];
+      for (const index of round % 2 === 0 ? [0, 1] : [1, 0]) {
+        // With --expose-gc, collect the previous build's garbage outside the timed section.
+        globalThis.gc?.();
+        const cpu = process.cpuUsage();
+        const start = performance.now();
+        results[index] = await run(datasets[index], round);
+        const ms = performance.now() - start;
+        const { user, system } = process.cpuUsage(cpu);
+        if (round >= warmups) measurements[name][index].push({ ms, cpuMs: (user + system) / 1000 });
+      }
+      for (const { name: field } of results[0].schema.fields) {
+        assert.deepEqual([...results[1].getChild(field)], [...results[0].getChild(field)], name + ' ' + field);
+      }
+    }
+  }
+  const median = (times) => {
+    times.sort((a, b) => a - b);
+    return (times[Math.floor((rounds - 1) / 2)] + times[Math.floor(rounds / 2)]) / 2;
+  };
+  const medians = Object.entries(measurements).map(([name, times]) => {
+    const [baselineMs, currentMs] = times.map((runs) => median(runs.map(({ ms }) => ms)));
+    const [baselineCpuMs, currentCpuMs] = times.map((runs) => median(runs.map(({ cpuMs }) => cpuMs)));
+    const wins = times[1].filter(({ ms }, i) => ms < times[0][i].ms).length;
+    return { name, baselineMs, currentMs, speedup: baselineMs / currentMs, baselineCpuMs, currentCpuMs, wins };
+  });
+  return { warmups, rounds, gcBeforeRun: typeof globalThis.gc === 'function', medians };
 }
 
 async function measureRecall(storage) {
@@ -187,6 +251,9 @@ try {
     report.ivfFlat = await measureRecall(flatStorage);
   }
   if (process.argv.includes('--batch')) report.exactBatch = await measureExactBatch(write.result);
+  if (baseline !== undefined) {
+    report.comparison = await compareReads(new NodeLanceStorage(join(directory, 'comparison')), baseline);
+  }
   console.log(JSON.stringify(report, null, 2));
 } finally {
   await rm(directory, { recursive: true, force: true });

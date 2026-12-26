@@ -91,13 +91,14 @@ test('one IVF_FLAT probe decodes only the selected partition', async (t) => {
   const vectors = await reader.readColumn(1);
   assert.equal(vectors.pages.length, base.numPartitions);
   assert.deepEqual(addresses.pages.map((page) => page.numRows), vectors.pages.map((page) => page.numRows));
-  const decode = t.mock.method(LanceFileReader.prototype, 'decodeFixedSizeListPage');
+  const reads = t.mock.method(LanceFileReader.prototype, 'readPageBuffers');
   const storage = { async open(path) {
     return asRandomAccessFile(path.endsWith('auxiliary.idx') ? segment.auxiliaryFileContents : segment.indexFileContents);
   } };
   const found = await readLanceIvfFlatCandidates(storage, { fields: [field], basePaths: [] }, metadata,
     0, rows[7].vector, 1, new LanceVectorTopK(1), {});
   assert.equal(found.candidates[0].rowAddress, 7n);
-  assert.equal(decode.mock.callCount(), 1);
-  assert.ok(decode.mock.calls[0].arguments[2].numRows < reader.numRows);
+  const vectorReads = reads.mock.calls.filter((call) => call.arguments[0] === 1);
+  assert.equal(vectorReads.length, 1);
+  assert.ok(vectors.pages[vectorReads[0].arguments[1]].numRows < reader.numRows);
 });

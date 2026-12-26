@@ -1,4 +1,21 @@
+import type { DenseFloatPage } from '../file/primitive-reader.js';
+
 const MIN_NORMAL = Number.MIN_VALUE / Number.EPSILON;
+
+/** The returned vector is borrowed until the next read into scratch. */
+export function readFiniteVector(
+  page: DenseFloatPage,
+  row: number,
+  scratch: number[],
+): readonly number[] | undefined {
+  const start = row * page.dimension;
+  for (let i = 0; i < page.dimension; i += 1) {
+    const value = page.values[start + i]!;
+    if (!Number.isFinite(value)) return undefined;
+    scratch[i] = value;
+  }
+  return scratch;
+}
 
 export function normalizeLanceVector(vector: readonly number[]): number[] {
   let squaredLength = 0;

@@ -55,7 +55,7 @@ try {
     new LanceVectorTopK(5),
   );
   assert.ok(candidates?.coveredFragments.size, 'Python index could not be searched');
-  reference.scanFixedSizeListColumn = () => {
+  reference.scanVectorFragment = () => {
     throw new Error('Public search fell back to a vector scan');
   };
   const result = await reference.searchVector(referenceVector, vectors[7], {
