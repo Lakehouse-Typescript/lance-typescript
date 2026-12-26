@@ -61,6 +61,33 @@ function nearestIds(query) {
   return nearest.map(({ row }) => row);
 }
 
+async function measureExactBatch(dataset) {
+  const queries = Array.from({ length: 8 }, () => Float32Array.from({ length: dimension }, random));
+  const options = { k: 10, fieldIds: [0] };
+  const single = async () => {
+    const results = [];
+    for (const q of queries) results.push(await dataset.searchVector(1, q, options));
+    return results;
+  };
+  const batch = () => dataset.searchVectorBatch(1, queries, options);
+  const expected = await single();
+  const actual = await batch();
+  for (const name of ['id', '_distance']) {
+    assert.deepEqual([...actual.getChild(name)], expected.flatMap((result) => [...result.getChild(name)]));
+  }
+  assert.deepEqual([...actual.getChild('query_index')], queries.flatMap((_, i) => Array(options.k).fill(i)));
+
+  const singleTimes = [];
+  const batchTimes = [];
+  for (let i = 0; i < 5; i++) {
+    if (i % 2 === 0) singleTimes.push((await timed(single)).milliseconds);
+    batchTimes.push((await timed(batch)).milliseconds);
+    if (i % 2 === 1) singleTimes.push((await timed(single)).milliseconds);
+  }
+  const median = (times) => times.sort((a, b) => a - b)[2];
+  return { queries: queries.length, sequentialMedianMs: median(singleTimes), batchMedianMs: median(batchTimes) };
+}
+
 async function measureRecall(storage) {
   const numPartitions = 32;
   const queries = Array.from({ length: 20 }, () => Float32Array.from({ length: dimension }, random));
@@ -159,6 +186,7 @@ try {
     await createLanceDataset(flatStorage, table);
     report.ivfFlat = await measureRecall(flatStorage);
   }
+  if (process.argv.includes('--batch')) report.exactBatch = await measureExactBatch(write.result);
   console.log(JSON.stringify(report, null, 2));
 } finally {
   await rm(directory, { recursive: true, force: true });

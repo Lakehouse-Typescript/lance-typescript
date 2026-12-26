@@ -391,12 +391,12 @@ function compareCandidates(left: LanceVectorCandidate, right: LanceVectorCandida
   return left.rowAddress < right.rowAddress ? -1 : left.rowAddress > right.rowAddress ? 1 : 0;
 }
 
-export class LanceVectorTopK {
-  private readonly heap: LanceVectorCandidate[] = [];
+export class LanceVectorTopK<T extends LanceVectorCandidate = LanceVectorCandidate> {
+  private readonly heap: T[] = [];
 
   constructor(readonly k: number) {}
 
-  add(candidate: LanceVectorCandidate): void {
+  add(candidate: T): void {
     if (this.k === 0) return;
     if (this.heap.length < this.k) {
       this.heap.push(candidate);
@@ -408,7 +408,7 @@ export class LanceVectorTopK {
     this.siftDown(0);
   }
 
-  values(): readonly LanceVectorCandidate[] {
+  values(): readonly T[] {
     return [...this.heap].sort(compareCandidates);
   }
 

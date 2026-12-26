@@ -255,7 +255,12 @@ function isLargeListLogicalType(logicalType: string): boolean {
   return logicalType === 'large_list' || logicalType === 'large_list.struct';
 }
 
-function fixedSizeListType(logicalType: string): { readonly itemType: string; readonly dimension: number } | undefined {
+interface FixedSizeListType {
+  readonly itemType: string;
+  readonly dimension: number;
+}
+
+function fixedSizeListType(logicalType: string): FixedSizeListType | undefined {
   const match = /^fixed_size_list:(.+):(\d+)$/u.exec(logicalType);
   if (match === null) return undefined;
   const dimension = Number(match[2]);
@@ -263,6 +268,10 @@ function fixedSizeListType(logicalType: string): { readonly itemType: string; re
     throw new LanceError('CORRUPT_FILE', 'FixedSizeList dimension must be a positive safe integer');
   }
   return { itemType: match[1]!, dimension };
+}
+
+function vectorQueryValues(query: LanceVectorQuery): readonly number[] {
+  return query instanceof Float32Array || query instanceof Float64Array ? Array.from(query) : query;
 }
 
 function vectorCandidateLimit(k: number, factor: number | undefined): number {
@@ -10931,8 +10940,60 @@ export class LanceDataset {
     query: LanceVectorQuery,
     options: LanceVectorSearchOptions = {},
   ): Promise<RecordBatch> {
-    const values = query instanceof Float32Array || query instanceof Float64Array ? Array.from(query) : query;
+    const values = vectorQueryValues(query);
     return this.searchVectorInternal(fieldId, values, options, true);
+  }
+
+  private vectorIndexCandidates(fieldId: number): LanceIndexMetadata[] {
+    return this.indices.filter((metadata) => metadata.indexVersion >= 1 && metadata.indexVersion <= 4 &&
+      metadata.datasetVersion <= this.version &&
+      metadata.indexFeatureFlags === 0n && metadata.fields.includes(fieldId));
+  }
+
+  private async scanVectorFragment(
+    fieldId: number,
+    vectorType: FixedSizeListType,
+    fragment: LanceManifestFragment,
+    deletion: LanceDeletionVector,
+    filterAddresses: ReadonlySet<bigint> | undefined,
+    signal: AbortSignal | undefined,
+    visit: (rowAddress: bigint, vector: readonly number[], visibleOffset: bigint) => void,
+  ): Promise<void> {
+    const scannedVector = (value: LanceScanValue): readonly number[] | undefined => {
+      if (!Array.isArray(value) || value.length !== vectorType.dimension) return undefined;
+      if (vectorType.itemType === 'lance.bfloat16') {
+        const vector: number[] = [];
+        for (const item of value) {
+          const number = bfloat16BytesToNumber(item);
+          if (number === undefined || !Number.isFinite(number)) return undefined;
+          vector.push(number);
+        }
+        return vector;
+      }
+      for (const item of value) if (typeof item !== 'number' || !Number.isFinite(item)) return undefined;
+      return value as readonly number[];
+    };
+    if (fragment.id > 0xffff_ffffn || fragment.physicalRows > 0x1_0000_0000n) {
+      throw new LanceError('CORRUPT_FILE', 'Lance row address exceeds its fragment or offset range');
+    }
+    let rowOffset = 0n;
+    let visibleOffset = 0n;
+    const scanOptions = signal === undefined ? {} : { signal };
+    for await (const value of this.scanFixedSizeListColumn(fieldId, scanOptions, [fragment])) {
+      while (rowOffset < fragment.physicalRows && deletion.has(rowOffset)) rowOffset += 1n;
+      if (rowOffset >= fragment.physicalRows) {
+        throw new LanceError('CORRUPT_FILE', 'Vector scan returned too many rows');
+      }
+      const rowAddress = (fragment.id << 32n) | rowOffset;
+      if (filterAddresses === undefined || filterAddresses.has(rowAddress)) {
+        const vector = scannedVector(value);
+        if (vector !== undefined) visit(rowAddress, vector, visibleOffset);
+      }
+      visibleOffset += 1n;
+      rowOffset += 1n;
+    }
+    while (rowOffset < fragment.physicalRows && deletion.has(rowOffset)) rowOffset += 1n;
+    if (rowOffset !== fragment.physicalRows) throw new LanceError('CORRUPT_FILE', 'Vector scan returned too few rows');
   }
 
   private async searchVectorInternal(
@@ -10993,10 +11054,7 @@ export class LanceDataset {
     let refineQuantized = false;
     let coveredFragments = new Set<bigint>();
 
-    const indexCandidates = (useIndex ? [...this.indices] : [])
-      .filter((metadata) => metadata.indexVersion >= 1 && metadata.indexVersion <= 4 &&
-        metadata.datasetVersion <= this.version &&
-        metadata.indexFeatureFlags === 0n && metadata.fields.includes(fieldId))
+    const indexCandidates = (useIndex ? this.vectorIndexCandidates(fieldId) : [])
       .sort((left, right) => left.datasetVersion > right.datasetVersion ? -1 :
         left.datasetVersion < right.datasetVersion ? 1 : 0);
     const overlayRowsByFragment = new Map<bigint, ReadonlySet<bigint>>();
@@ -11090,20 +11148,6 @@ export class LanceDataset {
       }
       return vector;
     };
-    const scannedVector = (value: LanceScanValue): readonly number[] | undefined => {
-      if (!Array.isArray(value) || value.length !== vectorType.dimension) return undefined;
-      if (vectorType.itemType === 'lance.bfloat16') {
-        const vector: number[] = [];
-        for (const item of value) {
-          const number = bfloat16BytesToNumber(item);
-          if (number === undefined || !Number.isFinite(number)) return undefined;
-          vector.push(number);
-        }
-        return vector;
-      }
-      for (const item of value) if (typeof item !== 'number' || !Number.isFinite(item)) return undefined;
-      return value as readonly number[];
-    };
     const readMissingRows = async (
       rowIndices: bigint[],
       rowAddresses: bigint[],
@@ -11138,26 +11182,8 @@ export class LanceDataset {
           deletionVectors.set(fragment.id, deletion);
         }
         if (!coveredFragments.has(fragment.id)) {
-          if (fragment.id > 0xffff_ffffn || fragment.physicalRows > 0x1_0000_0000n) {
-            throw new LanceError('CORRUPT_FILE', 'Lance row address exceeds its fragment or offset range');
-          }
-          let rowOffset = 0n;
-          const scanOptions = options.signal === undefined ? {} : { signal: options.signal };
-          for await (const value of this.scanFixedSizeListColumn(fieldId, scanOptions, [fragment])) {
-            while (rowOffset < fragment.physicalRows && deletion.has(rowOffset)) rowOffset += 1n;
-            if (rowOffset >= fragment.physicalRows) {
-              throw new LanceError('CORRUPT_FILE', 'Vector scan returned too many rows');
-            }
-            const vector = scannedVector(value);
-            const rowAddress = (fragment.id << 32n) | rowOffset;
-            if (vector !== undefined && (filterAddresses === undefined || filterAddresses.has(rowAddress))) topK.add({
-              rowAddress,
-              distance: lanceVectorDistance(query, vector, metric),
-            });
-            rowOffset += 1n;
-          }
-          while (rowOffset < fragment.physicalRows && deletion.has(rowOffset)) rowOffset += 1n;
-          if (rowOffset !== fragment.physicalRows) throw new LanceError('CORRUPT_FILE', 'Vector scan returned too few rows');
+          await this.scanVectorFragment(fieldId, vectorType, fragment, deletion, filterAddresses, options.signal,
+            (rowAddress, vector) => topK.add({ rowAddress, distance: lanceVectorDistance(query, vector, metric) }));
         } else {
           const overlayRows = overlayRowsByFragment.get(fragment.id);
           if (overlayRows !== undefined && overlayRows.size > 0) {
@@ -11264,7 +11290,16 @@ export class LanceDataset {
         }
       }
     }
-    const selectedRows = await this.take(selectedIndices, fieldIds, options.signal === undefined ? {} : { signal: options.signal });
+    return this.takeVectorResults(selectedIndices, fieldIds, candidates, options.signal);
+  }
+
+  private async takeVectorResults(
+    selectedIndices: readonly bigint[],
+    fieldIds: readonly number[],
+    candidates: readonly LanceVectorCandidate[],
+    signal: AbortSignal | undefined,
+  ): Promise<RecordBatch> {
+    const selectedRows = await this.take(selectedIndices, fieldIds, signal === undefined ? {} : { signal });
     const distanceField = makeField('_distance', 'float32', false);
     const arrowFields = [...selectedRows.schema.fields, distanceField];
     const arrowSchema = makeSchema(arrowFields);
@@ -11276,6 +11311,45 @@ export class LanceDataset {
     }
     vectors.push(vectorFromArray(candidates.map((candidate) => candidate.distance), 'float32') as ArrowVector<ArrowDataType>);
     return makeArrowRecordBatch(arrowSchema, vectors, candidates.length);
+  }
+
+  private async searchExactVectorGroup(
+    fieldId: number,
+    vectorType: FixedSizeListType,
+    queries: readonly LanceVectorQuery[],
+    fieldIds: readonly number[],
+    filterAddresses: ReadonlySet<bigint> | undefined,
+    options: LanceVectorSearchOptions,
+  ): Promise<RecordBatch[]> {
+    const metric = options.metric ?? 'l2';
+    const searches = queries.map((query) => ({
+      query: vectorQueryValues(query),
+      topK: new LanceVectorTopK<LanceVectorCandidate & { rowIndex: bigint }>(options.k ?? 10),
+    }));
+    let visibleStart = 0n;
+    for (const fragment of this.manifest.fragments) {
+      const deletion = await this.readDeletionVector(fragment, options.signal);
+      await this.scanVectorFragment(fieldId, vectorType, fragment, deletion, filterAddresses, options.signal,
+        (rowAddress, vector, visibleOffset) => {
+          // Physical addresses break distance ties. take() uses visible row indices.
+          const rowIndex = visibleStart + visibleOffset;
+          for (const { query, topK } of searches) {
+            topK.add({ rowAddress, rowIndex, distance: lanceVectorDistance(query, vector, metric) });
+          }
+        });
+      visibleStart += fragment.physicalRows - deletion.cardinality;
+    }
+
+    const groups = searches.map(({ topK }) => topK.values());
+    const candidates = groups.flat();
+    const rows = await this.takeVectorResults(candidates.map((candidate) => candidate.rowIndex),
+      fieldIds, candidates, options.signal);
+    let offset = 0;
+    return groups.map((group) => {
+      const start = offset;
+      offset += group.length;
+      return rows.slice(start, offset);
+    });
   }
 
   /** Searches a batch of vectors and groups nearest rows by input query index. */
@@ -11359,10 +11433,8 @@ export class LanceDataset {
 
     let resultSchema: ArrowSchema | undefined;
     const resultBatches: RecordBatch[] = [];
-    for (let queryIndex = 0; queryIndex < queries.length; queryIndex += 1) {
-      const query = queries[queryIndex]!;
-      const values = query instanceof Float32Array || query instanceof Float64Array ? Array.from(query) : query;
-      const result = await this.searchVectorInternal(fieldId, values, options, true, filterAddresses);
+    const addResult = (result: RecordBatch): void => {
+      const queryIndex = resultBatches.length;
       const fields = [...result.schema.fields, queryIndexField];
       const schema = makeSchema(fields);
       const vectors: ArrowVector<ArrowDataType>[] = [];
@@ -11379,6 +11451,24 @@ export class LanceDataset {
       ) as ArrowVector<ArrowDataType>);
       resultBatches.push(makeArrowRecordBatch(schema, vectors, result.numRows));
       resultSchema ??= schema;
+    };
+
+    // Indexed queries can probe different partitions or inherit the index metric.
+    // For exact scans, bound the heaps, query copies and projected vector values.
+    const valuesPerQuery = vectorType.dimension * (fieldIds.includes(fieldId) ? k + 1 : 1);
+    const groupSize = this.vectorIndexCandidates(fieldId).length > 0 ? 1 : Math.max(1, Math.min(
+      64, Math.floor(65_536 / k), Math.floor(1_048_576 / valuesPerQuery),
+    ));
+    for (let start = 0; start < queries.length; start += groupSize) {
+      options.signal?.throwIfAborted();
+      if (groupSize === 1 || start + 1 === queries.length) {
+        const values = vectorQueryValues(queries[start]!);
+        addResult(await this.searchVectorInternal(fieldId, values, options, true, filterAddresses));
+      } else {
+        const group = await this.searchExactVectorGroup(fieldId, vectorType, queries.slice(start, start + groupSize),
+          fieldIds, filterAddresses, options);
+        for (const result of group) addResult(result);
+      }
     }
 
     if (resultSchema === undefined) {
