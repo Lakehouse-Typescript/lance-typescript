@@ -88,6 +88,17 @@ npm test
 
 See the [build and package notes](docs/guide.md#build).
 
+### Check batch sizing after filtering
+
+Use nested fixed-size lists to exercise sizing across column boundaries. The
+fixtures verify the selected row indices and compare JSON batch sizes for
+each output mode.
+
+```sh
+npm run build
+node --test test/batch-size.test.mjs
+```
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES).

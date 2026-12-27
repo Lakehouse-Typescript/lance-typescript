@@ -1,7 +1,7 @@
 import { LanceError } from '../errors.js';
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder('utf-8', { fatal: true });
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const MAX_ENTRY_LENGTH = 0x0fff_ffff;
 const MAX_CONTAINER_COUNT = 0x1fff_ffff;
 const MAX_NESTING_DEPTH = 512;

@@ -184,3 +184,8 @@ test('validates JSONB descriptors, object key ordering and nesting', () => {
   }
   assert.throws(() => decodeLanceJsonText(nested), { lanceCode: 'CORRUPT_FILE', message: /nesting depth/u });
 });
+
+test('JSONB keeps distinct keys and values with leading U+FEFF', () => {
+  const input = { key: 'plain', '\ufeffkey': '\ufeffvalue', nested: ['\ufeff', ''] };
+  assert.deepEqual(JSON.parse(decodeLanceJsonText(encodeLanceJsonText(JSON.stringify(input)))), input);
+});
