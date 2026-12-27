@@ -355,3 +355,4 @@ export type {
   LanceV1FragmentTreeLeafSchemaResolver,
   ResolveLanceV1FragmentTreeLeafSchemaRequest,
 } from './table/fragment-tree-reader.js';
+export { isLanceError } from './error-catalog.js';

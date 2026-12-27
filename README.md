@@ -71,10 +71,10 @@ dataset creation, opening and scans.
 
 ## Narrow caught errors
 
-Import `isLanceError` from `lance-typescript/errors` to narrow a caught value.
-`isLanceError(error, 'CORRUPT_FILE')` checks the class and the exact
-`lanceCode`. Pass several values to handle a group, or just the error to
-match the whole class.
+Import `isLanceError` from `lance-typescript` or `lance-typescript/errors` to
+narrow a caught value. `isLanceError(error, 'CORRUPT_FILE')` checks the class
+and the exact `lanceCode`. Pass several values to handle a group, or just the
+error to match the whole class.
 
 For errors from another bundle, `getLanceErrorCode(error)` reads the
 recognized outer code directly from the error's own data properties.
