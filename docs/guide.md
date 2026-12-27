@@ -89,8 +89,8 @@ for await (const value of dataset.scanPrimitiveColumn(score.id)) {
 
 ## Read an HTTP-hosted table
 
-`FetchLanceStorage` reads files with HTTP byte ranges. Supply a file-listing
-callback because HTTP does not define directory listing:
+`FetchLanceStorage` reads files with HTTP byte ranges. Supply a callback that
+lists the dataset files available on your server.
 
 ```ts
 import { LanceDataset } from 'lance-typescript';
@@ -933,8 +933,8 @@ external base paths. Primitive scans stream leaf values across fragments and
 filter deleted row offsets from inline Roaring bitmaps, external Roaring bitmap
 files, and Arrow IPC deletion files. External deletion files are limited to
 256 MiB by default; set `maxDeletionFileBytes` when opening the dataset to
-choose a different bound. `countRows()` resolves deletion vectors when a
-manifest does not include a deleted-row count.
+choose a different bound. `countRows()` uses the deleted-row count in the
+manifest when available and reads deletion vectors otherwise.
 
 Primitive dataset scans read top-level columns from legacy Lance 0.x data files
 using their manifest schema. This includes fixed-width values, strings and
@@ -1448,8 +1448,8 @@ the replacement fragments and committed with the rewrite. V4 IVF_RQ rebuilds
 reuse their stored PCA transform, and coverage for untouched fragments is
 retained. Index readers translate local fragment aliases for these index
 families, and retained segment files keep their alias metadata while rebuilt
-files use committed fragment IDs. Compaction stops when it cannot preserve
-an affected index. Set `allowIndexCoverageLoss` to `true` to retain external-base
+files use committed fragment IDs. Compaction requires every affected
+index to be preserved by default. Set `allowIndexCoverageLoss` to `true` to retain external-base
 segments at their locations and use scans for rewritten fragments outside their
 coverage. Unknown index feature flags remain protected.
 
@@ -1459,7 +1459,7 @@ base paths unchanged. Set
 `maxCommitRetries` to adjust the limit or to zero to disable retries. A change
 to a source fragment requires a new operation against the latest snapshot.
 Failed attempts discard their unreferenced staged files when storage supports
-deletion. Files are retained when publication cannot be verified.
+deletion. Files stay in storage while publication status is uncertain.
 After a process interruption, use retention-aware storage maintenance to
 reclaim orphaned files after checking references across versions and branches.
 

@@ -4,7 +4,7 @@ Read, write, and search Lance datasets in TypeScript and JavaScript with vector 
 
 Node.js 22.15+ · [`lance-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/FEATURES.md) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
+[Quick start](#quick-start) · [S3 reads](#read-compressed-objects-from-s3) · [Features](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/FEATURES.md) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
 
 Arrow APIs use `Table`, `RecordBatch`, and `Schema` from `arrow-typescript`.
 Rows are plain objects, list values are arrays, and maps are ordered pairs.
@@ -12,6 +12,10 @@ Timestamps expose integer ticks in the declared unit and decimals expose
 unscaled `bigint` values.
 
 ## Quick start
+
+The example passes Arrow columns directly to the dataset writer. Keep the
+result in batches for a columnar consumer, or read individual rows for a
+record-oriented API.
 
 Use Node.js 22.15 or newer. Create a temporary Lance table with two scores,
 read them back, and remove the table when finished.
@@ -45,9 +49,12 @@ try {
 }
 ```
 
-The output is `Rows: 2` and `Total: 46`. The scan uses the zero-based
-index of `score` and yields one value at a time. The running total takes
-the same amount of memory as the row count grows.
+The output is `Rows: 2` and `Total: 46`. The scan uses Lance field ID `0`
+for `score` in this new dataset and yields one value at a time. The running
+total uses constant memory. For an existing dataset, look up the field by
+name in `dataset.schema` and pass its `id` to `scanPrimitiveColumn`.
+Use `dataset.scanBatches([field.id])` to pass Arrow batches to another
+columnar reader.
 
 See the [quick-start and API guide](docs/guide.md) for storage setup, scans,
 SQL, vector search, full-text indexes, table writes, and catalogs. The
@@ -68,6 +75,16 @@ Use `lance-typescript/file` for `openLanceFile`, `openLanceV1File`,
 `parseLanceFileFooter` and `LANCE_FOOTER_SIZE`. The same entry point exports
 the random-access input types and file writers. Use `lance-typescript` for
 dataset creation, opening and scans.
+
+### Dataset buffer integrity
+
+New dataset data files include an IEEE CRC-32 per encoded page and column
+buffer in optional protobuf field 51001 of the page and column metadata.
+Reads through the buffer APIs check the stored bytes before decoding and
+raise `CORRUPT_FILE` on mismatch. Readers also support older files that predate checksums.
+Verification covers only the buffers a query reads. Check other columns,
+external blobs and index files separately. Standalone file writers can request the same
+metadata with `bufferChecksums: true`.
 
 ## Narrow caught errors
 
@@ -105,13 +122,3 @@ Apache-2.0. See [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES
 
 [lh-pkg]: https://www.npmjs.com/package/lance-typescript
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
-
-### Dataset buffer integrity
-
-New dataset data files include an IEEE CRC-32 per encoded page and column
-buffer in optional protobuf field 51001 of the page and column metadata.
-Reads through the buffer APIs check the stored bytes before decoding and
-raise `CORRUPT_FILE` on mismatch. Older files without checksums still read.
-This covers the buffers read by a query. It does not validate unread columns,
-external blobs or index files. Standalone file writers can request the same
-metadata with `bufferChecksums: true`.
