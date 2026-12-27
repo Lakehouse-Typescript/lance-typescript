@@ -1,4 +1,4 @@
-export { LanceError, corruptFile, invalidArgument } from './errors.js';
+export { LanceError, getLanceErrorCode, corruptFile, invalidArgument } from './errors.js';
 export type { LanceErrorCode } from './errors.js';
 export * from './file-api.js';
 export type {

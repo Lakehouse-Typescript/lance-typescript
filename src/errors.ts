@@ -29,3 +29,16 @@ export function corruptFile(message: string): never {
 export function invalidArgument(message: string): never {
   throw new LanceError('INVALID_ARGUMENT', message);
 }
+
+/** Read a recognized Lance code even when the error came from another bundle. */
+export function getLanceErrorCode(error: unknown): LanceErrorCode | undefined {
+  if (typeof error !== 'object' || error === null) return;
+  try {
+    const code: unknown = Object.getOwnPropertyDescriptor(error, 'lanceCode')?.value;
+    if (typeof code === 'string' && Object.hasOwn(errorCodes, code)) {
+      return code as LanceErrorCode;
+    }
+  } catch {
+    // Some thrown objects reject property inspection.
+  }
+}
