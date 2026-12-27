@@ -12,6 +12,8 @@ import {
 } from './compression.js';
 import { decodeLanceGenericUnsignedBlock, genericUnsignedBlockBufferCount } from './generic-unsigned.js';
 
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
 export type LancePrimitiveValue = number | bigint | boolean | null | string | Uint8Array;
 export type LanceFixedSizeListValue = readonly (LancePrimitiveValue | LanceFixedSizeListValue)[] | null;
 
@@ -1001,7 +1003,7 @@ function decodeVariableValues(
     throw new LanceError('CORRUPT_FILE', 'Variable-width mini-block has excessive trailing padding');
   }
   const decoder = logicalType === 'string' || logicalType === 'large_string'
-    ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+    ? utf8Decoder
     : undefined;
   const values: (string | Uint8Array)[] = [];
   for (let index = 0; index < count; index += 1) {
@@ -1286,7 +1288,7 @@ function decodeDictionaryScalar(
   if (logicalType === 'null') return null;
   if (logicalType === 'string' || logicalType === 'large_string') {
     try {
-      return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+      return utf8Decoder.decode(bytes);
     } catch (error) {
       throw new LanceError('CORRUPT_FILE', 'Dictionary string contains invalid UTF-8', { cause: error });
     }
@@ -4237,7 +4239,7 @@ function decodePlanarPerValueConstantScalar(
   }
   if (logicalType === 'binary' || logicalType === 'large_binary' || logicalType === 'json') return scalar.slice();
   try {
-    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(scalar);
+    return utf8Decoder.decode(scalar);
   } catch (error) {
     throw new LanceError('CORRUPT_FILE', 'Planar per-value Constant string contains invalid UTF-8', { cause: error });
   }
@@ -5187,7 +5189,7 @@ async function decodePlanarChunkedScalarChunk(
   const compressedValues = await decodePlanarChunkedVariableBytes(reader, layout, chunkItems, leafBuffers);
   const values: LancePrimitiveValue[] = [];
   const decoder = logicalType === 'string' || logicalType === 'large_string'
-    ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+    ? utf8Decoder
     : undefined;
   for (let index = 0; index < itemCount; index += 1) {
     const encoded = compressedValues[index]!;
@@ -8269,7 +8271,7 @@ function decodePlanarFixedLengthVariableScalar(
 ): LancePrimitiveValue {
   if (logicalType === 'binary' || logicalType === 'large_binary' || logicalType === 'json') return encoded.slice();
   try {
-    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(encoded);
+    return utf8Decoder.decode(encoded);
   } catch (error) {
     throw new LanceError('CORRUPT_FILE', 'Planar fixed-length string contains invalid UTF-8', { cause: error });
   }
@@ -8811,7 +8813,7 @@ async function decodeVariablePackedField(
     const decoded = decodeFsstValue(compressed, parseFsstSymbolTable(symbolTable));
     if (field.logicalType === 'binary' || field.logicalType === 'large_binary' || field.logicalType === 'json') return decoded;
     try {
-      return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(decoded);
+      return utf8Decoder.decode(decoded);
     } catch (error) {
       throw new LanceError('CORRUPT_FILE', `Packed FSST string field ${field.name} contains invalid UTF-8`, { cause: error });
     }
@@ -8868,7 +8870,7 @@ async function decodeVariablePackedField(
   }
   if (field.logicalType === 'binary' || field.logicalType === 'large_binary' || field.logicalType === 'json') return bytes.slice();
   try {
-    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    return utf8Decoder.decode(bytes);
   } catch (error) {
     throw new LanceError('CORRUPT_FILE', `Packed string field ${field.name} contains invalid UTF-8`, { cause: error });
   }
@@ -10563,7 +10565,7 @@ async function decodeLegacyBinaryEncoding(
   }
   const decoded: LancePrimitiveValue[] = [];
   const textDecoder = logicalType === 'string' || logicalType === 'large_string'
-    ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+    ? utf8Decoder
     : undefined;
   let previousEnd = 0n;
   for (const index of indices) {
@@ -10742,7 +10744,7 @@ async function decodeLegacyFsstEncoding(
     reader, columnIndex, pageIndex, binaryEncoding, 'binary', numRows, depth + 1,
   );
   const textDecoder = logicalType === 'string' || logicalType === 'large_string'
-    ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+    ? utf8Decoder
     : undefined;
   return compressedValues.map((compressed) => {
     if (compressed === null) return null;
@@ -10794,7 +10796,7 @@ async function decodeLegacyFixedSizeBinaryEncoding(
   }
   const byteCount = Number(byteWidth);
   const textDecoder = logicalType === 'string' || logicalType === 'large_string'
-    ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+    ? utf8Decoder
     : undefined;
   const values: LancePrimitiveValue[] = [];
   for (let row = 0; row < rowCount; row += 1) {
@@ -11123,7 +11125,7 @@ async function decodeLegacyArrayEncoding(
     if (isVariableWidthType(logicalType)) {
       if (logicalType === 'string' || logicalType === 'large_string') {
         try {
-          scalar = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(value);
+          scalar = utf8Decoder.decode(value);
         } catch (error) {
           throw new LanceError('CORRUPT_FILE', 'Legacy string constant contains invalid UTF-8', { cause: error });
         }

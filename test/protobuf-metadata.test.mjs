@@ -41,6 +41,8 @@ test('rejects malformed protobuf fields and mismatched accessors', () => {
   assert.throws(() => asInteger(text, 'text'), { lanceCode: 'CORRUPT_FILE' });
   assert.throws(() => asString(text, 'text'), { lanceCode: 'CORRUPT_FILE' });
   assert.throws(() => asString(integer, 'integer'), { lanceCode: 'CORRUPT_FILE' });
+  const [next] = readProtoFields(string(3, '\uFEFFhello'));
+  assert.equal(asString(next, 'next'), '\uFEFFhello');
 });
 
 test('parses column ranges and page encoding variants', () => {

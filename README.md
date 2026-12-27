@@ -35,18 +35,19 @@ try {
   const table = tableFromArrays({ score: new Int32Array([12, 34]) });
   const dataset = await createLanceDataset(new NodeLanceStorage(dir), table);
   console.log("Rows:", String(await dataset.countRows()));
+  let total = 0;
   for await (const score of dataset.scanPrimitiveColumn(0)) {
-    console.log(score);
+    total += Number(score);
   }
+  console.log("Total:", total);
 } finally {
   await rm(dir, { recursive: true, force: true });
 }
 ```
 
-The output is `Rows: 2`, followed by `12` and `34` on separate lines.
-`countRows()` gives the dataset size. The scan uses the zero-based index
-of `score` and yields one value at a time. You can compute a running total
-inside the loop while keeping only the current sum in memory.
+The output is `Rows: 2` and `Total: 46`. The scan uses the zero-based
+index of `score` and yields one value at a time. The running total takes
+the same amount of memory as the row count grows.
 
 See the [quick-start and API guide](docs/guide.md) for storage setup, scans,
 SQL, vector search, full-text indexes, table writes, and catalogs. The
