@@ -44,6 +44,9 @@ try {
 ```
 
 The output is `Rows: 2`, followed by `12` and `34` on separate lines.
+`countRows()` gives the dataset size. The scan uses the zero-based index
+of `score` and yields one value at a time. You can compute a running total
+inside the loop while keeping only the current sum in memory.
 
 See the [quick-start and API guide](docs/guide.md) for storage setup, scans,
 SQL, vector search, full-text indexes, table writes, and catalogs. The
