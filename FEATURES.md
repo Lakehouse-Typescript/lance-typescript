@@ -11,7 +11,7 @@
 ## Search records
 
 - Find nearby vectors and search text fields for matching terms.
-- Use full-text and vector search alongside structured table queries.
+- [Combine filtered text and vector results](docs/guide.md#combine-text-and-vector-search) with reciprocal rank fusion.
 
 ## Choose a storage layer
 

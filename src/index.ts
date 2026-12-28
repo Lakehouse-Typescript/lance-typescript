@@ -62,6 +62,7 @@ export { LanceDataset } from './table/dataset.js';
 export { LanceQueryEngine } from './table/query-engine.js';
 export type { LanceQueryEngineOptions, LanceQueryOptions } from './table/query-engine.js';
 export { DEFAULT_MAX_DELETION_FILE_BYTES } from './table/dataset.js';
+export type { LanceHybridQuery, LanceHybridSearchOptions } from './table/hybrid-search.js';
 export type { LanceVectorMetric, LanceVectorQuery, LanceVectorSearchOptions } from './table/vector-index-search.js';
 export type {
   LanceFtsBooleanQuery,

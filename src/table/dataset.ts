@@ -1,4 +1,5 @@
 import { LanceError } from '../errors.js';
+import { fuseLanceRanks, type LanceHybridQuery, type LanceHybridSearchOptions } from './hybrid-search.js';
 import { decodeLanceJsonText } from './jsonb.js';
 import { parseLanceDecimalType } from '../file/decimal.js';
 import { encodeFloat16 } from '../file/float16.js';
@@ -10400,6 +10401,60 @@ export class LanceDataset {
     return addresses;
   }
 
+  /** Rank the union of filtered text and vector candidates using reciprocal rank fusion. */
+  async searchHybrid(
+    query: LanceHybridQuery,
+    options: LanceHybridSearchOptions = {},
+  ): Promise<RecordBatch> {
+    if (query?.text == null || query.vector == null || !Number.isSafeInteger(query.text.fieldId) ||
+        !Number.isSafeInteger(query.vector.fieldId) || options === null || typeof options !== 'object') {
+      throw new LanceError('INVALID_ARGUMENT', 'Hybrid search requires text and vector queries with field ids');
+    }
+    options.signal?.throwIfAborted();
+    const { k = 10, candidateLimit = k, rrfK = 60 } = options;
+    if (!Number.isSafeInteger(k) || k < 1 || k > 1_000_000 ||
+        !Number.isSafeInteger(candidateLimit) || candidateLimit < k || candidateLimit > 1_000_000) {
+      throw new LanceError('INVALID_ARGUMENT', 'Hybrid search requires 1 <= k <= candidateLimit <= 1000000');
+    }
+    if (!Number.isSafeInteger(rrfK) || rrfK < 0 || rrfK > 1_000_000) {
+      throw new LanceError('INVALID_ARGUMENT', 'Hybrid search rrfK must be an integer from 0 through 1000000');
+    }
+    const fieldIds = options.fieldIds === undefined
+      ? this.manifest.fields.filter((field) => field.parentId === -1).map((field) => field.id)
+      : options.fieldIds;
+    if (!Array.isArray(fieldIds) || fieldIds.length === 0 || new Set(fieldIds).size !== fieldIds.length) {
+      throw new LanceError('INVALID_ARGUMENT', 'Hybrid search requires distinct output field ids');
+    }
+    for (const id of fieldIds) {
+      const field = scanField(this.manifest.fields, id);
+      if (field === undefined || ['_score', '_distance', '_relevance_score'].includes(field.name)) {
+        throw new LanceError('INVALID_ARGUMENT', 'Hybrid search requires valid, non-reserved output fields');
+      }
+    }
+    const values = vectorQueryValues(query.vector.query);
+    if (!Array.isArray(values) || !Array.from(values).every(Number.isFinite)) {
+      throw new LanceError('INVALID_ARGUMENT', 'Hybrid search requires a finite vector');
+    }
+    const addresses = await this.searchFilterAddresses(options);
+    const io = options.signal === undefined ? {} : { signal: options.signal };
+    const text = await this.searchFtsCandidates(query.text.fieldId, query.text.query,
+      { ...io, k: candidateLimit, fieldIds }, addresses);
+    const vectors = await this.searchVectorCandidates(query.vector.fieldId, values,
+      { ...options, k: candidateLimit, fieldIds }, true, addresses);
+    options.signal?.throwIfAborted();
+    const hits = fuseLanceRanks(text.pageCandidates, vectors.candidates, vectors.selectedIndices, k, rrfK);
+    const rows = await this.take(hits.map((hit) => hit.rowIndex), fieldIds, io);
+    const fields = [...rows.schema.fields, makeField('_score', 'float32', true),
+      makeField('_distance', 'float32', true), makeField('_relevance_score', 'float64', false)];
+    const columns: ArrowVector[] = rows.schema.fields.map((_, index) => rows.getChildAt(index)!);
+    columns.push(
+      vectorFromArray(hits.map((hit) => hit.score), 'float32'),
+      vectorFromArray(hits.map((hit) => hit.distance), 'float32'),
+      vectorFromArray(hits.map((hit) => hit.relevance), 'float64'),
+    );
+    return makeArrowRecordBatch(makeSchema(fields), columns, hits.length);
+  }
+
   /** Searches a text field and returns the highest-scoring projected rows. */
   async searchFts(
     fieldId: number,
@@ -10416,6 +10471,34 @@ export class LanceDataset {
     query: LanceFtsQuery,
     options: LanceFtsSearchPageOptions = {},
   ): Promise<LanceFtsSearchPage> {
+    const { pageCandidates, fieldIds, nextCursor } = await this.searchFtsCandidates(fieldId, query, options);
+    const selectedRows = await this.take(
+      pageCandidates.map((candidate) => candidate.rowIndex),
+      fieldIds,
+      options.signal === undefined ? {} : { signal: options.signal },
+    );
+    const scoreField = makeField('_score', 'float32', false);
+    const arrowFields = [...selectedRows.schema.fields, scoreField];
+    const arrowSchema = makeSchema(arrowFields);
+    const vectors: ArrowVector<ArrowDataType>[] = [];
+    for (let index = 0; index < selectedRows.numCols; index += 1) {
+      const vector = selectedRows.getChildAt(index);
+      if (vector === null) throw new LanceError('INTERNAL_ERROR', 'Selected FTS result is missing an output column');
+      vectors.push(vector as ArrowVector<ArrowDataType>);
+    }
+    vectors.push(vectorFromArray(pageCandidates.map((candidate) => candidate.score), 'float32') as ArrowVector<ArrowDataType>);
+    return {
+      batch: makeArrowRecordBatch(arrowSchema, vectors, pageCandidates.length),
+      ...(nextCursor === undefined ? {} : { nextCursor }),
+    };
+  }
+
+  private async searchFtsCandidates(
+    fieldId: number,
+    query: LanceFtsQuery,
+    options: LanceFtsSearchPageOptions,
+    preparedFilterAddresses?: ReadonlySet<bigint>,
+  ) {
     const field = this.manifest.fields.find((candidate) => candidate.id === fieldId);
     if (field === undefined || field.kind !== 'leaf' || field.parentId !== -1 ||
         (field.logicalType !== 'string' && field.logicalType !== 'large_string')) {
@@ -10561,7 +10644,7 @@ export class LanceDataset {
       filter: options.filter ?? (options.predicate === undefined ? undefined : { kind: 'predicate', predicate: options.predicate }),
     });
     const searchAfter = decodeLanceFtsSearchAfter(options.searchAfter, fingerprint);
-    const filterAddresses = await this.searchFilterAddresses(options);
+    const filterAddresses = preparedFilterAddresses ?? await this.searchFilterAddresses(options);
 
     const indexMetadata = [...this.indices]
       .filter((metadata) => metadata.datasetVersion <= this.version && metadata.fields.includes(fieldId) &&
@@ -10931,25 +11014,7 @@ export class LanceDataset {
     const nextCursor = hasMore && pageCandidates.length > 0
       ? encodeLanceFtsSearchAfter(pageCandidates[pageCandidates.length - 1]!, fingerprint)
       : undefined;
-    const selectedRows = await this.take(
-      pageCandidates.map((candidate) => candidate.rowIndex),
-      fieldIds,
-      options.signal === undefined ? {} : { signal: options.signal },
-    );
-    const scoreField = makeField('_score', 'float32', false);
-    const arrowFields = [...selectedRows.schema.fields, scoreField];
-    const arrowSchema = makeSchema(arrowFields);
-    const vectors: ArrowVector<ArrowDataType>[] = [];
-    for (let index = 0; index < selectedRows.numCols; index += 1) {
-      const vector = selectedRows.getChildAt(index);
-      if (vector === null) throw new LanceError('INTERNAL_ERROR', 'Selected FTS result is missing an output column');
-      vectors.push(vector as ArrowVector<ArrowDataType>);
-    }
-    vectors.push(vectorFromArray(pageCandidates.map((candidate) => candidate.score), 'float32') as ArrowVector<ArrowDataType>);
-    return {
-      batch: makeArrowRecordBatch(arrowSchema, vectors, pageCandidates.length),
-      ...(nextCursor === undefined ? {} : { nextCursor }),
-    };
+    return { pageCandidates, fieldIds, nextCursor };
   }
 
   /** Searches a FixedSizeList vector field and returns the nearest projected rows. */
@@ -11026,6 +11091,23 @@ export class LanceDataset {
     useIndex: boolean,
     preparedFilterAddresses?: ReadonlySet<bigint>,
   ): Promise<RecordBatch> {
+    const { selectedIndices, fieldIds, candidates } = await this.searchVectorCandidates(
+      fieldId, query, options, useIndex, preparedFilterAddresses,
+    );
+    return this.takeVectorResults(selectedIndices, fieldIds, candidates, options.signal);
+  }
+
+  private async searchVectorCandidates(
+    fieldId: number,
+    query: readonly number[],
+    options: LanceVectorSearchOptions,
+    useIndex: boolean,
+    preparedFilterAddresses?: ReadonlySet<bigint>,
+  ): Promise<{
+    selectedIndices: readonly bigint[];
+    fieldIds: readonly number[];
+    candidates: readonly LanceVectorCandidate[];
+  }> {
     const field = this.manifest.fields.find((candidate) => candidate.id === fieldId);
     if (field === undefined || field.kind !== 'leaf') {
       throw new LanceError('INVALID_ARGUMENT', `Lance dataset has no vector field id ${fieldId}`);
@@ -11292,7 +11374,7 @@ export class LanceDataset {
           const vector = vectorAt(column, index);
           const distance = vector === undefined ? NaN : lanceVectorDistance(query, vector, metric);
           if (!Number.isFinite(distance)) {
-            if (recheckCosine) return this.searchVectorInternal(fieldId, query, { ...options, metric: 'cosine' }, false, filterAddresses);
+            if (recheckCosine) return this.searchVectorCandidates(fieldId, query, { ...options, metric: 'cosine' }, false, filterAddresses);
             continue;
           }
           refined.add({ rowAddress: candidates[start + index]!.rowAddress, distance });
@@ -11309,12 +11391,12 @@ export class LanceDataset {
         for (let index = 0; index < batch.numRows; index += 1) {
           const vector = vectorAt(column, index);
           if (vector === undefined || !Number.isFinite(lanceVectorDistance(query, vector, 'cosine'))) {
-            return this.searchVectorInternal(fieldId, query, { ...options, metric: 'cosine' }, false, filterAddresses);
+            return this.searchVectorCandidates(fieldId, query, { ...options, metric: 'cosine' }, false, filterAddresses);
           }
         }
       }
     }
-    return this.takeVectorResults(selectedIndices, fieldIds, candidates, options.signal);
+    return { selectedIndices, fieldIds, candidates };
   }
 
   private async takeVectorResults(

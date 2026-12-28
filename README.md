@@ -39,4 +39,4 @@ Run `node --experimental-strip-types scores.mts`. You’ll see `Rows: 2` and `To
 
 ## Guides
 
-[Search and index datasets](docs/guide.md) · [Read from S3](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/GUIDE.md#read-compressed-objects-from-s3) · [Inspect a file](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/GUIDE.md#inspect-a-single-file) · [Development](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/GUIDE.md#development)
+[Hybrid text and vector search](docs/guide.md#combine-text-and-vector-search) · [Search and index datasets](docs/guide.md) · [Read from S3](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/GUIDE.md#read-compressed-objects-from-s3) · [Inspect a file](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/GUIDE.md#inspect-a-single-file) · [Development](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/GUIDE.md#development)

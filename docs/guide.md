@@ -13,6 +13,7 @@ Storage.
 - [Read a table](#read-a-table)
 - [Read an HTTP-hosted table](#read-an-http-hosted-table)
 - [Search vectors](#search-vectors)
+- [Combine text and vector search](#combine-text-and-vector-search)
 - [Run SQL queries](#run-sql-queries)
 - [Tokenize text for full-text search](#tokenize-text-for-full-text-search)
 - [Create a full-text index](#create-a-full-text-index)
@@ -301,6 +302,42 @@ For an existing IVF_FLAT index, probing every partition also gives a reference.
 Quantized indexes benefit from a separate full-vector baseline.
 Choose the smallest probe count that meets your recall target and check its
 p95 latency with a larger query sample. Repeat after substantial data changes.
+
+## Combine text and vector search
+
+Use `dataset.searchHybrid` with the same text clauses and vectors accepted by
+`searchFts` and `searchVector`. For a table with a string `body`, a three-dimensional
+`embedding` and an integer `tenant`, retrieve up to 40 candidates per search and
+return the best ten results for tenant 7.
+
+```ts
+const fields = new Map(dataset.schema.map((field) => [field.name, field.id]));
+const rows = await dataset.searchHybrid({
+  text: { fieldId: fields.get('body')!, query: { match: { terms: 'red apple' } } },
+  vector: { fieldId: fields.get('embedding')!, query: [0.12, 0.34, 0.56] },
+}, {
+  predicate: { fieldId: fields.get('tenant')!, operator: 'eq', value: 7 },
+  k: 10,
+  candidateLimit: 40,
+  fieldIds: [-3, fields.get('body')!],
+});
+for (const row of rows) console.log(row._rowid, row.body, row._relevance_score);
+```
+
+The two searches share a snapshot and apply the same `predicate` or `filter`
+before selecting candidates. Both use compatible indexes and scan uncovered rows.
+Each candidate contributes `1 / (rrfK + rank)` with ranks starting at one.
+The result combines contributions for each matching row, orders by descending sum
+and breaks ties by ascending physical row address. Project field ID `-3` for
+`_rowid`, which uses stable row IDs when the dataset enables them.
+
+The Arrow batch includes the requested fields, nullable float32 `_score` and
+`_distance` from the two searches, and float64 `_relevance_score`.
+A null source value means that row appeared only in the other candidate list.
+The default `k` is 10 and `candidateLimit` defaults to `k`. Choose integers
+with `1 <= k <= candidateLimit <= 1000000` and `0 <= rrfK <= 1000000`
+(default 60). Vector options such as `nprobes`, `ef`, `metric` and `refineFactor`
+apply to the candidate limit. Pass an `AbortSignal` as `signal` to cancel the search.
 
 ## Run SQL queries
 
