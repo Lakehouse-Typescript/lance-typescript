@@ -65,6 +65,8 @@
     "dist",
     "!dist/**/*.map",
     "README.md",
+    "FEATURES.md",
+    "GUIDE.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES",
     "docs"
