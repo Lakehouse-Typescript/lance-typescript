@@ -40,7 +40,8 @@ function jsonArrowType(type: ArrowDataType): LanceJsonArrowDataType {
   if (typeof type === 'string') {
     return { type: type === 'largeBinary' ? 'large_binary' : type === 'largeUtf8' ? 'large_utf8' : type };
   }
-  switch (type.kind) {
+  const kind = type.kind;
+  switch (kind) {
     case 'decimal': return { type: `decimal${type.bitWidth}`, length: type.precision * 1000 + type.scale };
     case 'time': return { type: type.unit === 's' || type.unit === 'ms' ? 'time32' : 'time64' };
     case 'timestamp':
@@ -57,6 +58,7 @@ function jsonArrowType(type: ArrowDataType): LanceJsonArrowDataType {
       return { type: 'map', fields: [jsonArrowField(type.child)] };
     case 'duration': return { type: type.unit === 'us' ? 'duration' : `duration:${type.unit}` };
   }
+  throw new LanceError('UNSUPPORTED_FEATURE', `Arrow type ${kind} has no Lance namespace JSON representation`);
 }
 
 function metadataMap(metadata: ReadonlyMap<string, Uint8Array>): Record<string, string> | undefined {
