@@ -231,8 +231,12 @@ Rows retain input query order, and each query's rows use the same ranking as
 `searchVector`. The result table includes the selected fields, `_distance`, and
 `query_index`. An empty query array returns an empty table with that schema.
 
-Vector queries also accept `Float32Array` and `Float64Array`. Use `predicate`
-or `filter` to restrict rows before ranking, following the same scalar rules as
+Vector queries accept arrays, `Float32Array` and `Float64Array` with one finite
+number per dimension. Single, batch and hybrid searches copy the coordinates
+when called, so you can immediately reuse the input buffers. For large batches,
+memory for the copies scales with the total number of coordinates.
+
+Use `predicate` or `filter` to restrict rows before ranking, following the same scalar rules as
 `scanBatches`.
 
 ```ts
@@ -356,13 +360,19 @@ scalar field comparisons in their `WHERE` clauses, `IS NULL` and `IS NOT NULL`,
 and Boolean `AND`, `OR`, and `NOT` expressions with parentheses. SQL filters
 use SQL null semantics, and simple scalar predicates use the dataset's
 index-aware scan path. Date and timestamp fields accept ISO strings or typed
-`DATE` and `TIMESTAMP` literals. Timestamps accept offsets and up to nine
-fractional digits. Unzoned literals use UTC. `ORDER BY` supports top-level
+`DATE` and `TIMESTAMP` literals in `WHERE` and `HAVING`. Timestamps accept offsets
+and up to nine fractional digits. Unzoned literals use UTC. Comparisons keep the
+literal's full precision. For example, a millisecond timestamp at midnight
+matches `stamp < TIMESTAMP '1970-01-01 00:00:00.000500Z'` on January 1, 1970.
+`ORDER BY` supports top-level
 scalar fields, expressions, output aliases, `ASC`/`DESC`, and `NULLS FIRST`/`NULLS LAST`;
 default null placement follows DataFusion. Grouped queries support scalar
 `GROUP BY` keys, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, and boolean comparisons in
 `HAVING`. `COUNT` returns UInt64. For integer and floating-point inputs, `AVG`
 returns Float64 and `SUM` returns checked Int64/UInt64 or Float64 values.
+Integer inputs accumulate exactly across batches. `SUM` checks the final total
+against the result type. `AVG` rounds the exact integer mean once to the
+nearest Float64, with ties to even.
 Decimal `SUM` and `AVG` on fields preserve exact decimal values and
 widen the result precision. Decimal averages round half away from zero.
 Grouped queries can order by group keys or aggregate expressions. Queries also

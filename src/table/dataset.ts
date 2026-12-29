@@ -274,8 +274,24 @@ function fixedSizeListType(logicalType: string): FixedSizeListType | undefined {
   return { itemType: match[1]!, dimension };
 }
 
-function vectorQueryValues(query: LanceVectorQuery): readonly number[] {
-  return query instanceof Float32Array || query instanceof Float64Array ? Array.from(query) : query;
+// Save exactly the coordinates we validated before a scan can yield to its caller.
+function vectorQueryValues(query: LanceVectorQuery, dimension?: number): readonly number[] {
+  if ((!Array.isArray(query) && !(query instanceof Float32Array) && !(query instanceof Float64Array)) ||
+      (dimension !== undefined && query.length !== dimension)) {
+    throw new LanceError('INVALID_ARGUMENT', dimension === undefined
+      ? 'Vector query must be an array of finite numbers'
+      : `Each vector query must contain ${dimension} finite numbers`);
+  }
+  const values: number[] = [];
+  const length = query.length;
+  for (let i = 0; i < length; i++) {
+    const value = query[i];
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw new LanceError('INVALID_ARGUMENT', `Vector query requires a finite number at position ${i}`);
+    }
+    values.push(value);
+  }
+  return values;
 }
 
 function vectorCandidateLimit(k: number, factor: number | undefined): number {
@@ -10432,9 +10448,6 @@ export class LanceDataset {
       }
     }
     const values = vectorQueryValues(query.vector.query);
-    if (!Array.isArray(values) || !Array.from(values).every(Number.isFinite)) {
-      throw new LanceError('INVALID_ARGUMENT', 'Hybrid search requires a finite vector');
-    }
     const addresses = await this.searchFilterAddresses(options);
     const io = options.signal === undefined ? {} : { signal: options.signal };
     const text = await this.searchFtsCandidates(query.text.fieldId, query.text.query,
@@ -11119,8 +11132,7 @@ export class LanceDataset {
     ].includes(vectorType.itemType)) {
       throw new LanceError('INVALID_ARGUMENT', `Lance field ${fieldId} is not a floating-point FixedSizeList vector`);
     }
-    if (!Array.isArray(query) || query.length !== vectorType.dimension ||
-        query.some((value) => typeof value !== 'number' || !Number.isFinite(value))) {
+    if (query.length !== vectorType.dimension) {
       throw new LanceError('INVALID_ARGUMENT', `Vector query must contain ${vectorType.dimension} finite numbers`);
     }
     const k = options.k ?? 10;
@@ -11422,14 +11434,14 @@ export class LanceDataset {
   private async searchExactVectorGroup(
     field: LanceManifest['fields'][number],
     vectorType: FixedSizeListType,
-    queries: readonly LanceVectorQuery[],
+    queries: readonly (readonly number[])[],
     fieldIds: readonly number[],
     filterAddresses: ReadonlySet<bigint> | undefined,
     options: LanceVectorSearchOptions,
   ): Promise<RecordBatch[]> {
     const metric = options.metric ?? 'l2';
     const searches = queries.map((query) => ({
-      query: vectorQueryValues(query),
+      query,
       topK: new LanceVectorTopK<LanceVectorCandidate & { rowIndex: bigint }>(options.k ?? 10),
     }));
     let visibleStart = 0n;
@@ -11482,13 +11494,9 @@ export class LanceDataset {
     ].includes(vectorType.itemType)) {
       throw new LanceError('INVALID_ARGUMENT', `Lance field ${fieldId} is not a floating-point FixedSizeList vector`);
     }
-    for (const query of queries) {
-      if ((!Array.isArray(query) && !(query instanceof Float32Array) && !(query instanceof Float64Array)) ||
-          query.length !== vectorType.dimension ||
-          query.some((value) => typeof value !== 'number' || !Number.isFinite(value))) {
-        throw new LanceError('INVALID_ARGUMENT', `Each vector query must contain ${vectorType.dimension} finite numbers`);
-      }
-    }
+    options.signal?.throwIfAborted();
+    const snapshots: (readonly number[])[] = [];
+    for (const query of queries) snapshots.push(vectorQueryValues(query, vectorType.dimension));
 
     const k = options.k ?? 10;
     const requestedNprobes = options.nprobes ?? 20;
@@ -11523,7 +11531,7 @@ export class LanceDataset {
     const filterAddresses = await this.searchFilterAddresses(options);
 
     const queryIndexField = makeField('query_index', 'int32', false);
-    if (queries.length === 0) {
+    if (snapshots.length === 0) {
       const emptyRows = await this.take(
         [],
         fieldIds,
@@ -11560,18 +11568,17 @@ export class LanceDataset {
     };
 
     // Indexed queries can probe different partitions or inherit the index metric.
-    // For exact scans, bound the heaps, query copies and projected vector values.
+    // For exact scans, bound the heaps and projected vector values.
     const valuesPerQuery = vectorType.dimension * (fieldIds.includes(fieldId) ? k + 1 : 1);
     const groupSize = this.vectorIndexCandidates(fieldId).length > 0 ? 1 : Math.max(1, Math.min(
       64, Math.floor(65_536 / k), Math.floor(1_048_576 / valuesPerQuery),
     ));
-    for (let start = 0; start < queries.length; start += groupSize) {
+    for (let start = 0; start < snapshots.length; start += groupSize) {
       options.signal?.throwIfAborted();
-      if (groupSize === 1 || start + 1 === queries.length) {
-        const values = vectorQueryValues(queries[start]!);
-        addResult(await this.searchVectorInternal(fieldId, values, options, true, filterAddresses));
+      if (groupSize === 1 || start + 1 === snapshots.length) {
+        addResult(await this.searchVectorInternal(fieldId, snapshots[start]!, options, true, filterAddresses));
       } else {
-        const group = await this.searchExactVectorGroup(field, vectorType, queries.slice(start, start + groupSize),
+        const group = await this.searchExactVectorGroup(field, vectorType, snapshots.slice(start, start + groupSize),
           fieldIds, filterAddresses, options);
         for (const result of group) addResult(result);
       }

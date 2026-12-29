@@ -667,8 +667,15 @@ class SelectParser {
     return false;
   }
 
+  private parseHavingOperand(): SqlExpression {
+    if ((this.isWord('timestamp') || this.isWord('date')) && this.tokens[this.position + 1]?.kind === 'string') {
+      return { kind: 'literal', value: this.parseLiteral() };
+    }
+    return this.parseExpression();
+  }
+
   private parseHavingPredicate(): SqlHaving {
-    const left = this.parseExpression();
+    const left = this.parseHavingOperand();
     if (this.consumeWord('is')) {
       const negate = this.consumeWord('not');
       this.expectWord('null');
@@ -682,7 +689,7 @@ class SelectParser {
     const operator = operators[token.value];
     if (operator === undefined) throw sqlError('supports scalar comparisons and IS NULL in HAVING', token.offset);
     this.position += 1;
-    return { kind: 'predicate', left, operator, right: this.parseExpression() };
+    return { kind: 'predicate', left, operator, right: this.parseHavingOperand() };
   }
 
   private parseTableReference(): { readonly tableName: string; readonly tableAlias?: string } {
@@ -949,6 +956,8 @@ interface SqlHavingComparison {
   readonly logicalType: string;
   readonly leftValue?: Exclude<LancePrimitiveValue, null>;
   readonly rightValue?: Exclude<LancePrimitiveValue, null>;
+  /** A timestamp literal between ticks sorts above its floor. */
+  readonly tieBreak?: -1 | 1;
 }
 
 type ResolvedSqlHaving =
@@ -1710,7 +1719,12 @@ function decimalLiteralValue(value: string, logicalType: string): bigint {
   return unscaled;
 }
 
-function temporalLiteralValue(value: string, logicalType: string, kind: SqlLiteral['kind']): number | bigint {
+/** A literal strictly between two consecutive ticks of the stored timestamp unit. */
+interface BetweenTicks {
+  readonly floor: bigint;
+}
+
+function temporalLiteralValue(value: string, logicalType: string, kind: SqlLiteral['kind']): number | bigint | BetweenTicks {
   const timestamp = /^timestamp:(s|ms|us|ns)(?::|$)/u.exec(logicalType);
   const dateType = logicalType === 'date32:day' || logicalType === 'date64:ms';
   if ((!dateType && timestamp === null) || (dateType && kind === 'timestamp')) {
@@ -1747,13 +1761,15 @@ function temporalLiteralValue(value: string, logicalType: string, kind: SqlLiter
   const unit = timestamp![1]!;
   const digits = unit === 's' ? 0 : unit === 'ms' ? 3 : unit === 'us' ? 6 : 9;
   const scale = 10n ** BigInt(digits);
-  const fraction = BigInt((match[7] ?? '').padEnd(digits, '0').slice(0, digits) || '0');
+  const fractionalDigits = match[7] ?? '';
+  const fraction = BigInt(fractionalDigits.padEnd(digits, '0').slice(0, digits) || '0');
   const result = (BigInt(milliseconds / 1000) - BigInt(offsetSeconds)) * scale + fraction;
   if (result < SQL_INT64_MIN || result > SQL_INT64_MAX) throw sqlError(`timestamp exceeds the range of ${logicalType}`);
-  return result;
+  // Starting with a whole UTC second gives the floor even before the epoch.
+  return /[1-9]/u.test(fractionalDigits.slice(digits)) ? { floor: result } : result;
 }
 
-function convertLiteral(literal: SqlLiteral, logicalType: string): bigint | number | boolean | string {
+function convertLiteral(literal: SqlLiteral, logicalType: string): bigint | number | boolean | string | BetweenTicks {
   if (literal.kind === 'null') throw sqlError('uses NULL only with IS NULL or IS NOT NULL');
   if (literal.kind === 'boolean') {
     if (logicalType !== 'bool') throw sqlError(`boolean literal does not match field type ${logicalType}`);
@@ -1794,6 +1810,11 @@ function convertLiteral(literal: SqlLiteral, logicalType: string): bigint | numb
 interface SqlResolvedPredicateField {
   readonly fieldId: number;
   readonly logicalType: string;
+}
+
+function impossibleTimestampEquality(fieldId: number): LanceScalarPredicateExpression {
+  // An impossible bound keeps NULL comparisons unknown, including under NOT.
+  return { kind: 'predicate', predicate: { fieldId, operator: 'lt', value: SQL_INT64_MIN } };
 }
 
 function toPredicateExpression(
@@ -1849,7 +1870,9 @@ function toPredicateExpression(
     const containsNull = where.values.some((value) => value.kind === 'null');
     const values = where.values
       .filter((value) => value.kind !== 'null')
-      .map((value) => convertLiteral(value, field.logicalType));
+      .map((value) => convertLiteral(value, field.logicalType))
+      .filter((value) => typeof value !== 'object');
+    if (values.length === 0 && !containsNull) return impossibleTimestampEquality(field.fieldId);
     const predicate: LanceScalarPredicate = { fieldId: field.fieldId, operator: 'in', values };
     assertScalarPredicate(predicate, field.logicalType);
     return {
@@ -1891,10 +1914,26 @@ function toPredicateExpression(
     return where.operator === 'neq' ? { kind: 'not', child: unknown } : unknown;
   }
   const operator = where.operator === 'neq' ? 'eq' : where.operator;
+  const value = convertLiteral(where.value, field.logicalType);
+  if (typeof value === 'object') {
+    if (operator === 'eq') {
+      const equality = impossibleTimestampEquality(field.fieldId);
+      return where.operator === 'neq' ? { kind: 'not', child: equality } : equality;
+    }
+    // Both strict and inclusive comparisons use the same bound between ticks.
+    return {
+      kind: 'predicate',
+      predicate: {
+        fieldId: field.fieldId,
+        operator: operator === 'lt' || operator === 'lte' ? 'lte' : 'gt',
+        value: value.floor,
+      },
+    };
+  }
   const predicate: LanceScalarPredicate = {
     fieldId: field.fieldId,
     operator,
-    value: convertLiteral(where.value, field.logicalType),
+    value,
   };
   assertScalarPredicate(predicate, field.logicalType);
   const expression: LanceScalarPredicateExpression = { kind: 'predicate', predicate };
@@ -2305,6 +2344,27 @@ function compareSqlRuntimeValues(left: SqlRuntimeValue, right: SqlRuntimeValue):
   throw sqlError('HAVING comparisons require compatible scalar values');
 }
 
+function sqlIntegerAverage(total: bigint, count: bigint): number {
+  const magnitude = total < 0n ? -total : total;
+  if (magnitude <= Number.MAX_SAFE_INTEGER && count <= Number.MAX_SAFE_INTEGER) {
+    return Number(total) / Number(count);
+  }
+  // Scale the exact ratio into [2^52, 2^53) so its integer quotient holds
+  // all 53 significand bits. Converting the total first can round twice.
+  let shift = 52 + count.toString(2).length - magnitude.toString(2).length;
+  let numerator = magnitude << BigInt(Math.max(0, shift));
+  const denominator = count << BigInt(Math.max(0, -shift));
+  if (numerator < (denominator << 52n)) {
+    numerator <<= 1n;
+    shift += 1;
+  }
+  const quotient = numerator / denominator;
+  const twiceRemainder = (numerator % denominator) * 2n;
+  const roundUp = twiceRemainder > denominator || (twiceRemainder === denominator && quotient % 2n === 1n);
+  const result = Number(roundUp ? quotient + 1n : quotient) * 2 ** -shift;
+  return total < 0n ? -result : result;
+}
+
 function sqlAggregateValue(row: SqlGroupedRow, definition: SqlAggregateDefinition): SqlRuntimeValue {
   const state = row.aggregateStates.get(definition.id);
   if (state === undefined) throw new LanceError('INTERNAL_ERROR', 'SQL aggregation lost an aggregate state');
@@ -2332,10 +2392,16 @@ function sqlAggregateValue(row: SqlGroupedRow, definition: SqlAggregateDefinitio
     return value;
   }
   if (definition.name === 'avg') {
-    const total = typeof state.total === 'bigint' ? Number(state.total) : state.total!;
-    return total / Number(state.count);
+    return typeof state.total === 'bigint'
+      ? sqlIntegerAverage(state.total, state.count)
+      : state.total! / Number(state.count);
   }
-  if (definition.name === 'sum') return state.total ?? null;
+  if (definition.name === 'sum') {
+    if (definition.valueKind === 'int64' || definition.valueKind === 'uint64') {
+      return sqlCheckedInteger(sqlIntegerValue(state.total), definition.valueKind);
+    }
+    return state.total ?? null;
+  }
   return state.extreme ?? null;
 }
 
@@ -2381,14 +2447,11 @@ function addSqlGroupedRow(
     state.count += 1n;
     state.hasValue = true;
     if (definition.name === 'sum' || definition.name === 'avg') {
-      if (definition.valueKind === 'decimal') {
-        state.total = (state.total as bigint | undefined ?? 0n) + sqlIntegerValue(value);
-      } else if (definition.name === 'avg' || definition.valueKind === 'float64') {
-        const number = typeof value === 'bigint' ? Number(value) : Number(value);
-        state.total = (state.total as number | undefined ?? 0) + number;
+      if (sqlExpressionNumericKind(definition.argument) === 'float64') {
+        state.total = (state.total as number | undefined ?? 0) + Number(value);
       } else {
-        const total = (state.total as bigint | undefined ?? 0n) + sqlIntegerValue(value);
-        state.total = sqlCheckedInteger(total, definition.valueKind as 'int64' | 'uint64');
+        // Integer and decimal inputs can cancel after a wide intermediate sum.
+        state.total = (state.total as bigint | undefined ?? 0n) + sqlIntegerValue(value);
       }
       continue;
     }
@@ -2459,10 +2522,16 @@ function resolveSqlHavingComparison(
   const rightLiteral = sqlHavingLiteral(right);
   if (leftLiteral?.kind === 'null' || rightLiteral?.kind === 'null') return undefined;
   if (leftType !== undefined && rightLiteral !== undefined) {
-    return { logicalType: leftType, rightValue: convertLiteral(rightLiteral, leftType) };
+    const value = convertLiteral(rightLiteral, leftType);
+    return typeof value === 'object'
+      ? { logicalType: leftType, rightValue: value.floor, tieBreak: -1 }
+      : { logicalType: leftType, rightValue: value };
   }
   if (rightType !== undefined && leftLiteral !== undefined) {
-    return { logicalType: rightType, leftValue: convertLiteral(leftLiteral, rightType) };
+    const value = convertLiteral(leftLiteral, rightType);
+    return typeof value === 'object'
+      ? { logicalType: rightType, leftValue: value.floor, tieBreak: 1 }
+      : { logicalType: rightType, leftValue: value };
   }
   if (leftType !== undefined && rightType !== undefined) {
     if (leftType !== rightType) throw sqlError('field comparisons require matching types');
@@ -2518,12 +2587,7 @@ function sqlEvaluateHaving(
     ? compareSqlRuntimeValues(left, right)
     : sqlPredicateValueComparison(left as LancePrimitiveValue, right as LancePrimitiveValue, having.comparison.logicalType);
   if (comparison === undefined) return null;
-  if (having.operator === 'eq') return comparison === 0;
-  if (having.operator === 'neq') return comparison !== 0;
-  if (having.operator === 'lt') return comparison < 0;
-  if (having.operator === 'lte') return comparison <= 0;
-  if (having.operator === 'gt') return comparison > 0;
-  return comparison >= 0;
+  return sqlComparisonTruth(having.operator, comparison === 0 ? having.comparison?.tieBreak ?? 0 : comparison);
 }
 
 function sqlGroupedProjectionSchema(
