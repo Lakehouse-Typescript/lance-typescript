@@ -53,6 +53,8 @@ for (const minor of [2, 3]) test(`keeps scans and selections consistent for alte
     const fragment = manifest.fragments[0];
     const file = fragment.files[0];
     const withFile = (patch) => ({ ...manifest, fragments: [{ ...fragment, files: [{ ...file, ...patch }] }] });
+    const labelId = manifest.fields.find((field) => field.name === 'label').id;
+    const profileId = manifest.fields.find((field) => field.name === 'profile').id;
     const changes = [];
     for (const key of ['fileMajorVersion', 'fileMinorVersion']) {
       for (const value of [0, 1, 2, 3, 4, 255]) {
@@ -108,6 +110,10 @@ for (const minor of [2, 3]) test(`keeps scans and selections consistent for alte
         }
         assert.equal(Boolean(scanError), Boolean(takeError),
           `${context}: scan ${scanError?.message ?? 'succeeded'}, take ${takeError?.message ?? 'succeeded'}`);
+        if (fields.includes(profileId) && !changed.fragments[0].files[0].fieldIds.includes(labelId)) {
+          assert.equal(scanError?.lanceCode, 'CORRUPT_FILE', context);
+          assert.equal(takeError?.lanceCode, 'CORRUPT_FILE', context);
+        }
         if (scanError) rejected += 1;
         else {
           accepted += 1;

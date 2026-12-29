@@ -48,17 +48,22 @@ export function lanceCosineDistance(left: readonly number[], right: readonly num
     leftSquared += a * a;
     rightSquared += b * b;
   }
-  const denominator = Math.sqrt(leftSquared) * Math.sqrt(rightSquared);
+  // For identical vectors, squaring the rounded length can move the distance
+  // to either side of zero. Reuse equal squared lengths directly.
+  const denominator = leftSquared === rightSquared
+    ? leftSquared
+    : Math.sqrt(leftSquared) * Math.sqrt(rightSquared);
   if (leftSquared >= MIN_NORMAL && rightSquared >= MIN_NORMAL &&
       Number.isFinite(dot) && Number.isFinite(denominator) && denominator > 0) {
-    return 1 - dot / denominator;
+    return Math.max(0, Math.min(2, 1 - dot / denominator));
   }
   if (left.every((value) => value === 0) || right.every((value) => value === 0)) return Number.NaN;
+  if (left.every((value, i) => Number.isFinite(value) && value === right[i])) return 0;
   const normalizedLeft = normalizeLanceVector(left);
   const normalizedRight = normalizeLanceVector(right);
   let similarity = 0;
   for (let index = 0; index < normalizedLeft.length; index += 1) {
     similarity += normalizedLeft[index]! * normalizedRight[index]!;
   }
-  return 1 - similarity;
+  return Math.max(0, Math.min(2, 1 - similarity));
 }

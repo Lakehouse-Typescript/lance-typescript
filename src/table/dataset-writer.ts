@@ -1,8 +1,10 @@
 import {
-  RecordBatch, Table, type Field as ArrowField, type DataType as ArrowDataType,
+  RecordBatch, Table, tableFromIPC, type Field as ArrowField, type DataType as ArrowDataType,
   type Metadata, type Vector as ArrowVector,
 } from 'arrow-typescript';
 import { LanceError } from '../errors.js';
+import { isArrowStream, readArrowStream, type ArrowStreamInput } from './arrow-stream.js';
+import { appendVectorRows, vectorDimensions, vectorField } from './arrow-vectors.js';
 import { uuidV4 } from '../uuid.js';
 import { lanceLogicalTypeUsesDecimal32Or64, parseLanceDecimalType } from '../file/decimal.js';
 import { encodeLanceJsonText } from './jsonb.js';
@@ -73,6 +75,7 @@ import {
 } from './manifest.js';
 import { writeLanceFragmentTreeSnapshot } from './fragment-tree-writer.js';
 import {
+  parseLanceRowIdSequence,
   writeLanceRowDatasetVersionRunSequence,
   writeLanceRowDatasetVersionSequence,
   writeLanceRowIdSequence,
@@ -280,11 +283,13 @@ async function publishLanceManifest(
   naming: 'direct' | 'inverted',
   manifestBytes: Uint8Array,
   options: LanceManifestPublishOptions,
+  onPublishing?: () => void,
 ): Promise<boolean> {
   options.signal?.throwIfAborted();
   const canonicalPath = formatLanceManifestPath(version, naming);
   const externalManifestStore = options.externalManifestStore;
   if (externalManifestStore === undefined) {
+    onPublishing?.();
     try {
       if (await storage.writeIfAbsent(canonicalPath, manifestBytes)) return true;
     } catch (error) {
@@ -320,6 +325,7 @@ async function publishLanceManifest(
     }
     options.signal.throwIfAborted();
   }
+  onPublishing?.();
   let record;
   try {
     record = await externalManifestStore.createVersion({
@@ -700,12 +706,17 @@ function validateArrowFieldNames(fields: readonly ArrowField[], parent?: string)
   }
 }
 
-function convertArrowSchema(schema: Table['schema'] | RecordBatch['schema']): ArrowSchemaConversion {
+function convertArrowSchema(
+  schema: Table['schema'] | RecordBatch['schema'],
+  dimensions?: ReadonlyMap<string, number>,
+): ArrowSchemaConversion {
   validateArrowFieldNames(schema.fields);
   const fields: LanceFieldDescriptor[] = [];
   const roots: { arrow: ArrowField; descriptor: LanceFieldDescriptor }[] = [];
   let nextId = 0;
-  for (const field of schema.fields) {
+  for (const input of schema.fields) {
+    const size = dimensions?.get(input.name);
+    const field = size === undefined ? input : vectorField(input, size);
     const id = nextId++;
     if ((typeof field.type === 'object' && field.type.kind === 'fixedSizeList')) {
       const descriptor = arrowField(
@@ -785,11 +796,20 @@ function toLanceValue(value: unknown, type: ArrowDataType, metadata?: Metadata):
       return Object.fromEntries(type.fields.map((f) => [f.name, toLanceValue(row[f.name], f.type, f.metadata)]));
     }
   }
+  // Binary values can be views into a caller-owned IPC buffer. Snapshot them
+  // before the first asynchronous storage operation.
+  if (value instanceof Uint8Array) return new Uint8Array(value);
   return value as LancePrimitiveValue;
 }
 
-function readArrowVector(vector: ArrowVector, type: ArrowDataType, metadata?: Metadata): LanceWritableColumnValue[] {
-  return Array.from(vector, (value) => toLanceValue(value, type, metadata));
+function readArrowVector(
+  vector: ArrowVector,
+  type: ArrowDataType,
+  metadata?: Metadata,
+  values: LanceWritableColumnValue[] = [],
+): LanceWritableColumnValue[] {
+  for (const value of vector) values.push(toLanceValue(value, type, metadata));
+  return values;
 }
 
 interface WritableArrowTable {
@@ -801,11 +821,28 @@ interface WritableArrowTable {
   readonly numRows: number;
 }
 
-function readArrowTable(input: Table | RecordBatch): WritableArrowTable {
+type CompleteArrowInput = Table | RecordBatch | Uint8Array | ArrayBuffer;
+
+/** Complete Arrow data or a stream of RecordBatches or Arrow IPC byte chunks. */
+export type LanceArrowInput = CompleteArrowInput | ArrowStreamInput;
+
+function readArrowTable(
+  input: CompleteArrowInput,
+  declaredDimensions?: Readonly<Record<string, number>>,
+): WritableArrowTable {
+  if (input instanceof Uint8Array || input instanceof ArrayBuffer) {
+    try {
+      input = tableFromIPC(input);
+    } catch (cause) {
+      throw new LanceError('INVALID_ARGUMENT', 'Expected a complete Arrow IPC file or stream', { cause });
+    }
+  }
   const batches = 'batches' in input ? input.batches : [input];
   const arrowSchema = input.schema;
-  const converted = convertArrowSchema(arrowSchema);
+  const dimensions = vectorDimensions(arrowSchema, declaredDimensions);
+  const converted = convertArrowSchema(arrowSchema, dimensions);
   const columns = converted.rootFields.map(({ arrow, descriptor }, columnIndex) => {
+    const size = dimensions?.get(arrow.name);
     const values: LanceWritableColumnValue[] = [];
     for (const batch of batches) {
       if (batch.numCols !== arrowSchema.fields.length) {
@@ -813,9 +850,8 @@ function readArrowTable(input: Table | RecordBatch): WritableArrowTable {
       }
       const vector = batch.getChildAt(columnIndex);
       if (vector === null) throw new LanceError('INVALID_ARGUMENT', `Arrow batch is missing column ${arrow.name}`);
-      for (const value of readArrowVector(vector, arrow.type, arrow.metadata)) {
-        values.push(value);
-      }
+      if (size === undefined) readArrowVector(vector, arrow.type, arrow.metadata, values);
+      else appendVectorRows(vector, arrow, size, values);
     }
     return { fieldId: descriptor.id, values };
   });
@@ -1793,7 +1829,9 @@ async function writePreparedBlobPayloads(
 }
 
 async function discardUnreferencedLanceFiles(storage: LanceWritableStorage, paths: readonly string[]): Promise<void> {
-  await Promise.allSettled(paths.map(async (path) => storage.deleteIfExists?.(path)));
+  for (let i = 0; i < paths.length; i += 32) {
+    await Promise.allSettled(paths.slice(i, i + 32).map(async (path) => storage.deleteIfExists?.(path)));
+  }
 }
 
 function lanceDataFileName(uuidBytes: Uint8Array): string {
@@ -1918,10 +1956,9 @@ function encodeOverwriteTransaction(
   uuid: string,
   schema: LanceSchemaDescriptor,
   schemaMetadata: ReadonlyMap<string, Uint8Array>,
-  fragment: LanceManifestFragment | undefined,
+  fragments: readonly LanceManifestFragment[],
 ): Uint8Array {
-  const overwrite: Uint8Array[] = [];
-  if (fragment !== undefined) overwrite.push(encodeProtoBytes(1, encodePendingFragment(fragment)));
+  const overwrite = fragments.map((fragment) => encodeProtoBytes(1, encodePendingFragment(fragment)));
   for (const field of schema.fields) overwrite.push(encodeProtoBytes(2, encodeLanceFieldDescriptor(field)));
   for (const [key, value] of schemaMetadata) {
     overwrite.push(encodeProtoBytes(3, concatBytes([
@@ -1936,6 +1973,9 @@ function encodeOverwriteTransaction(
 }
 
 export interface CreateLanceDatasetOptions extends LanceDatasetWriteOptions {
+  readonly signal?: AbortSignal;
+  /** Store named floating-point list columns as searchable vectors of the given dimensions. */
+  readonly vectorDimensions?: Readonly<Record<string, number>>;
   readonly branch?: string;
   readonly allowExternalBlobOutsideBases?: boolean;
   readonly basePaths?: readonly LanceManifestBasePath[];
@@ -2061,6 +2101,8 @@ export interface MigrateLanceStableRowIdsOptions extends LanceDatasetWriteOption
 }
 
 export interface AppendLanceDatasetOptions extends LanceDatasetWriteOptions, LanceVersionPrecondition {
+  /** Store named floating-point list columns as searchable vectors of the given dimensions. */
+  readonly vectorDimensions?: Readonly<Record<string, number>>;
   /** Selects the branch to update. Defaults to `main`. */
   readonly branch?: string;
   readonly allowExternalBlobOutsideBases?: boolean;
@@ -2317,6 +2359,7 @@ async function updateFragmentTreeStateForCommit(
   previousFragments: readonly LanceManifestFragment[],
   nextFragments: readonly LanceManifestFragment[],
   signal?: AbortSignal,
+  stagedPaths?: string[],
 ): Promise<LanceManifestFragmentTree> {
   const updatedTree = updateFragmentTreeState(tree, previousFragments, nextFragments);
   if (updatedTree === tree) return tree;
@@ -2336,14 +2379,102 @@ async function updateFragmentTreeStateForCommit(
     if (!await writeVerifiedLanceFile(storage, object.path, object.contents)) {
       throw new LanceError('IO_FAILURE', 'Generated Lance fragment-tree object path already exists');
     }
+    stagedPaths?.push(object.path);
   }
   return snapshot.tree;
 }
 
-/** Create a Lance table from an Arrow Table or RecordBatch. */
+type StagedArrowFragment = Pick<LanceManifestFragment, 'physicalRows' | 'files'>;
+
+async function stageArrowInput(
+  storage: LanceWritableStorage,
+  input: WritableArrowTable | ArrowStreamInput,
+  options: CreateLanceDatasetOptions | AppendLanceDatasetOptions,
+  stagedPaths: string[],
+  current?: LanceDataset,
+): Promise<{ schema: LanceSchemaDescriptor; staged: StagedArrowFragment[] }> {
+  const staged: StagedArrowFragment[] = [];
+  const existing = current && { fields: current.manifest.fields, metadata: current.manifest.schemaMetadata };
+  const basePaths = current?.manifest.basePaths ?? ('basePaths' in options ? options.basePaths : undefined);
+  let schema: LanceSchemaDescriptor | undefined;
+  async function stage(table: WritableArrowTable): Promise<void> {
+    options.signal?.throwIfAborted();
+    if (schema) assertArrowSchemaMatchesDescriptors(table.schema, schema);
+    else {
+      if (current) assertArrowSchemaCompatibleForAppend(table.schema, current);
+      schema = table.schema;
+    }
+    if (current && !table.numRows) return;
+    const version = current ? appendFileVersion(current.manifest.dataFormat?.version, options.fileVersion)
+      : options.fileVersion ?? { major: 2, minor: 2 };
+    const descriptor = existing ?? table.schema;
+    assertSchemaFileVersion(descriptor, version);
+    const aligned = current ? alignArrowTableForAppend(table, current) : table;
+    const prepared = await prepareBlobWriteTable(storage, aligned, options, basePaths);
+    if (!table.numRows) return;
+    options.signal?.throwIfAborted();
+    const path = lanceDataFileName(uuidV4().bytes);
+    const spec = current
+      ? writeDatasetDataFile(current, prepared.schema, prepared.columns, version, options.compressionEncoders)
+      : {
+        schema: prepared.schema, columns: prepared.columns, version,
+        ...(options.compressionEncoders === undefined ? {} : { compressionEncoders: options.compressionEncoders }),
+      };
+    const result = await writePrimitiveLanceFileIfAbsent(storage, `data/${path}`, spec);
+    if (!result.created) throw new LanceError('IO_FAILURE', 'Generated Lance data file path already exists');
+    stagedPaths.push(`data/${path}`);
+    options.signal?.throwIfAborted();
+    for (const blob of await writePreparedBlobPayloads(storage, path, prepared)) stagedPaths.push(blob);
+    staged.push({
+      files: [dataFileMetadata(result.fileSizeBytes, descriptor, path, version, prepared.schema)],
+      physicalRows: BigInt(table.numRows),
+    });
+  }
+
+  if (isArrowStream(input)) {
+    // Await the durable write before asking the producer for its next batch.
+    for await (const batch of readArrowStream(input, options.signal)) {
+      await stage(readArrowTable(batch, options.vectorDimensions));
+    }
+  } else {
+    await stage(input);
+  }
+  options.signal?.throwIfAborted();
+  schema ??= existing;
+  if (!schema) throw new LanceError('INVALID_ARGUMENT', 'Creating a Lance dataset requires an Arrow schema');
+  return { schema, staged };
+}
+
+// Assign IDs at commit time so a concurrent append can rebase the same files
+// without reading a one-shot stream again.
+function assignArrowFragments(
+  staged: readonly StagedArrowFragment[],
+  firstId: number,
+  version: bigint,
+  stableRowIds: boolean,
+  firstRowId = 0n,
+): { fragments: LanceManifestFragment[]; nextRowId: bigint } {
+  if (firstId + staged.length > 0x1_0000_0000) {
+    throw new LanceError('UNSUPPORTED_FEATURE', 'Lance fragment ID space is exhausted');
+  }
+  let nextRowId = firstRowId;
+  const fragments = staged.map((data, index) => {
+    const fragment: LanceManifestFragment = {
+      ...data, id: BigInt(firstId + index), overlays: [], metadata: new Map(),
+    };
+    if (!stableRowIds) return fragment;
+    const start = nextRowId;
+    nextRowId += data.physicalRows;
+    if (nextRowId > MAX_ROW_ID) throw new LanceError('UNSUPPORTED_FEATURE', 'Stable Lance row ID space is exhausted');
+    return assignNewRowLineage(fragment, start, version);
+  });
+  return { fragments, nextRowId };
+}
+
+/** Create a Lance table from Arrow data and publish the complete input as one version. */
 export async function createLanceDataset(
   storage: LanceWritableStorage,
-  input: Table | RecordBatch,
+  input: LanceArrowInput,
   options: CreateLanceDatasetOptions = {},
 ): Promise<LanceDataset> {
   const openOptions = datasetOpenOptions(options);
@@ -2360,98 +2491,75 @@ export async function createLanceDataset(
   if (version.major !== 2 || version.minor < 1 || version.minor > 3) {
     throw new LanceError('UNSUPPORTED_VERSION', 'Table creation supports Lance data file versions 2.1–2.3');
   }
-  const arrowTable = readArrowTable(input);
-  const { schema, numRows } = arrowTable;
-  assertSchemaFileVersion(schema, version);
-  const prepared = await prepareBlobWriteTable(storage, arrowTable, options, options.basePaths ?? []);
-  let dataFileSizeBytes: bigint | undefined;
-  let fragment: LanceManifestFragment | undefined;
-  let dataPath: string | undefined;
-  if (numRows > 0) {
-    const dataUuid = uuidV4();
-    dataPath = lanceDataFileName(dataUuid.bytes);
-    const writeResult = await writePrimitiveLanceFileIfAbsent(storage, `data/${dataPath}`, {
-      schema: prepared.schema,
-      columns: prepared.columns,
-      version,
-      ...(options.compressionEncoders === undefined ? {} : { compressionEncoders: options.compressionEncoders }),
-    });
-    if (!writeResult.created) {
-      throw new LanceError('IO_FAILURE', 'Generated Lance data file path already exists');
-    }
-    dataFileSizeBytes = writeResult.fileSizeBytes;
-    const dataFile = dataFileMetadata(dataFileSizeBytes, schema, dataPath, version, prepared.schema);
-    const initialFragment: LanceManifestFragment = {
-      id: 0n,
-      files: [dataFile],
-      physicalRows: BigInt(numRows),
-      overlays: [],
-      metadata: new Map(),
+  options.signal?.throwIfAborted();
+  const source = isArrowStream(input) ? input : readArrowTable(input, options.vectorDimensions);
+  const stagedPaths: string[] = [];
+  let mayBePublished = false;
+  try {
+    const { schema, staged } = await stageArrowInput(storage, source, options, stagedPaths);
+    const { fragments, nextRowId } = assignArrowFragments(staged, 0, 1n, enableStableRowIds);
+    const transactionUuid = uuidV4().text;
+    const transactionFile = `0-${transactionUuid}.txn`;
+    const transaction = encodeOverwriteTransaction(
+      transactionUuid,
+      schema,
+      schema.metadata,
+      fragments,
+    );
+    const managedBlobFlags = managedBlobSchemaEnabled(schema.metadata) ? (1n << 14n) : 0n;
+    const stableRowIdFlags = enableStableRowIds ? (1n << 1n) : 0n;
+    const fragmentTreeEnabled = options.enableUnstableFragmentTrees ?? false;
+    const fragmentTreeLeafPath = fragmentTreeEnabled
+      ? `_bt/leaf/${uuidV4().text}.lance`
+      : undefined;
+    const fragmentTreeSnapshot = fragmentTreeEnabled
+      ? writeLanceFragmentTreeSnapshot(fragments, fragmentTreeLeafPath!, version)
+      : undefined;
+    const fragmentTreeFlag = fragmentTreeSnapshot === undefined ? 0n : (1n << 12n);
+    const decimal32And64Flags = schema.fields.some((field) =>
+      lanceLogicalTypeUsesDecimal32Or64(field.logicalType)) ? (1n << 23n) : 0n;
+    const manifest: LanceManifest = {
+      version: 1n,
+      fields: schema.fields,
+      schemaMetadata: schema.metadata,
+      fragments: fragmentTreeSnapshot === undefined ? fragments : [],
+      dataFormat: { fileFormat: 'lance', version: `${version.major}.${version.minor}` },
+      readerFeatureFlags: managedBlobFlags | stableRowIdFlags | fragmentTreeFlag | decimal32And64Flags,
+      writerFeatureFlags: managedBlobFlags | stableRowIdFlags | fragmentTreeFlag | decimal32And64Flags,
+      ...(fragments.length ? { maxFragmentId: fragments.length - 1 } : {}),
+      ...(enableStableRowIds ? { nextRowId } : {}),
+      ...(fragmentTreeSnapshot === undefined ? {} : { fragmentTree: fragmentTreeSnapshot.tree }),
+      config: new Map(),
+      tableMetadata: new Map(),
+      basePaths: options.basePaths ?? [],
+      fragmentTreePresent: fragmentTreeSnapshot !== undefined,
     };
-    fragment = enableStableRowIds
-      ? assignNewRowLineage(initialFragment, 0n, 1n)
-      : initialFragment;
-  }
-  const transactionUuid = uuidV4().text;
-  const transactionFile = `0-${transactionUuid}.txn`;
-  const transaction = encodeOverwriteTransaction(
-    transactionUuid,
-    schema,
-    schema.metadata,
-    fragment,
-  );
-  const managedBlobFlags = managedBlobSchemaEnabled(schema.metadata) ? (1n << 14n) : 0n;
-  const stableRowIdFlags = enableStableRowIds ? (1n << 1n) : 0n;
-  const fragmentTreeEnabled = options.enableUnstableFragmentTrees ?? false;
-  const fragmentTreeLeafPath = fragmentTreeEnabled
-    ? `_bt/leaf/${uuidV4().text}.lance`
-    : undefined;
-  const fragmentTreeSnapshot = fragmentTreeEnabled
-    ? writeLanceFragmentTreeSnapshot(fragment === undefined ? [] : [fragment], fragmentTreeLeafPath!, version)
-    : undefined;
-  const fragmentTreeFlag = fragmentTreeSnapshot === undefined ? 0n : (1n << 12n);
-  const decimal32And64Flags = schema.fields.some((field) =>
-    lanceLogicalTypeUsesDecimal32Or64(field.logicalType)) ? (1n << 23n) : 0n;
-  const manifest: LanceManifest = {
-    version: 1n,
-    fields: schema.fields,
-    schemaMetadata: schema.metadata,
-    fragments: fragmentTreeSnapshot === undefined
-      ? (fragment === undefined ? [] : [fragment])
-      : [],
-    dataFormat: { fileFormat: 'lance', version: `${version.major}.${version.minor}` },
-    readerFeatureFlags: managedBlobFlags | stableRowIdFlags | fragmentTreeFlag | decimal32And64Flags,
-    writerFeatureFlags: managedBlobFlags | stableRowIdFlags | fragmentTreeFlag | decimal32And64Flags,
-    ...(fragment === undefined ? {} : { maxFragmentId: 0 }),
-    ...(enableStableRowIds ? { nextRowId: BigInt(numRows) } : {}),
-    ...(fragmentTreeSnapshot === undefined ? {} : { fragmentTree: fragmentTreeSnapshot.tree }),
-    config: new Map(),
-    tableMetadata: new Map(),
-    basePaths: options.basePaths ?? [],
-    fragmentTreePresent: fragmentTreeSnapshot !== undefined,
-  };
-  if (dataFileSizeBytes !== undefined && dataPath !== undefined) {
-    await writePreparedBlobPayloads(storage, dataPath, prepared);
-  }
-  for (const object of fragmentTreeSnapshot?.objects ?? []) {
-    if (!await writeVerifiedLanceFile(storage, object.path, object.contents)) {
-      throw new LanceError('IO_FAILURE', 'Generated Lance fragment-tree object path already exists');
+    for (const object of fragmentTreeSnapshot?.objects ?? []) {
+      options.signal?.throwIfAborted();
+      if (!await writeVerifiedLanceFile(storage, object.path, object.contents)) {
+        throw new LanceError('IO_FAILURE', 'Generated Lance fragment-tree object path already exists');
+      }
+      stagedPaths.push(object.path);
     }
+    options.signal?.throwIfAborted();
+    if (!await writeVerifiedLanceFile(storage, `_transactions/${transactionFile}`, transaction)) {
+      throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
+    }
+    stagedPaths.push(`_transactions/${transactionFile}`);
+    const manifestBytes = writeLanceManifestFile(manifest, {
+      transactionFile,
+      inlineTransaction: transaction,
+    });
+    if (!await publishLanceManifest(storage, 1n, 'inverted', manifestBytes, options, () => { mayBePublished = true; })) {
+      mayBePublished = false;
+      throw new LanceError('INVALID_ARGUMENT', 'A Lance dataset already has a version 1 manifest');
+    }
+    return openPublishedLanceDataset(storage, openOptions, 1n);
+  } finally {
+    // Streaming creates own all files staged while the source is in flight.
+    // Complete-input creates retain their existing catalog cleanup contract.
+    if (!mayBePublished && isArrowStream(source)) await discardUnreferencedLanceFiles(storage, stagedPaths);
   }
-  if (!await writeVerifiedLanceFile(storage, `_transactions/${transactionFile}`, transaction)) {
-    throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
-  }
-  const manifestBytes = writeLanceManifestFile(manifest, {
-    transactionFile,
-    inlineTransaction: transaction,
-  });
-  if (!await publishLanceManifest(storage, 1n, 'inverted', manifestBytes, options)) {
-    throw new LanceError('INVALID_ARGUMENT', 'A Lance dataset already has a version 1 manifest');
-  }
-  return LanceDataset.open(storage, {
-    ...openOptions,
-    version: 1n,
-  });
 }
 
 function byteMapsEqual(
@@ -2618,12 +2726,12 @@ function nextFragmentId(dataset: LanceDataset): number {
 function encodeAppendTransaction(
   readVersion: bigint,
   uuid: string,
-  fragment: LanceManifestFragment,
+  fragments: readonly LanceManifestFragment[],
 ): Uint8Array {
   return concatBytes([
     encodeProtoUint(1, readVersion),
     encodeProtoString(2, uuid),
-    encodeProtoBytes(100, encodeProtoBytes(1, encodePendingFragment(fragment))),
+    encodeProtoBytes(100, concatBytes(fragments.map((fragment) => encodeProtoBytes(1, encodePendingFragment(fragment))))),
   ]);
 }
 
@@ -3644,6 +3752,63 @@ function lanceHnswBuildParams(options?: Partial<LanceHnswBuildParams>): LanceHns
   return hnsw;
 }
 
+async function vectorIndexRows(
+  dataset: LanceDataset,
+  fieldId: number,
+  itemType: string,
+  dimension: number,
+  signal?: AbortSignal,
+) {
+  const rows: LanceVectorIndexRow[] = [];
+  let nullVectors = 0;
+  let invalidVectors = 0;
+  const options = signal === undefined ? {} : { signal };
+  for (const fragment of dataset.manifest.fragments) {
+    signal?.throwIfAborted();
+    if (fragment.id > 0xffff_ffffn || fragment.physicalRows > 0x1_0000_0000n) {
+      throw new LanceError('UNSUPPORTED_FEATURE', 'Vector index row addresses require uint32 fragment and row offsets');
+    }
+    const deletion = await dataset.getFragmentDeletionVector(fragment.id, options);
+    if (deletion.cardinality > fragment.physicalRows) {
+      throw new LanceError('CORRUPT_FILE', 'Fragment deletion count exceeds its physical row count');
+    }
+    const sequence = fragment.rowIdSequence;
+    const inline = sequence?.kind === 'inline' ? parseLanceRowIdSequence(sequence.bytes) : undefined;
+    if (inline !== undefined && inline.length !== fragment.physicalRows) {
+      throw new LanceError('CORRUPT_FILE', 'Lance row-lineage sequence length does not match fragment physical rows');
+    }
+    const spilled = sequence?.kind === 'column'
+      ? LanceDataset.createWriterView(dataset, { ...dataset.manifest, fragments: [fragment] })
+        .scanPrimitiveColumn(-3, options)[Symbol.asyncIterator]()
+      : undefined;
+    let offset = 0n;
+    try {
+      for await (const value of dataset.scanFixedSizeListColumn(fieldId, options, [fragment])) {
+        while (offset < fragment.physicalRows && deletion.has(offset)) offset += 1n;
+        if (offset >= fragment.physicalRows) throw new LanceError('CORRUPT_FILE', 'Vector scan returned too many rows');
+        // Spilled IDs and vectors both skip deletions. A null vector still consumes its ID.
+        const rowId = spilled === undefined
+          ? inline?.valueAt(offset) ?? ((fragment.id << 32n) | offset)
+          : (await spilled.next()).value;
+        if (typeof rowId !== 'bigint') throw new LanceError('CORRUPT_FILE', 'Vector row is missing its stable ID');
+        const vector = indexVector(value, itemType, dimension);
+        if (vector === null) nullVectors += 1;
+        else if (vector === undefined) invalidVectors += 1;
+        else rows.push({ rowAddress: rowId, vector });
+        offset += 1n;
+      }
+      while (offset < fragment.physicalRows && deletion.has(offset)) offset += 1n;
+      if (offset !== fragment.physicalRows) throw new LanceError('CORRUPT_FILE', 'Vector scan returned too few rows');
+      if (spilled !== undefined && !(await spilled.next()).done) {
+        throw new LanceError('CORRUPT_FILE', 'Vector row identity scan contains excess rows');
+      }
+    } finally {
+      await spilled?.return?.();
+    }
+  }
+  return { rows, nullVectors, invalidVectors };
+}
+
 async function createLanceIvfIndex(
   storage: LanceWritableStorage,
   fieldId: number,
@@ -3725,32 +3890,9 @@ async function createLanceIvfIndex(
     if (rq?.pca !== undefined && metric !== 'l2') {
       throw new LanceError('INVALID_ARGUMENT', 'IVF_RQ PCA pre-transforms require the L2 metric');
     }
-    const rows: LanceVectorIndexRow[] = [];
-    let nullVectors = 0;
-    let invalidVectors = 0;
-    for (const fragment of current.manifest.fragments) {
-      options.signal?.throwIfAborted();
-      if (fragment.id > 0xffff_ffffn || fragment.physicalRows > 0x1_0000_0000n) {
-        throw new LanceError('UNSUPPORTED_FEATURE', `${indexTypeLabel} row addresses require uint32 fragment and row offsets`);
-      }
-      const deletion = await current.getFragmentDeletionVector(fragment.id, options);
-      if (deletion.cardinality > fragment.physicalRows) {
-        throw new LanceError('CORRUPT_FILE', 'Fragment deletion count exceeds its physical row count');
-      }
-      let rowOffset = 0n;
-      const scanOptions = options.signal === undefined ? {} : { signal: options.signal };
-      for await (const value of current.scanFixedSizeListColumn(fieldId, scanOptions, [fragment])) {
-        while (rowOffset < fragment.physicalRows && deletion.has(rowOffset)) rowOffset += 1n;
-        if (rowOffset >= fragment.physicalRows) throw new LanceError('CORRUPT_FILE', 'Vector scan returned too many rows');
-        const vector = indexVector(value, itemType, dimension);
-        if (vector === null) nullVectors += 1;
-        else if (vector === undefined) invalidVectors += 1;
-        else rows.push({ rowAddress: (fragment.id << 32n) | rowOffset, vector });
-        rowOffset += 1n;
-      }
-      while (rowOffset < fragment.physicalRows && deletion.has(rowOffset)) rowOffset += 1n;
-      if (rowOffset !== fragment.physicalRows) throw new LanceError('CORRUPT_FILE', 'Vector scan returned too few rows');
-    }
+    const { rows, nullVectors, invalidVectors } = await vectorIndexRows(
+      current, fieldId, itemType, dimension, options.signal,
+    );
     if (rows.length === 0) {
       throw new LanceError('INVALID_ARGUMENT',
         `${indexTypeLabel} requires at least one finite non-null vector in field ${field.id} ` +
@@ -3791,6 +3933,7 @@ async function createLanceIvfIndex(
       field,
       datasetVersion: current.version,
       fragmentBitmap: writeLanceRoaringDeletionVector(current.manifest.fragments.map((fragment) => fragment.id)),
+      stableRowIds: (current.manifest.readerFeatureFlags & 2n) !== 0n,
       rows,
       metric,
       numPartitions,
@@ -5187,28 +5330,7 @@ async function rebuildVectorIndexForRewrite(
       ...fileVersionReadOptions(options),
     })
     : undefined;
-  const rows: LanceVectorIndexRow[] = [];
-  for (const fragment of dataset.manifest.fragments) {
-    options.signal?.throwIfAborted();
-    if (fragment.id > 0xffff_ffffn || fragment.physicalRows > 0x1_0000_0000n) {
-      throw new LanceError('UNSUPPORTED_FEATURE', 'Vector index row addresses exceed their uint32 fragment or offset range');
-    }
-    const deletion = await dataset.getFragmentDeletionVector(fragment.id, options);
-    if (deletion.cardinality > fragment.physicalRows) {
-      throw new LanceError('CORRUPT_FILE', 'Fragment deletion count exceeds its physical row count');
-    }
-    let rowOffset = 0n;
-    const scanOptions = options.signal === undefined ? {} : { signal: options.signal };
-    for await (const value of dataset.scanFixedSizeListColumn(field.id, scanOptions, [fragment])) {
-      while (rowOffset < fragment.physicalRows && deletion.has(rowOffset)) rowOffset += 1n;
-      if (rowOffset >= fragment.physicalRows) throw new LanceError('CORRUPT_FILE', 'Vector scan returned too many rows');
-      const vector = indexVector(value, itemType, dimension);
-      if (vector != null) rows.push({ rowAddress: (fragment.id << 32n) | rowOffset, vector });
-      rowOffset += 1n;
-    }
-    while (rowOffset < fragment.physicalRows && deletion.has(rowOffset)) rowOffset += 1n;
-    if (rowOffset !== fragment.physicalRows) throw new LanceError('CORRUPT_FILE', 'Vector scan returned too few rows');
-  }
+  const { rows } = await vectorIndexRows(dataset, field.id, itemType, dimension, options.signal);
   if (rows.length === 0) return undefined;
 
   const numPartitions = Math.max(1, Math.min(4096, Math.floor(rows.length / config.targetPartitionSize)));
@@ -5218,6 +5340,7 @@ async function rebuildVectorIndexForRewrite(
     field,
     datasetVersion: rewriteVersion,
     fragmentBitmap: writeLanceRoaringDeletionVector(dataset.manifest.fragments.map((fragment) => fragment.id)),
+    stableRowIds: (dataset.manifest.readerFeatureFlags & 2n) !== 0n,
     rows,
     metric: config.metric,
     numPartitions,
@@ -6993,10 +7116,10 @@ export async function replaceLanceColumns(
   }
 }
 
-/** Append an Arrow table as a new fragment and publish an atomic manifest version. */
+/** Append Arrow data and publish all new fragments as one atomic manifest version. */
 export async function appendLanceDataset(
   storage: LanceWritableStorage,
-  input: Table | RecordBatch,
+  input: LanceArrowInput,
   options: AppendLanceDatasetOptions = {},
 ): Promise<LanceDataset> {
   validateExpectedVersion(options.expectedVersion);
@@ -7005,76 +7128,36 @@ export async function appendLanceDataset(
   if (!Number.isSafeInteger(maxCommitRetries) || maxCommitRetries < 0) {
     throw new LanceError('INVALID_ARGUMENT', 'Maximum append retries must be a non-negative safe integer');
   }
-  const arrowTable = readArrowTable(input);
+  options.signal?.throwIfAborted();
+  // Snapshot complete inputs before the first asynchronous storage read.
+  const source = isArrowStream(input) ? input : readArrowTable(input, options.vectorDimensions);
   const openOptions = datasetOpenOptions(options);
   let current = await openWritableLanceDataset(storage, openOptions);
   const originalManifest = current.manifest;
   requireExpectedVersion(options.expectedVersion, current);
-  assertArrowSchemaCompatibleForAppend(arrowTable.schema, current);
-  if (arrowTable.numRows === 0) return current;
-
-  const version = appendFileVersion(current.manifest.dataFormat?.version, options.fileVersion);
-  const currentRoots = current.manifest.fields.filter((field) => field.parentId === -1);
-  if (currentRoots.length !== arrowTable.columns.length) {
-    throw new LanceError('INVALID_ARGUMENT', 'Arrow schema must exactly match the Lance dataset schema');
-  }
-  const lanceSchema = {
-    fields: current.manifest.fields,
-    metadata: current.manifest.schemaMetadata,
-  };
-  assertSchemaFileVersion(lanceSchema, version);
-  const aligned = alignArrowTableForAppend(arrowTable, current);
-  const prepared = await prepareBlobWriteTable(storage, aligned, options, current.manifest.basePaths);
-  const dataUuid = uuidV4();
-  const dataPath = lanceDataFileName(dataUuid.bytes);
-  const writeResult = await writePrimitiveLanceFileIfAbsent(
-    storage,
-    `data/${dataPath}`,
-    writeDatasetDataFile(current, prepared.schema, prepared.columns, version, options.compressionEncoders),
-  );
-  if (!writeResult.created) {
-    throw new LanceError('IO_FAILURE', 'Generated Lance data file path already exists');
-  }
-  const stagedPaths = [`data/${dataPath}`];
+  const stagedPaths: string[] = [];
   let mayBePublished = false;
   try {
-    for (const path of await writePreparedBlobPayloads(storage, dataPath, prepared)) stagedPaths.push(path);
-    const dataFile = dataFileMetadata(
-      writeResult.fileSizeBytes,
-      lanceSchema,
-      dataPath,
-      version,
-      prepared.schema,
-      undefined,
-    );
+    const { schema, staged } = await stageArrowInput(storage, source, options, stagedPaths, current);
+    if (!staged.length) return current;
     let retries = 0;
     const stableRowIds = (current.manifest.readerFeatureFlags & (1n << 1n)) !== 0n;
 
     while (true) {
-      assertArrowSchemaCompatibleForAppend(arrowTable.schema, current);
-      const fragmentId = nextFragmentId(current);
+      options.signal?.throwIfAborted();
+      assertArrowSchemaCompatibleForAppend(schema, current);
+      const firstFragmentId = nextFragmentId(current);
       if (current.version >= MAX_ROW_ID) {
         throw new LanceError('UNSUPPORTED_FEATURE', 'Lance dataset version space is exhausted');
       }
       const nextVersion = current.version + 1n;
-      const initialFragment: LanceManifestFragment = {
-        id: BigInt(fragmentId),
-        files: [dataFile],
-        physicalRows: BigInt(arrowTable.numRows),
-        overlays: [],
-        metadata: new Map(),
-      };
-      const firstRowId = current.manifest.nextRowId ?? 0n;
-      const nextRowId = firstRowId + initialFragment.physicalRows;
-      if (stableRowIds && nextRowId > MAX_ROW_ID) {
-        throw new LanceError('UNSUPPORTED_FEATURE', 'Stable Lance row ID space is exhausted');
-      }
-      const fragment = stableRowIds
-        ? assignNewRowLineage(initialFragment, firstRowId, nextVersion)
-        : initialFragment;
+      const { fragments, nextRowId } = assignArrowFragments(
+        staged, firstFragmentId, nextVersion, stableRowIds, current.manifest.nextRowId,
+      );
+      const attemptStart = stagedPaths.length;
       const transactionUuid = uuidV4().text;
       const transactionFile = `${current.version}-${transactionUuid}.txn`;
-      const transaction = encodeAppendTransaction(current.version, transactionUuid, fragment);
+      const transaction = encodeAppendTransaction(current.version, transactionUuid, fragments);
       if (!await writeVerifiedLanceFile(storage, `_transactions/${transactionFile}`, transaction)) {
         throw new LanceError('IO_FAILURE', 'Generated Lance transaction path already exists');
       }
@@ -7085,15 +7168,17 @@ export async function appendLanceDataset(
           storage,
           current.manifest.fragmentTree!,
           current.manifest.fragments,
-          [...current.manifest.fragments, fragment],
+          [...current.manifest.fragments, ...fragments],
+          options.signal,
+          stagedPaths,
         )
         : undefined;
       const manifest: LanceManifest = {
         ...current.manifest,
         version: nextVersion,
-        fragments: fragmentTree === undefined ? [...current.manifest.fragments, fragment] : [],
+        fragments: fragmentTree === undefined ? [...current.manifest.fragments, ...fragments] : [],
         ...(fragmentTree === undefined ? {} : { fragmentTree }),
-        maxFragmentId: fragmentId,
+        maxFragmentId: firstFragmentId + fragments.length - 1,
         ...(stableRowIds ? { nextRowId } : {}),
         transactionFile,
         transactionSectionPosition: 0n,
@@ -7103,18 +7188,15 @@ export async function appendLanceDataset(
         transactionFile,
         inlineTransaction: transaction,
         preserveExistingManifest: current.manifest,
-        ...(fragmentTree === undefined ? { appendedFragments: [fragment] } : {}),
+        ...(fragmentTree === undefined ? { appendedFragments: fragments } : {}),
         ...(indexSection === undefined ? {} : { indexSection }),
       });
       const naming = parseLanceExternalManifestPath(current.manifestPath)?.naming ?? 'inverted';
-      options.signal?.throwIfAborted();
-      mayBePublished = true;
-      if (await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options)) {
+      if (await publishLanceManifest(storage, nextVersion, naming, manifestBytes, options, () => { mayBePublished = true; })) {
         return openPublishedLanceDataset(storage, openOptions, nextVersion);
       }
       mayBePublished = false;
-      await discardUnreferencedLanceFiles(storage, [transactionPath]);
-      stagedPaths.pop();
+      await discardUnreferencedLanceFiles(storage, stagedPaths.splice(attemptStart));
 
       const latest = await openWritableLanceDataset(storage, openOptions);
       if (latest.version <= current.version) {

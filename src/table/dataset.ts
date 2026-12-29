@@ -3234,9 +3234,14 @@ function makeArrowFieldVector(
     const children = structChildFields(field, fields);
     const validity = arrowValidity(values);
     const childVectors = children.map((child) => {
-      const childValues = values.map((value) => value === null
-        ? null
-        : (value as Readonly<Record<string, LanceScanValue>>)[child.name] ?? null);
+      const childValues = values.map((value) => {
+        if (value === null) return null;
+        const item = (value as Readonly<Record<string, LanceScanValue>>)[child.name] ?? null;
+        if (item === null && !child.nullable) {
+          throw new LanceError('CORRUPT_FILE', `Missing values in required field ${field.name}.${child.name}`);
+        }
+        return item;
+      });
       return makeArrowFieldVector(childValues, child, fields, jsonOutput);
     });
     return vectorFromBuffers(arrowFieldTypeForJsonOutput(field, fields, jsonOutput), {
@@ -5256,6 +5261,7 @@ export class LanceDataset {
   readonly maxDecompressedBufferBytes: number;
   private readonly compressionCodecs: LanceCompressionCodecs | undefined;
   private readonly enableUnstableFileVersion23: boolean;
+  private vectorRowAddresses?: WeakMap<LanceIndexMetadata, (rowId: bigint) => bigint | undefined>;
   private readonly dataFileMappings = new WeakMap<RandomAccessFile, LanceManifestDataFile>();
 
   private constructor(
@@ -11046,6 +11052,92 @@ export class LanceDataset {
       metadata.indexFeatureFlags === 0n && metadata.fields.includes(fieldId));
   }
 
+  private async stableVectorRowAddresses(
+    metadata: LanceIndexMetadata,
+    covered: ReadonlySet<bigint>,
+    deletions: ReadonlyMap<bigint, LanceDeletionVector>,
+    signal?: AbortSignal,
+  ): Promise<(rowId: bigint) => bigint | undefined> {
+    const cached = this.vectorRowAddresses?.get(metadata);
+    if (cached !== undefined) return cached;
+
+    // Appends only need one range per fragment. Updates can move a stable ID
+    // to another fragment, so only live offsets belong in the reverse lookup.
+    const ranges: { start: bigint; end: bigint; delta: bigint }[] = [];
+    const add = (start: bigint, end: bigint, address: bigint): void => {
+      if (start === end) return;
+      const delta = address - start;
+      const last = ranges.at(-1);
+      if (last !== undefined && last.end === start && last.delta === delta) last.end = end;
+      else ranges.push({ start, end, delta });
+    };
+    for (const fragment of this.manifest.fragments) {
+      signal?.throwIfAborted();
+      if (!covered.has(fragment.id)) continue;
+      if (fragment.id > 0xffff_ffffn || fragment.physicalRows > 0x1_0000_0000n) {
+        throw new LanceError('CORRUPT_FILE', 'Lance row address exceeds its fragment or offset range');
+      }
+      const prefix = fragment.id << 32n;
+      const deleted = deletions.get(fragment.id)!;
+      if (deleted.cardinality === fragment.physicalRows) continue;
+      const sequence = fragment.rowIdSequence;
+      if (sequence?.kind === 'inline') {
+        const ids = parseLanceRowIdSequence(sequence.bytes);
+        if (ids.length !== fragment.physicalRows) {
+          throw new LanceError('CORRUPT_FILE', 'Lance row-lineage sequence length does not match fragment physical rows');
+        }
+        if (ids.contiguousStart !== undefined) {
+          const first = ids.contiguousStart;
+          let start = 0n;
+          for (const offset of [...deleted.values()].sort((a, b) => a < b ? -1 : a > b ? 1 : 0)) {
+            add(first + start, first + offset, prefix + start);
+            start = offset + 1n;
+          }
+          add(first + start, first + ids.length, prefix + start);
+        } else {
+          for (let offset = 0n; offset < ids.length; offset += 1n) {
+            if (offset > 0n && offset % 8192n === 0n) {
+              await new Promise<void>((resolve) => setTimeout(resolve, 0));
+              signal?.throwIfAborted();
+            }
+            if (deleted.has(offset)) continue;
+            const id = ids.valueAt(offset);
+            add(id, id + 1n, prefix + offset);
+          }
+        }
+      } else {
+        const view = LanceDataset.createWriterView(this, { ...this.manifest, fragments: [fragment] });
+        let offset = 0n;
+        for await (const id of view.scanPrimitiveColumn(-3, signal === undefined ? {} : { signal })) {
+          while (deleted.has(offset)) offset += 1n;
+          const rowId = rowLineageUint64(id);
+          add(rowId, rowId + 1n, prefix + offset);
+          offset += 1n;
+        }
+      }
+    }
+    ranges.sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : 0);
+    for (let index = 1; index < ranges.length; index += 1) {
+      if (ranges[index]!.start < ranges[index - 1]!.end) {
+        throw new LanceError('CORRUPT_FILE', 'Vector index coverage contains duplicate live row IDs');
+      }
+    }
+    const resolve = (rowId: bigint): bigint | undefined => {
+      let low = 0;
+      let high = ranges.length;
+      while (low < high) {
+        const middle = Math.floor((low + high) / 2);
+        const range = ranges[middle]!;
+        if (rowId < range.start) high = middle;
+        else if (rowId >= range.end) low = middle + 1;
+        else return rowId + range.delta;
+      }
+      return undefined;
+    };
+    (this.vectorRowAddresses ??= new WeakMap()).set(metadata, resolve);
+    return resolve;
+  }
+
   private async scanVectorFragment(
     field: LanceManifest['fields'][number],
     vectorType: FixedSizeListType,
@@ -11222,6 +11314,9 @@ export class LanceDataset {
             ...(options.signal === undefined ? {} : { signal: options.signal }),
             ...(this.compressionCodecs === undefined ? {} : { compressionCodecs: this.compressionCodecs }),
             enableUnstableFileVersion23: this.enableUnstableFileVersion23,
+            ...((this.manifest.readerFeatureFlags & 2n) === 0n ? {} : {
+              stableRowAddresses: () => this.stableVectorRowAddresses(metadata, indexed, deletionVectors, options.signal),
+            }),
             ...(metadata.localFragmentAliases.size === 0 ? {} : {
               resolveRowAddress: (rowAddress: bigint) => translateLanceIndexRowAddress(metadata.localFragmentAliases, rowAddress),
             }),

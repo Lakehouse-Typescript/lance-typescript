@@ -16,6 +16,7 @@ import {
 } from './vector-pca.js';
 
 export interface LanceVectorIndexRow {
+  /** Value stored in _rowid, which is a physical address on standard tables. */
   readonly rowAddress: bigint;
   readonly vector: readonly number[];
 }
@@ -27,6 +28,7 @@ export interface BuildLanceIvfFlatIndexSegmentInput {
   readonly datasetVersion: bigint;
   readonly fragmentBitmap: Uint8Array;
   readonly rows: readonly LanceVectorIndexRow[];
+  readonly stableRowIds?: boolean;
   readonly metric: LanceVectorMetric;
   readonly numPartitions: number;
   readonly targetPartitionSize: number;
@@ -95,6 +97,14 @@ function metadataField(
   metadata: ReadonlyMap<string, Uint8Array> = new Map(),
 ): LanceFieldDescriptor {
   return { id, parentId: -1, name, logicalType, nullable, kind: 'leaf', metadata };
+}
+
+export const VECTOR_ROW_ID_KIND = 'lance-typescript:row-id-kind';
+
+function vectorRowIdField(input: BuildLanceIvfFlatIndexSegmentInput): LanceFieldDescriptor {
+  // Earlier V3/V4 files also named their physical address column _rowid.
+  const metadata = input.stableRowIds ? new Map([[VECTOR_ROW_ID_KIND, new TextEncoder().encode('stable')]]) : undefined;
+  return metadataField(0, '_rowid', 'uint64', true, metadata);
 }
 
 function encodeTensor(values: readonly (readonly number[])[], useFloat64: boolean): Uint8Array {
@@ -811,7 +821,7 @@ export function buildLanceIvfFlatIndexSegment(
   const flatMetadata = floatFieldMetadata(input.field);
   const auxiliarySchema: LanceSchemaDescriptor = {
     fields: [
-      metadataField(0, '_rowid', 'uint64', true),
+      vectorRowIdField(input),
       metadataField(1, 'flat', input.field.logicalType, true, flatMetadata),
     ],
     metadata: new Map([
@@ -1657,7 +1667,7 @@ export function buildLanceIvfPqIndexSegment(
 
   const auxiliarySchema: LanceSchemaDescriptor = {
     fields: [
-      metadataField(0, '_rowid', 'uint64', true),
+      vectorRowIdField(input),
       metadataField(1, '__pq_code', `fixed_size_list:uint8:${codeBytesPerVector}`, true),
     ],
     metadata: new Map([
@@ -1789,7 +1799,7 @@ export function buildLanceIvfSqIndexSegment(
   };
   const auxiliarySchema: LanceSchemaDescriptor = {
     fields: [
-      metadataField(0, '_rowid', 'uint64', true),
+      vectorRowIdField(input),
       metadataField(1, '__sq_code', `fixed_size_list:uint8:${vectorType.dimension}`, true),
     ],
     metadata: new Map([
@@ -2002,7 +2012,7 @@ export function buildLanceIvfRqIndexSegment(
   }
 
   const fields = [
-    metadataField(0, '_rowid', 'uint64', true),
+    vectorRowIdField(input),
     metadataField(1, '_rabit_codes', `fixed_size_list:uint8:${codeBytes}`, true),
     metadataField(2, '__add_factors', 'float', true),
     metadataField(3, '__scale_factors', 'float', true),

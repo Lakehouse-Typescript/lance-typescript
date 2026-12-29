@@ -59,6 +59,7 @@ export type {
   LanceExternalManifestVersion,
 } from './table/external-manifest-store.js';
 export { LanceDataset } from './table/dataset.js';
+export { lanceEmbeddingTable, type LanceEmbeddingMatrix } from './table/embeddings.js';
 export { LanceQueryEngine } from './table/query-engine.js';
 export type { LanceQueryEngineOptions, LanceQueryOptions } from './table/query-engine.js';
 export { DEFAULT_MAX_DELETION_FILE_BYTES } from './table/dataset.js';
@@ -298,6 +299,7 @@ export type { LanceHnswBuildParams } from './table/vector-index-writer.js';
 export type { LancePcaParams } from './table/vector-pca.js';
 export type {
   AppendLanceDatasetOptions,
+  LanceArrowInput,
   CompactLanceDatasetOptions,
   AddLanceColumnsBackfill,
   AddLanceColumnsOptions,

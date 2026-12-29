@@ -11,6 +11,7 @@ const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 export interface LanceRowIdSequence {
   readonly length: bigint;
   readonly maxValue?: bigint;
+  readonly contiguousStart?: bigint;
   valueAt(index: bigint | number): bigint;
 }
 
@@ -263,8 +264,10 @@ function sequenceFromSegments(segments: readonly ParsedU64Segment[]): LanceRowId
     if (maxValue === undefined || segment.maxValue > maxValue) maxValue = segment.maxValue;
     if (length > MAX_U64) corrupt('Lance row-lineage sequence exceeds uint64 length');
   }
+  const range = segments.length === 1 ? segments[0]!.contiguousRange() : undefined;
   return {
     length,
+    ...(range === undefined ? {} : { contiguousStart: range.start }),
     ...(maxValue === undefined ? {} : { maxValue }),
     valueAt(index) {
       const target = sequenceIndex(index, length);

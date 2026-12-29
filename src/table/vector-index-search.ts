@@ -1,6 +1,6 @@
 import { appendValues } from '../append-values.js';
 import { LanceError } from '../errors.js';
-import { rotateLanceRqVector, type LanceRqRotation } from './vector-index-writer.js';
+import { rotateLanceRqVector, VECTOR_ROW_ID_KIND, type LanceRqRotation } from './vector-index-writer.js';
 import { LanceFileReader } from '../file/reader.js';
 import {
   primitivePhysicalColumnFields,
@@ -2239,6 +2239,7 @@ export async function readLanceIvfFlatCandidates(
     readonly signal?: AbortSignal;
     readonly compressionCodecs?: LanceCompressionCodecs;
     readonly enableUnstableFileVersion23?: boolean;
+    readonly stableRowAddresses?: () => Promise<(rowId: bigint) => bigint | undefined>;
     readonly resolveRowAddress?: (rowAddress: bigint) => bigint | undefined;
     readonly includeRowAddress?: (rowAddress: bigint) => boolean;
     readonly ef?: number;
@@ -2335,6 +2336,18 @@ export async function readLanceIvfFlatCandidates(
       ...(options.enableUnstableFileVersion23 === undefined ? {} : { enableUnstableFileVersion23: options.enableUnstableFileVersion23 }),
     });
 
+    const rowAddressField = auxiliaryReader.schema.fields.find((field) =>
+      field.parentId === -1 && (field.name === '_rowid' || field.name === '_rowaddr'));
+    let resolveRowAddress = options.resolveRowAddress;
+    if (rowAddressField?.name === '_rowid' && options.stableRowAddresses !== undefined) {
+      // Older V3/V4 writers stored physical addresses under this same name.
+      // Keep the index metric and score the data when the identity is ambiguous.
+      if (metadata.indexVersion >= 3 && fieldText(rowAddressField.metadata, VECTOR_ROW_ID_KIND) !== 'stable') {
+        return { metric, coveredFragments: new Set(), candidates: [], quantized: false };
+      }
+      resolveRowAddress = await options.stableRowAddresses();
+    }
+
     if (config.type === 'IVF_RQ') {
       return await readLanceIvfRqCandidates({
         manifest,
@@ -2347,7 +2360,7 @@ export async function readLanceIvfFlatCandidates(
         indexReader,
         auxiliaryReader,
         metric,
-        ...(options.resolveRowAddress === undefined ? {} : { resolveRowAddress: options.resolveRowAddress }),
+        ...(resolveRowAddress === undefined ? {} : { resolveRowAddress }),
         ...(options.includeRowAddress === undefined ? {} : { includeRowAddress: options.includeRowAddress }),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       });
@@ -2367,7 +2380,7 @@ export async function readLanceIvfFlatCandidates(
         indexReader,
         auxiliaryReader,
         metric,
-        ...(options.resolveRowAddress === undefined ? {} : { resolveRowAddress: options.resolveRowAddress }),
+        ...(resolveRowAddress === undefined ? {} : { resolveRowAddress }),
         ...(options.includeRowAddress === undefined ? {} : { includeRowAddress: options.includeRowAddress }),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       });
@@ -2384,7 +2397,7 @@ export async function readLanceIvfFlatCandidates(
         indexReader,
         auxiliaryReader,
         metric,
-        ...(options.resolveRowAddress === undefined ? {} : { resolveRowAddress: options.resolveRowAddress }),
+        ...(resolveRowAddress === undefined ? {} : { resolveRowAddress }),
         ...(options.includeRowAddress === undefined ? {} : { includeRowAddress: options.includeRowAddress }),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       });
@@ -2401,14 +2414,12 @@ export async function readLanceIvfFlatCandidates(
         indexReader,
         auxiliaryReader,
         metric,
-        ...(options.resolveRowAddress === undefined ? {} : { resolveRowAddress: options.resolveRowAddress }),
+        ...(resolveRowAddress === undefined ? {} : { resolveRowAddress }),
         ...(options.includeRowAddress === undefined ? {} : { includeRowAddress: options.includeRowAddress }),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       });
     }
 
-    const rowAddressField = auxiliaryReader.schema.fields.find((field) =>
-      field.parentId === -1 && (field.name === '_rowid' || field.name === '_rowaddr'));
     const flatField = auxiliaryReader.schema.fields.find((field) => field.parentId === -1 && field.name === 'flat');
     const flatType = flatField === undefined ? undefined : fixedSizeListType(flatField.logicalType);
     if (rowAddressField?.kind !== 'leaf' || rowAddressField.logicalType !== 'uint64' ||
@@ -2492,7 +2503,7 @@ export async function readLanceIvfFlatCandidates(
             : numericVector(flatPageValues[vectorStart + i], flatType.dimension, flatType.itemType);
           const rowAddress = storedRowAddress === undefined
             ? undefined
-            : resolveCandidateRowAddress(storedRowAddress, options.resolveRowAddress, options.includeRowAddress);
+            : resolveCandidateRowAddress(storedRowAddress, resolveRowAddress, options.includeRowAddress);
           if (rowAddress === undefined || vector === undefined) continue;
           topK.add({ rowAddress, distance: lanceVectorDistance(query, vector, metric) });
         }

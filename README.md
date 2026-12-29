@@ -1,6 +1,6 @@
-# Lance TypeScript — Vector search and full-text indexes for Node.js
+# Lance TypeScript
 
-Write Arrow columns to Lance datasets, scan rows and search with vectors, text or SQL. Use the TypeScript API to create indexes and manage datasets in a catalog.
+Write Arrow columns to a Lance dataset, then query it with SQL or search by text and vector similarity. From Node.js, you can scan one column at a time, build indexes and manage datasets in a catalog.
 
 Node.js 22.15+ · [`lance-typescript` on npm](https://www.npmjs.com/package/lance-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES)
 
@@ -10,7 +10,7 @@ Node.js 22.15+ · [`lance-typescript` on npm](https://www.npmjs.com/package/lanc
 npm install lance-typescript arrow-typescript
 ```
 
-Save this as `scores.mts`. It writes two scores to a temporary dataset, scans the score column and removes the directory on exit.
+Save this as `scores.mts`. It stores two scores in a temporary dataset, adds them up and removes the temporary directory.
 
 ```ts
 import { mkdtemp, rm } from "node:fs/promises";
@@ -35,7 +35,15 @@ try {
 }
 ```
 
-Run `node --experimental-strip-types scores.mts`. You’ll see `Rows: 2` and `Total: 46`. In this new dataset the score field has ID `0`. For existing datasets, look up the field ID in `dataset.schema`.
+Run `node --experimental-strip-types scores.mts`. You’ll see `Rows: 2` and `Total: 46`.
+
+The `0` in `scanPrimitiveColumn(0)` is the field ID for `score`. For an existing dataset, find the ID in `dataset.schema`.
+
+## Search vectors from ClickHouse
+
+Pass a ClickHouse [Arrow IPC file or stream](docs/guide.md#search-vectors-from-arrow-ipc) to `createLanceDataset`. Set `vectorDimensions: { embedding: 3 }` to search a three-element `Array(Float32)` column as a vector and keep the other columns intact.
+
+For large results, [stream an HTTP response body or Arrow batches](docs/guide.md#stream-arrow-batches-into-one-version) into a single dataset version.
 
 ## Guides
 

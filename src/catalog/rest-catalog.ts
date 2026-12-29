@@ -35,7 +35,7 @@ export interface LanceRestCatalogOptions {
   readonly authToken?: string;
   readonly context?: Readonly<Record<string, string>>;
   readonly legacyContextHeaders?: boolean;
-  readonly headers?: HeadersInit;
+  readonly headers?: NonNullable<RequestInit['headers']>;
   readonly fetch?: typeof fetch;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
@@ -891,7 +891,7 @@ interface RestRequestOptions {
   readonly accept?: string;
   readonly contentType?: string;
   readonly bodyFormat?: 'json' | 'raw';
-  readonly headers?: HeadersInit;
+  readonly headers?: NonNullable<RequestInit['headers']>;
 }
 
 export interface LanceRestErrorDetails {

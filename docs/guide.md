@@ -196,6 +196,92 @@ The adapter supports `az://` table and external Blob locations, ranged reads,
 conditional object updates, and streamed block uploads. Configure the Azure
 client with the credentials and endpoint used by your application.
 
+## Search vectors from Arrow IPC
+
+ClickHouse sends `Array(Float32)` as an Arrow List. Declare the number of
+coordinates to store that column as a searchable FixedSizeList. The other
+columns keep their Arrow types, including Int64 IDs, fixed-scale decimals
+and microsecond timestamps.
+
+For example, save the result of this query as `orders.arrows`.
+
+```sql
+SELECT id, amount, label, embedding, created
+FROM orders
+ORDER BY id
+SETTINGS output_format_arrow_string_as_string = 1
+FORMAT ArrowStream
+```
+
+Create a new Lance dataset and look up the nearest order.
+
+```ts
+import { readFile } from 'node:fs/promises';
+import { createLanceDataset, createLanceIvfFlatIndex } from 'lance-typescript';
+import { NodeLanceStorage } from 'lance-typescript/node';
+
+const storage = new NodeLanceStorage('./orders.lance');
+const options = { vectorDimensions: { embedding: 3 } };
+const dataset = await createLanceDataset(storage, await readFile('orders.arrows'), options);
+const embedding = dataset.schema.find((field) => field.name === 'embedding');
+if (!embedding) throw new Error('Expected an embedding column');
+const indexed = await createLanceIvfFlatIndex(storage, embedding.id, { numPartitions: 1 });
+const hits = await indexed.searchVector(embedding.id, [0, 1, 0], { k: 1 });
+for (const row of hits) console.log(row.id, row.label, row._distance);
+```
+
+Both `createLanceDataset` and `appendLanceDataset` accept an Arrow Table,
+a RecordBatch, or a complete Arrow IPC file or stream as a `Uint8Array` or
+`ArrayBuffer`. A Node.js Buffer also works. A complete input produces
+one fragment when it contains rows. For a large feed, [stream the
+batches into one version](#stream-arrow-batches-into-one-version).
+
+Use the same `vectorDimensions` on every append. Each named top-level
+List, LargeList or FixedSizeList can hold Float16, Float32 or Float64.
+Every present vector must contain exactly the declared number of finite
+coordinates. A null parent in a nullable column represents an absent
+embedding. Search ranks the present vectors. Lists outside the mapping
+retain their original layout.
+
+## Stream Arrow batches into one version
+
+Pass a Node.js byte stream, a Web response body, or an async iterable of
+Arrow IPC byte chunks to either writer. Use the Arrow **stream** format
+for chunks and the complete `Uint8Array` for an Arrow **file**. An async
+iterable of `RecordBatch` objects works directly, including another
+Lance dataset’s `scanBatches(fieldIds)` result.
+
+```ts
+import { createReadStream } from 'node:fs';
+import { appendLanceDataset, createLanceDataset } from 'lance-typescript';
+import { NodeLanceStorage } from 'lance-typescript/node';
+
+const storage = new NodeLanceStorage('./order-stream.lance');
+const options = { vectorDimensions: { embedding: 3 } };
+const initial = await createLanceDataset(storage, createReadStream('orders.arrows'), options);
+
+async function addOrders(url: URL, signal: AbortSignal) {
+  const response = await fetch(url, { signal });
+  if (!response.ok || !response.body) throw new Error('Expected an ArrowStream response');
+  return appendLanceDataset(storage, response.body, {
+    ...options, signal, expectedVersion: initial.version,
+  });
+}
+```
+
+The writer finishes each nonempty batch as a fragment before requesting
+the next batch. Memory follows the input chunk, the current batch, Arrow
+dictionaries and the fragment metadata for the commit. Readers see the
+previous version until the source finishes and the new manifest publishes.
+A compatible concurrent append can reuse the staged files. Set
+`expectedVersion` to require a specific starting version as in the example.
+
+Use a consistent schema throughout the stream. A schema-only IPC stream
+or a zero-row RecordBatch creates an empty dataset. An empty append keeps
+the current version. If the source fails, a batch fails validation, or the
+signal aborts before publication, readers keep their existing snapshot.
+Storage adapters with `deleteIfExists` also support cleanup of staged files.
+
 ## Search vectors
 
 Search a floating-point FixedSizeList field and return nearest rows as an Arrow
@@ -256,6 +342,12 @@ coverage exactly. IVF_PQ, IVF_SQ, IVF_RQ, IVF_HNSW_PQ, and IVF_HNSW_SQ rank
 covered rows with approximate distances; IVF_FLAT and IVF_HNSW_FLAT score
 reached candidates with the stored vectors.
 
+On tables with stable row IDs, vector indexes store each vector's `_rowid`.
+Search resolves the ID to its live position in the selected snapshot. For
+older V3/V4 indexes where `_rowid` could also hold a physical address,
+search scores the data directly with the index metric. Rebuild those
+indexes to enable partition probing.
+
 Set `refineFactor` to re-rank quantized candidates using the original vectors.
 For example, `{ k: 10, refineFactor: 20 }` retrieves up to 200 candidates,
 computes their full-vector distances, and returns the nearest 10. A factor of
@@ -306,6 +398,39 @@ For an existing IVF_FLAT index, probing every partition also gives a reference.
 Quantized indexes benefit from a separate full-vector baseline.
 Choose the smallest probe count that meets your recall target and check its
 p95 latency with a larger query sample. Repeat after substantial data changes.
+
+## Write packed embeddings
+
+Pass a row-major Float32 matrix from LiteLLM’s `embeddingMatrix` or the
+`Float32Array[]` returned by LangChain’s `embedDocumentsFloat32` to
+`lanceEmbeddingTable`. Pair the embeddings with Arrow columns in the same
+row order. A `BigUint64Array` keeps large unsigned IDs exact.
+
+```ts
+import { createLanceDataset, lanceEmbeddingTable, LanceDataset } from 'lance-typescript';
+import { NodeLanceStorage } from 'lance-typescript/node';
+
+const matrix = { data: Float32Array.of(1, 1, 1, -1), rows: 2, dimensions: 2 };
+const table = lanceEmbeddingTable(matrix, {
+  id: BigUint64Array.of(9007199254740993n, 9007199254740994n),
+  snapshot: ['1767225600123456789', '1767225600123456789'],
+});
+const storage = new NodeLanceStorage('./receipts');
+await createLanceDataset(storage, table, { enableStableRowIds: true });
+const receipts = await LanceDataset.open(storage);
+const hits = await receipts.searchVector(2, Float32Array.of(1, 1), {
+  k: 1, metric: 'cosine', fieldIds: [0, 1, -3],
+});
+console.log(hits.get(0)); // id 9007199254740993n, _rowid 0n, _distance 0
+```
+
+The final column is a required FixedSizeList of finite Float32 coordinates.
+Its default name is `vector`. Pass a third argument to choose another name.
+The helper copies the exact view of the embedding data, so the model can
+reuse its output buffer immediately. The accompanying columns follow Arrow’s
+usual buffer ownership rules. For an empty table, pass a matrix with zero
+rows and the desired dimension. Use the same names, column types and width
+when building a table for `appendLanceDataset`.
 
 ## Combine text and vector search
 
@@ -1436,16 +1561,16 @@ const migrated = await migrateLanceStableRowIds(
 console.log(await migrated.countRows());
 ```
 
-`appendLanceDataset` adds another Arrow table as a new fragment. The input
-schema must match the dataset schema in field order, type, nullability, and
+`appendLanceDataset` adds an Arrow table or a stream of batches in one
+version. The input schema must match the dataset schema in field order, type, nullability, and
 metadata. Compatible concurrent commits are retried against the latest manifest
 when the schema remains unchanged.
 Value-writing operations use Lance data format 2.1 or 2.2, or the opt-in 2.3
 format. Tables in format 2.0 also support deletion and metadata changes.
 Include at least one child field when creating Struct columns.
 The append writer preserves existing manifest fields and index sections while
-publishing the new fragment. New fragments remain outside existing index
-coverage.
+publishing the new fragments. Search combines the existing index with
+a scan of the new fragments.
 
 Append, row deletion, and row update accept `expectedVersion` to require a
 specific current version. A competing commit produces a conflict so the caller
