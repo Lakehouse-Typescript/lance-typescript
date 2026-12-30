@@ -2,7 +2,7 @@
 
 Write Arrow columns to a Lance dataset, then query it with SQL or search by text and vector similarity. From Node.js, you can scan one column at a time, build indexes and manage datasets in a catalog.
 
-Node.js 22.15+ · [`lance-typescript` on npm](https://www.npmjs.com/package/lance-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES)
+Node.js 22.15+ · [`lance-typescript` on npm](https://www.npmjs.com/package/lance-typescript) · [Quick start](#quick-start) · [Next step](#verify-a-nearest-neighbor) · [Features](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES)
 
 ## Quick start
 
@@ -44,6 +44,10 @@ The `0` in `scanPrimitiveColumn(0)` is the field ID for `score`. For an existing
 Pass a ClickHouse [Arrow IPC file or stream](docs/guide.md#search-vectors-from-arrow-ipc) to `createLanceDataset`. Set `vectorDimensions: { embedding: 3 }` to search a three-element `Array(Float32)` column as a vector and keep the other columns intact.
 
 For large results, [stream an HTTP response body or Arrow batches](docs/guide.md#stream-arrow-batches-into-one-version) into a single dataset version.
+
+## Verify a nearest neighbor
+
+In the [ledger search example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/ledger-search.md), Lance and Doris read the same ClickHouse export. Compare the nearest result with the SQL calculation using the original ledger ID.
 
 ## Guides
 
