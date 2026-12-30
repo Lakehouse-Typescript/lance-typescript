@@ -72,7 +72,9 @@
     "docs"
   ],
   "scripts": {
-    "lint": "npm run lint:errors",
+    "lint": "node scripts/lint.mjs && npm run lint:errors",
+    "lint:folders": "node scripts/lint.mjs --folders",
+    "lint:code": "oxlint . --disable-nested-config --format unix",
     "lint:errors": "node scripts/check-error-contracts.mjs",
     "build": "tsc -p tsconfig.json",
     "pretest": "npm run build",
@@ -85,6 +87,7 @@
     "@babel/parser": ">=7.29.21",
     "@types/node": ">=22.20.5",
     "c8": ">=12.0.0",
+    "oxlint": ">=1.95.0",
     "typescript": ">=5.9.3"
   },
   "dependencies": {

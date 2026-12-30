@@ -8088,6 +8088,19 @@ export class LanceDataset {
     yield* this.scanBatchesInternal(fieldIds, options, true);
   }
 
+  private canScanFlatPrimitivePages(fields: readonly LanceManifest['fields'][number][]): boolean {
+    return fields.every((field) =>
+      field.id >= 0 && field.parentId === -1 && field.kind === 'leaf' &&
+      fixedSizeListType(field.logicalType) === undefined) && this.manifest.fragments.every((fragment) =>
+      fragment.deletionFile === undefined && getLanceManifestFragmentOverlays(fragment).length === 0 &&
+      fields.every((field) => {
+        const file = dataFileForField(fragment, field, this.manifest.fields);
+        const index = file === undefined ? undefined : fieldColumnIndex(file, field, this.manifest.fields);
+        return file?.fileMajorVersion === 2 && (file.fileMinorVersion === 1 || file.fileMinorVersion === 2) &&
+          index !== undefined && index >= 0;
+      }));
+  }
+
   private async *scanFlatPrimitivePages(
     field: LanceManifest['fields'][number],
     signal?: AbortSignal,
@@ -8141,10 +8154,12 @@ export class LanceDataset {
     jsonOutput: ReturnType<typeof resolveJsonOutput>,
     includeRowIndices: boolean,
     signal?: AbortSignal,
+    readFields = fields,
+    matches?: (read: (index: number) => LancePrimitiveValue) => boolean,
   ): AsyncIterable<LanceScanBatchWithRowIndices> {
-    const iterators = fields.map((field) => this.scanFlatPrimitivePages(field, signal)[Symbol.asyncIterator]());
-    const pages: Array<readonly LancePrimitiveValue[] | undefined> = fields.map(() => undefined);
-    const offsets = fields.map(() => 0);
+    const iterators = readFields.map((field) => this.scanFlatPrimitivePages(field, signal)[Symbol.asyncIterator]());
+    const pages: Array<readonly LancePrimitiveValue[] | undefined> = readFields.map(() => undefined);
+    const offsets = readFields.map(() => 0);
     let rowIndex = 0n;
     let rowsSinceYield = 0;
     let columns: LancePrimitiveValue[][] = fields.map(() => []);
@@ -8166,19 +8181,36 @@ export class LanceDataset {
           throw new LanceError('CORRUPT_FILE', 'Selected Lance columns have different row counts');
         }
         if (!exhausted) {
-          let count = Math.min(batchSize - columns[0]!.length, 8192 - rowsSinceYield);
+          let count = 8192 - rowsSinceYield;
+          if (!matches) count = Math.min(batchSize - columns[0]!.length, count);
           for (let index = 0; index < pages.length; index += 1) {
             count = Math.min(count, pages[index]!.length - offsets[index]!);
           }
-          for (let index = 0; index < pages.length; index += 1) {
-            const start = offsets[index]!;
-            const page = pages[index]!;
-            for (let row = start; row < start + count; row += 1) columns[index]!.push(page[row]!);
-            offsets[index] = start + count;
+          if (matches) {
+            // Predicate-only columns follow the requested projection. Each page
+            // can end on a different row, so advance every input by the same span.
+            let row = 0;
+            const read = (index: number) => pages[index]![offsets[index]! + row]!;
+            for (; row < count; row += 1) {
+              if (!matches(read)) continue;
+              for (let index = 0; index < columns.length; index += 1) columns[index]!.push(read(index));
+              if (includeRowIndices) rowIndices.push(rowIndex + BigInt(row));
+              if (columns[0]!.length === batchSize) {
+                count = row + 1;
+                break;
+              }
+            }
+          } else {
+            for (let index = 0; index < pages.length; index += 1) {
+              const start = offsets[index]!;
+              const page = pages[index]!;
+              for (let row = start; row < start + count; row += 1) columns[index]!.push(page[row]!);
+            }
+            if (includeRowIndices) {
+              for (let row = 0; row < count; row += 1) rowIndices.push(rowIndex + BigInt(row));
+            }
           }
-          if (includeRowIndices) {
-            for (let row = 0; row < count; row += 1) rowIndices.push(rowIndex + BigInt(row));
-          }
+          for (let index = 0; index < offsets.length; index += 1) offsets[index]! += count;
           rowIndex += BigInt(count);
           rowsSinceYield += count;
         }
@@ -8247,17 +8279,7 @@ export class LanceDataset {
       yield* this.scanBatchesWithPredicate(fieldIds, fields, options, batchSize, includeRowIndices);
       return;
     }
-    const flatPages = batchSizeBytes === undefined && fields.every((field) =>
-      field.id >= 0 && field.parentId === -1 && field.kind === 'leaf' &&
-      fixedSizeListType(field.logicalType) === undefined) && this.manifest.fragments.every((fragment) =>
-      fragment.deletionFile === undefined && getLanceManifestFragmentOverlays(fragment).length === 0 &&
-      fields.every((field) => {
-        const file = dataFileForField(fragment, field, this.manifest.fields);
-        const index = file === undefined ? undefined : fieldColumnIndex(file, field, this.manifest.fields);
-        return file?.fileMajorVersion === 2 && (file.fileMinorVersion === 1 || file.fileMinorVersion === 2) &&
-          index !== undefined && index >= 0;
-      }));
-    if (flatPages) {
+    if (batchSizeBytes === undefined && this.canScanFlatPrimitivePages(fields)) {
       yield* this.scanFlatPrimitiveBatches(fields, schema, batchSize, jsonOutput,
         includeRowIndices, options.signal);
       return;
@@ -8609,6 +8631,18 @@ export class LanceDataset {
       } finally {
         await file.close?.();
       }
+    }
+
+    if (candidateIntervals.size === 0 && options.batchSizeBytes === undefined &&
+        readFields.length > 1 && this.canScanFlatPrimitivePages(readFields)) {
+      yield* this.scanFlatPrimitiveBatches(fields, schema, batchSize, jsonOutput, includeRowIndices, options.signal,
+        readFields, (read) => matchesLanceScalarPredicateExpression(
+          filter,
+          (fieldId) => read(readColumnByFieldId.get(fieldId)!),
+          (fieldId) => predicateFields.get(fieldId)!.logicalType,
+          membershipCache,
+        ));
+      return;
     }
 
     if (candidateIntervals.size === 0) {
@@ -11253,6 +11287,7 @@ export class LanceDataset {
     }
 
     const filterAddresses = preparedFilterAddresses ?? await this.searchFilterAddresses(options);
+    if (filterAddresses?.size === 0) return { selectedIndices: [], fieldIds, candidates: [] };
     const topK = new LanceVectorTopK(candidateLimit);
     const fragmentsById = new Map(this.manifest.fragments.map((fragment) => [fragment.id, fragment]));
     const deletionVectors = new Map<bigint, LanceDeletionVector>();
@@ -11534,6 +11569,10 @@ export class LanceDataset {
     filterAddresses: ReadonlySet<bigint> | undefined,
     options: LanceVectorSearchOptions,
   ): Promise<RecordBatch[]> {
+    if (filterAddresses?.size === 0) {
+      const empty = await this.takeVectorResults([], fieldIds, [], options.signal);
+      return queries.map(() => empty);
+    }
     const metric = options.metric ?? 'l2';
     const searches = queries.map((query) => ({
       query,

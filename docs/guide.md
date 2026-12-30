@@ -432,6 +432,20 @@ usual buffer ownership rules. For an empty table, pass a matrix with zero
 rows and the desired dimension. Use the same names, column types and width
 when building a table for `appendLanceDataset`.
 
+A Flight SQL result can supply the metadata columns directly. Pass an Arrow
+`Table` or `RecordBatch` with one row per embedding. The result reuses its
+column vectors, keeps the original batch boundaries and metadata, and adds a
+fixed-width Float32 vector to each row. Compatible Arrow installations can
+share tables and record batches directly, including when updating rows with
+`updateLanceRows`. For a named set of columns, the helper copies vectors
+from a second installation into local vectors.
+
+```ts
+const quotes = await flight.queryTable('SELECT * FROM fares ORDER BY seq');
+const indexed = lanceEmbeddingTable(matrix, quotes, 'embedding');
+await createLanceDataset(storage, indexed);
+```
+
 ## Combine text and vector search
 
 Use `dataset.searchHybrid` with the same text clauses and vectors accepted by

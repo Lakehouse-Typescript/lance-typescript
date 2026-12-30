@@ -3,6 +3,7 @@ import {
   type Metadata, type Vector as ArrowVector,
 } from 'arrow-typescript';
 import { LanceError } from '../errors.js';
+import { isArrowRows } from './arrow-input.js';
 import { isArrowStream, readArrowStream, type ArrowStreamInput } from './arrow-stream.js';
 import { appendVectorRows, vectorDimensions, vectorField } from './arrow-vectors.js';
 import { uuidV4 } from '../uuid.js';
@@ -4238,7 +4239,7 @@ function validateLanceRowSelections(
     }
     if (operation === 'update') {
       const rows = 'rows' in selection ? selection.rows : undefined;
-      if (!(rows instanceof Table) && !(rows instanceof RecordBatch)) {
+      if (!isArrowRows(rows)) {
         throw new LanceError('INVALID_ARGUMENT', 'Lance row updates require an Arrow Table or RecordBatch');
       }
     }

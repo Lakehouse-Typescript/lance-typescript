@@ -1,7 +1,8 @@
 import {
-  field, fixedSizeList, RecordBatch, recordBatchFromArrays, schema, Table, vectorFromBuffers,
+  field, fixedSizeList, RecordBatch, schema, Table, vectorFromBuffers,
   type Columns,
 } from 'arrow-typescript';
+import { isArrowRows, namedBatch } from './arrow-input.js';
 import { invalidArgument } from '../errors.js';
 
 /** Packed row-major embeddings such as the result of LiteLLM embeddingMatrix. */
@@ -18,14 +19,16 @@ function isRows(input: LanceEmbeddingMatrix | readonly Float32Array[]): input is
 /** Build an Arrow table with a final FixedSizeList column, ready for creation or append. */
 export function lanceEmbeddingTable(
   input: LanceEmbeddingMatrix | readonly Float32Array[],
-  columns: Columns = {},
+  columns: Columns | RecordBatch | Table = {},
   name = 'vector',
 ): Table {
   if (input === null || typeof input !== 'object') invalidArgument('Expected a matrix or Float32Array rows');
   if (columns === null || typeof columns !== 'object' || Array.isArray(columns)) {
     invalidArgument('Expected named Arrow columns alongside the embeddings');
   }
-  if (typeof name !== 'string' || name.length === 0 || Object.hasOwn(columns, name)) {
+  const arrow = isArrowRows(columns);
+  if (typeof name !== 'string' || name.length === 0 ||
+      (arrow ? columns.schema.fields.some((column) => column.name === name) : Object.hasOwn(columns, name))) {
     invalidArgument('Choose a distinct, nonempty embedding column name');
   }
   const rows = isRows(input) ? input.length : input.rows;
@@ -35,6 +38,9 @@ export function lanceEmbeddingTable(
   }
   if (width === undefined || !Number.isInteger(width) || width < 1 || width > 0x7fff_ffff) {
     invalidArgument('Embeddings require a positive 32-bit dimension');
+  }
+  if (arrow && columns.numRows !== rows) {
+    invalidArgument(`Expected ${rows} Arrow rows alongside the embeddings, received ${columns.numRows}`);
   }
   const length = rows * width;
   if (length > 0x7fff_ffff) invalidArgument('Embedding values exceed the Arrow child length limit');
@@ -63,12 +69,22 @@ export function lanceEmbeddingTable(
   }
 
   try {
-    const metadata = recordBatchFromArrays(columns);
+    const metadata = arrow ? columns : namedBatch(columns);
     const type = fixedSizeList('float32', width, false);
-    const child = vectorFromBuffers('float32', { length, data });
-    const vector = vectorFromBuffers(type, { length: rows, children: [child] });
-    const layout = schema([...metadata.schema.fields, field(name, type, false)]);
-    return new Table(layout, [new RecordBatch(layout, [...metadata.columns, vector], rows)]);
+    const layout = schema([...metadata.schema.fields, field(name, type, false)], metadata.schema.metadata);
+    const batches = 'batches' in metadata ? metadata.batches : [metadata];
+    let offset = 0;
+    const result = batches.map((batch) => {
+      // Retain Arrow columns and their batch boundaries. Each vector child
+      // borrows only its rows from the single snapshot of the model output.
+      const count = arrow ? batch.numRows : rows;
+      const size = count * width;
+      const child = vectorFromBuffers('float32', { length: size, data: data.subarray(offset, offset + size) });
+      offset += size;
+      const vector = vectorFromBuffers(type, { length: count, children: [child] });
+      return new RecordBatch(layout, [...batch.columns, vector], count, batch.metadata);
+    });
+    return new Table(layout, result, 'batches' in metadata ? metadata.fileMetadata : undefined);
   } catch (cause) {
     invalidArgument(`Invalid embedding columns: ${cause instanceof Error ? cause.message : String(cause)}`);
   }
