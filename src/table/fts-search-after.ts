@@ -43,18 +43,17 @@ function invalidCursor(): never {
   throw new LanceError('INVALID_ARGUMENT', 'FTS search cursor is invalid or does not match this dataset and query');
 }
 
+// Each conversion writes and reads synchronously, including in the ranking comparator.
+const scoreView = new DataView(new ArrayBuffer(4));
+
 function float32Bits(value: number): number {
-  const buffer = new ArrayBuffer(4);
-  const view = new DataView(buffer);
-  view.setFloat32(0, value === 0 ? 0 : Math.fround(value), true);
-  return view.getUint32(0, true);
+  scoreView.setFloat32(0, value === 0 ? 0 : Math.fround(value), true);
+  return scoreView.getUint32(0, true);
 }
 
 function float32FromBits(value: number): number {
-  const buffer = new ArrayBuffer(4);
-  const view = new DataView(buffer);
-  view.setUint32(0, value, true);
-  return view.getFloat32(0, true);
+  scoreView.setUint32(0, value, true);
+  return scoreView.getFloat32(0, true);
 }
 
 function orderedFloat32Key(value: number): number {

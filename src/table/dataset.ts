@@ -1,4 +1,5 @@
 import { LanceError } from '../errors.js';
+import { TopK } from '../top-k.js';
 import { fuseLanceRanks, type LanceHybridQuery, type LanceHybridSearchOptions } from './hybrid-search.js';
 import { decodeLanceJsonText } from './jsonb.js';
 import { parseLanceDecimalType } from '../file/decimal.js';
@@ -5983,11 +5984,15 @@ export class LanceDataset {
     }
   }
 
+  private get usesStableRowIds(): boolean {
+    return (this.manifest.readerFeatureFlags & (1n << 1n)) !== 0n;
+  }
+
   private async *scanRowLineageColumn(
     fieldId: number,
     options: ScanPrimitiveColumnOptions,
   ): AsyncIterable<LancePrimitiveValue> {
-    const stableRowIds = (this.manifest.readerFeatureFlags & (1n << 1n)) !== 0n;
+    const stableRowIds = this.usesStableRowIds;
     if (!stableRowIds && fieldId !== -3) {
       throw new LanceError('UNSUPPORTED_FEATURE', 'Row-version columns require stable row IDs');
     }
@@ -10885,12 +10890,13 @@ export class LanceDataset {
       return node.must.length > 0 || node.should.some((child) =>
         matchesQuery(child, termFrequencies, positionsByToken));
     };
+    const noPositions = new Map<string, readonly number[]>();
     const recordDocument = (
       rowIndex: bigint,
       rowAddress: bigint,
       documentLength: number,
       termFrequencies: Map<string, number>,
-      positionsByToken: Map<string, readonly number[]>,
+      positionsByToken: ReadonlyMap<string, readonly number[]> = noPositions,
     ): void => {
       if (documentLength === 0) return;
       documentCount += 1n;
@@ -10919,10 +10925,13 @@ export class LanceDataset {
         }
         const tokens = value === null ? [] : tokenizeLanceBaseText(value, activeTokenizer);
         const termFrequencies = new Map<string, number>();
-        const positionsByToken = new Map<string, number[]>();
+        const positionsByToken = includesPhrase ? new Map<string, number[]>() : undefined;
         for (const token of tokens) {
           if (queryTermSet.has(token.text)) {
             termFrequencies.set(token.text, (termFrequencies.get(token.text) ?? 0) + 1);
+            if (positionsByToken === undefined) {
+              continue;
+            }
             const positions = positionsByToken.get(token.text) ?? [];
             positions.push(token.position);
             positionsByToken.set(token.text, positions);
@@ -10933,9 +10942,33 @@ export class LanceDataset {
       }
       flatRows.length = 0;
     };
-    const identityIterator = this.scanPrimitiveColumn(-3, options.signal === undefined
-      ? {}
-      : { signal: options.signal })[Symbol.asyncIterator]();
+    const indexedTerms = indexData === undefined ? [] : queryTerms.map((term) => ({
+      term,
+      postings: indexData.postingsByToken.get(term),
+      positions: includesPhrase ? indexData.positionsByToken.get(term) : undefined,
+    }));
+    const recordIndexedRow = (
+      rowIndex: bigint, rowAddress: bigint, rowId: bigint, documentLength: number,
+    ): void => {
+      const termFrequencies = new Map<string, number>();
+      const positionsByToken = includesPhrase ? new Map<string, readonly number[]>() : undefined;
+      for (const { term, postings, positions } of indexedTerms) {
+        const frequency = postings?.get(rowId);
+        if (frequency === undefined) {
+          continue;
+        }
+        termFrequencies.set(term, frequency);
+        const offsets = positions?.get(rowId);
+        if (offsets !== undefined) {
+          positionsByToken?.set(term, offsets);
+        }
+      }
+      recordDocument(rowIndex, rowAddress, documentLength, termFrequencies, positionsByToken);
+    };
+    // Without stable IDs the row identity is the physical address already computed below.
+    const identityIterator = this.usesStableRowIds
+      ? this.scanPrimitiveColumn(-3, options.signal === undefined ? {} : { signal: options.signal })[Symbol.asyncIterator]()
+      : undefined;
     const seenRowIds = new Set<bigint>();
     let visibleRowIndex = 0n;
     try {
@@ -10948,34 +10981,25 @@ export class LanceDataset {
           ? {}
           : { signal: options.signal });
         const updatedRows = collectLanceOverlayTouchedOffsets(fragment, [fieldId], options.signal);
+        const addressPrefix = fragment.id << 32n;
 
         for (let rowOffset = 0n; rowOffset < fragment.physicalRows; rowOffset += 1n) {
           if (deletedRows.has(rowOffset)) continue;
           options.signal?.throwIfAborted();
-          const identity = await identityIterator.next();
-          if (identity.done || typeof identity.value !== 'bigint' || identity.value < 0n) {
+          const rowAddress = addressPrefix | rowOffset;
+          const identity = identityIterator === undefined ? undefined : await identityIterator.next();
+          const rowId: unknown = identity === undefined ? rowAddress : identity.value;
+          if (identity?.done || typeof rowId !== 'bigint' || rowId < 0n) {
             throw new LanceError('CORRUPT_FILE', 'FTS scan returned an invalid row identity');
           }
-          const rowId = identity.value;
           if (seenRowIds.has(rowId)) throw new LanceError('CORRUPT_FILE', 'FTS scan contains duplicate visible row identities');
           seenRowIds.add(rowId);
-          const rowAddress = (fragment.id << 32n) | rowOffset;
           const isIndexed = indexData !== undefined && indexSnapshotMatches &&
             indexData.coveredFragments.has(fragment.id) &&
             !updatedRows.has(rowOffset) && indexData.documentLengths.has(rowId) &&
             (!includesPhrase || indexData.positionsAvailable);
           if (isIndexed) {
-            const documentLength = indexData.documentLengths.get(rowId)!;
-            const termFrequencies = new Map<string, number>();
-            const positionsByToken = new Map<string, readonly number[]>();
-            for (const term of queryTerms) {
-              const frequency = indexData.postingsByToken.get(term)?.get(rowId);
-              if (frequency === undefined) continue;
-              termFrequencies.set(term, frequency);
-              const positions = indexData.positionsByToken.get(term)?.get(rowId);
-              if (positions !== undefined) positionsByToken.set(term, positions);
-            }
-            recordDocument(visibleRowIndex, rowAddress, documentLength, termFrequencies, positionsByToken);
+            recordIndexedRow(visibleRowIndex, rowAddress, rowId, indexData.documentLengths.get(rowId)!);
           } else {
             flatRows.push({ rowIndex: visibleRowIndex, rowAddress });
             if (flatRows.length === 512) await processFlatRows();
@@ -10984,12 +11008,11 @@ export class LanceDataset {
         }
       }
       await processFlatRows();
-      const extraIdentity = await identityIterator.next();
-      if (!extraIdentity.done) {
+      if (identityIterator !== undefined && !(await identityIterator.next()).done) {
         throw new LanceError('CORRUPT_FILE', 'FTS identity scan contains rows beyond the manifest fragments');
       }
     } finally {
-      await identityIterator.return?.();
+      await identityIterator?.return?.();
     }
 
     const float32 = Math.fround;
@@ -11031,37 +11054,36 @@ export class LanceDataset {
       }
       return score;
     };
-    const scored = candidates.map((candidate) => {
+    const idfByTerm = new Map<string, number>();
+    for (const [term, count] of documentFrequencies) {
+      const tokenDocs = float32(Number(count));
+      const numerator = float32(float32(numDocs - tokenDocs) + 0.5);
+      const denominator = float32(tokenDocs + 0.5);
+      idfByTerm.set(term, float32(Math.log(float32(float32(numerator / denominator) + 1))));
+    }
+    // Keep one extra hit to distinguish a full last page from a page with a successor.
+    type Hit = { readonly rowAddress: bigint; readonly rowIndex: bigint; readonly score: number };
+    const top = new TopK<Hit>(k + 1, (left, right) =>
+      compareLanceFtsSearchOrder(left.score, left.rowAddress, right.score, right.rowAddress));
+    for (const candidate of candidates) {
       const termScores = new Map<string, number>();
-      for (const term of queryTerms) {
-        const frequency = candidate.termFrequencies.get(term);
-        if (frequency === undefined) continue;
-        const tokenDocs = float32(Number(documentFrequencies.get(term) ?? 0n));
-        const numerator = float32(float32(numDocs - tokenDocs) + 0.5);
-        const denominator = float32(tokenDocs + 0.5);
-        const idf = float32(Math.log(float32(float32(numerator / denominator) + 1)));
+      const lengthRatio = float32(float32(0.75 * float32(candidate.documentLength)) / avgDocumentLength);
+      const documentNorm = float32(1.2 * float32(float32(0.25) + lengthRatio));
+      for (const [term, frequency] of candidate.termFrequencies) {
         const tokenFrequency = float32(frequency);
-        const lengthRatio = float32(float32(0.75 * float32(candidate.documentLength)) / avgDocumentLength);
-        const documentNorm = float32(1.2 * float32(float32(0.25) + lengthRatio));
         const documentWeight = float32(float32(float32(2.2 * tokenFrequency) /
           float32(tokenFrequency + documentNorm)));
-        termScores.set(term, float32(idf * documentWeight));
+        termScores.set(term, float32(idfByTerm.get(term)! * documentWeight));
       }
-      return {
-        ...candidate,
-        score: scoreQuery(preparedQuery, candidate.termFrequencies, termScores, candidate.positionsByToken),
-      };
-    }).filter((candidate) => searchAfter === undefined || compareLanceFtsSearchOrder(
-      candidate.score,
-      candidate.rowAddress,
-      searchAfter.score,
-      searchAfter.rowAddress,
-    ) > 0).sort((left, right) => compareLanceFtsSearchOrder(
-      left.score,
-      left.rowAddress,
-      right.score,
-      right.rowAddress,
-    )).slice(0, k + 1);
+      const score = scoreQuery(preparedQuery, candidate.termFrequencies, termScores, candidate.positionsByToken);
+      const { rowIndex, rowAddress } = candidate;
+      if (searchAfter !== undefined &&
+          compareLanceFtsSearchOrder(score, rowAddress, searchAfter.score, searchAfter.rowAddress) <= 0) {
+        continue;
+      }
+      top.add({ score, rowAddress, rowIndex });
+    }
+    const scored = top.values();
     const hasMore = scored.length > k;
     const pageCandidates = scored.slice(0, k);
     const nextCursor = hasMore && pageCandidates.length > 0

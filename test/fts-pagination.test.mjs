@@ -30,6 +30,7 @@ async function checkPages(dataset, query, pageSize) {
     });
     actual.push(...rows(page.batch));
     cursor = page.nextCursor;
+    assert.equal(cursor !== undefined, actual.length < expected.length);
     if (cursor !== undefined) {
       assert.ok(!cursors.has(cursor));
       cursors.add(cursor);
@@ -39,6 +40,36 @@ async function checkPages(dataset, query, pageSize) {
   assert.deepEqual(actual, expected);
   return expected;
 }
+
+test('keeps late winners, tied scores and negative boosts across FTS page boundaries', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'lance-fts-ranking-'));
+  try {
+    const storage = new NodeLanceStorage(directory);
+    const initial = await createLanceDataset(storage, table(
+      [0, 1, 2, 3, 4, 5], ['red blue', 'red pear', 'red blue', 'red red', 'red pear', 'red red'],
+    ));
+    const query = { boost: {
+      positive: { match: { terms: 'red' } },
+      negative: { match: { terms: 'blue' } },
+      negativeBoost: 2,
+    } };
+    const indexed = await createLanceFtsIndex(storage, 1);
+    for (const dataset of [initial, indexed]) {
+      dataset.scanRowLineageColumn = () => assert.fail('Physical row addresses need no separate identity scan');
+      for (const size of [1, 2, 3]) {
+        const result = await checkPages(dataset, query, size);
+        assert.deepEqual(result.map((row) => row.id), [3, 5, 1, 4, 0, 2]);
+        assert.deepEqual(result.map((row) => row._score), [
+          0.10189853608608246, 0.10189853608608246,
+          0.07410802692174911, 0.07410802692174911,
+          -1.9851309061050415, -1.9851309061050415,
+        ]);
+      }
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test('paginates tied FTS scores across snapshots and uncovered fragments', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lance-fts-pages-'));
