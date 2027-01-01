@@ -2269,6 +2269,11 @@ dataset. The benchmark checks recall against an exact scan. Repeated searches
 reuse validated graph partitions and decoded vectors within a bounded cache.
 Each query applies its own visibility filters and computes fresh distances.
 
+Use `node benchmarks/vector-search.mjs 100000 32 --baseline=../lance-base --case=hnsw`
+to compare two builds on one 100-partition index with default search settings.
+The benchmark checks IDs and distances for 13 seeded queries, reports recall
+against exact top-10 results and times the last 11 queries.
+
 ## Specification layers
 
 The implementation follows Lance file, table, index, catalog, and namespace

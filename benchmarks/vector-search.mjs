@@ -93,8 +93,12 @@ async function measureExactBatch(dataset) {
 
 async function compareReads(storage, baselineDirectory) {
   const previous = await import(pathToFileURL(resolve(baselineDirectory, 'dist/index.js')).href);
+  const workload = process.argv.find((arg) => arg.startsWith('--case='))?.slice('--case='.length);
+  const hnsw = workload === 'hnsw';
   const exact = await createLanceDataset(storage, table);
-  const indexed = await createLanceIvfFlatIndex(storage, 1, { numPartitions: 32, maxIterations: 8 });
+  const indexed = hnsw
+    ? await createLanceIvfHnswFlatIndex(storage, 1, { numPartitions: 100, maxIterations: 4 })
+    : await createLanceIvfFlatIndex(storage, 1, { numPartitions: 32, maxIterations: 8 });
   // Both builds open the same snapshots, including the same trained partitions.
   const datasets = [
     {
@@ -103,14 +107,14 @@ async function compareReads(storage, baselineDirectory) {
     },
     { exact, indexed },
   ];
-  const warmups = 3;
+  const warmups = hnsw ? 2 : 3;
   const rounds = Number(process.argv.find((arg) => arg.startsWith('--rounds='))?.slice('--rounds='.length) ?? 11);
   if (!Number.isSafeInteger(rounds) || rounds < 1 || rounds > 1000) throw new RangeError('Use 1 to 1000 rounds');
-  const workload = process.argv.find((arg) => arg.startsWith('--case='))?.slice('--case='.length);
+  let hits = 0;
   const queries = Array.from({ length: rounds + warmups + 7 }, () => Float32Array.from({ length: dimension }, random));
   const indices = Array.from({ length: 10 }, (_, i) => BigInt(rows - 1 - 13 * i));
   const options = { k: 10, fieldIds: [0] };
-  const cases = [
+  const cases = hnsw ? [['hnsw', ({ indexed }, i) => indexed.searchVector(1, queries[i], options)]] : [
     ['exact', ({ exact }, i) => exact.searchVector(1, queries[i], options)],
     ['projected', ({ exact }, i) => exact.searchVector(1, queries[i], { k: 10 })],
     ['batch8', ({ exact }, i) => exact.searchVectorBatch(1, queries.slice(i, i + 8), options)],
@@ -137,6 +141,10 @@ async function compareReads(storage, baselineDirectory) {
       for (const { name: field } of results[0].schema.fields) {
         assert.deepEqual([...results[1].getChild(field)], [...results[0].getChild(field)], name + ' ' + field);
       }
+      if (hnsw) {
+        const expected = new Set(nearestIds(queries[round]));
+        hits += [...results[1].getChild('id')].filter((id) => expected.has(id)).length;
+      }
     }
   }
   const median = (times) => {
@@ -149,7 +157,8 @@ async function compareReads(storage, baselineDirectory) {
     const wins = times[1].filter(({ ms }, i) => ms < times[0][i].ms).length;
     return { name, baselineMs, currentMs, speedup: baselineMs / currentMs, baselineCpuMs, currentCpuMs, wins };
   });
-  return { warmups, rounds, gcBeforeRun: typeof globalThis.gc === 'function', medians };
+  return { warmups, rounds, gcBeforeRun: typeof globalThis.gc === 'function', medians,
+    ...(hnsw ? { recallAt10: hits / (10 * (warmups + rounds)) } : {}) };
 }
 
 async function measureRecall(storage) {

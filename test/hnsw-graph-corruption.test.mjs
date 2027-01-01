@@ -8,6 +8,7 @@ import { writeLanceRoaringDeletionVector } from '../dist/table/deletion-vector.j
 import { decodeListPage } from '../dist/table/dataset.js';
 import { parseLanceIndexSection } from '../dist/table/index-section.js';
 import { LanceVectorTopK, readLanceIvfFlatCandidates } from '../dist/table/vector-index-search.js';
+import { VectorPageCache } from '../dist/table/vector-page-cache.js';
 import {
   buildLanceIvfFlatIndexSegment, buildLanceIvfPqIndexSegment, buildLanceIvfSqIndexSegment,
 } from '../dist/table/vector-index-writer.js';
@@ -62,10 +63,24 @@ async function graphFixture(build, options) {
   const storage = { async open(path) {
     return asRandomAccessFile(path.endsWith('auxiliary.idx') ? segment.auxiliaryFileContents : segment.indexFileContents);
   } };
-  const query = (id, options) => readLanceIvfFlatCandidates(storage, { fields: [field], basePaths: [] },
+  const query = (id, options, version = 1n) => readLanceIvfFlatCandidates(storage, { version, fields: [field], basePaths: [] },
     metadata, 0, rows[id].vector, 2, new LanceVectorTopK(3), options);
   return { graphFile, search, ids, partitions, query };
 }
+
+test('decoded pages evict by weight and recency, including replacement during concurrent reads', () => {
+  const cache = new VectorPageCache(10);
+  cache.set(1, 'a', 5);
+  cache.set(2, 'b', 5);
+  cache.set(2, 'b2', 4);
+  assert.equal(cache.get(1), 'a');
+  cache.set(3, 'c', 5);
+  assert.equal(cache.get(2), undefined);
+  cache.set(4, 'oversize', 11);
+  assert.equal(cache.get(4), undefined);
+  assert.equal(cache.get(1), 'a');
+  assert.equal(cache.get(3), 'c');
+});
 
 test('reuses validated HNSW graphs and evaluates visibility for each query', async (t) => {
   const { query } = await graphFixture(buildLanceIvfFlatIndexSegment, {});
@@ -73,11 +88,18 @@ test('reuses validated HNSW graphs and evaluates visibility for each query', asy
   const graphReads = () => decode.mock.calls.filter((call) => call.arguments[3] === 'uint32').length;
   assert.equal((await query(5)).candidates[0].rowAddress, 5n);
   const reads = graphReads();
+  const addressReads = () => decode.mock.calls.filter((call) => call.arguments[3] === 'uint64').length;
+  const firstAddressReads = addressReads();
+  assert.ok(firstAddressReads > 0);
   assert.ok(reads > 0);
   assert.equal((await query(17)).candidates[0].rowAddress, 17n);
   const filtered = await query(17, { includeRowAddress: (row) => row !== 17n });
   assert.ok(filtered.candidates.every((candidate) => candidate.rowAddress !== 17n));
   assert.equal(graphReads(), reads);
+  assert.equal(addressReads(), firstAddressReads);
+  assert.equal((await query(17, {}, 2n)).candidates[0].rowAddress, 17n);
+  assert.ok(addressReads() > firstAddressReads);
+  assert.ok(graphReads() > reads);
 });
 
 for (const [name, build, options] of [

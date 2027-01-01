@@ -384,7 +384,7 @@ function tableFromColumns(
   return new Table(schema, [new RecordBatch(schema, children, length)]);
 }
 
-function stringColumn(dataset: LanceDataset, name: string): Promise<readonly unknown[]> {
+function stringColumnId(dataset: LanceDataset, name: string) {
   const field = dataset.manifest.fields.find((candidate) =>
     candidate.parentId === -1 && candidate.name === name,
   );
@@ -392,11 +392,7 @@ function stringColumn(dataset: LanceDataset, name: string): Promise<readonly unk
       (field.logicalType !== 'string' && field.logicalType !== 'large_string')) {
     throw new LanceError('CORRUPT_FILE', `Directory Catalog manifest column ${name} must be a string`);
   }
-  return (async () => {
-    const values: unknown[] = [];
-    for await (const value of dataset.scanPrimitiveColumn(field.id)) values.push(value);
-    return values;
-  })();
+  return field.id;
 }
 
 function requiredString(value: unknown, label: string): string {
@@ -524,11 +520,17 @@ export class LanceDirectoryCatalogV2 {
     if (dataset === undefined) return { escapedIds: false, objects: [], byId: new Map() };
     const escapedIds = (catalogFeatureFlags(dataset.manifest.tableMetadata, READER_FLAGS_KEY) & ESCAPED_IDS_FLAG) !== 0n;
     if (writable) catalogFeatureFlags(dataset.manifest.tableMetadata, WRITER_FLAGS_KEY);
+    const objectId = stringColumnId(dataset, 'object_id');
+    const objectType = stringColumnId(dataset, 'object_type');
+    const location = stringColumnId(dataset, 'location');
+    const metadataId = stringColumnId(dataset, 'metadata');
+    const read = async (id: typeof objectId) => {
+      const values: unknown[] = [];
+      for await (const value of dataset.scanPrimitiveColumn(id)) values.push(value);
+      return values;
+    };
     const [objectIds, objectTypes, locations, metadata] = await Promise.all([
-      stringColumn(dataset, 'object_id'),
-      stringColumn(dataset, 'object_type'),
-      stringColumn(dataset, 'location'),
-      stringColumn(dataset, 'metadata'),
+      read(objectId), read(objectType), read(location), read(metadataId),
     ]);
     if (objectIds.length !== objectTypes.length || objectIds.length !== locations.length ||
         objectIds.length !== metadata.length) {

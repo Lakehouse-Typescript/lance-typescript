@@ -1,3 +1,4 @@
+import { VectorPageCache } from './vector-page-cache.js';
 import { TopK } from '../top-k.js';
 import { appendValues } from '../append-values.js';
 import { LanceError } from '../errors.js';
@@ -425,16 +426,23 @@ function pageLocations(pages: readonly { readonly numRows: bigint }[], rowCount:
   return locations;
 }
 
+interface ColumnPage<T> {
+  readonly length: number;
+  readonly byteLength?: number;
+  at(index: number): T | undefined;
+}
+
 async function cachedColumnReader<T>(input: {
+  readonly shared?: VectorPageCache<ColumnPage<T>>;
   readonly reader: LanceFileReader;
   readonly columnIndex: number;
   readonly rowCount: bigint;
   readonly label: string;
-  readonly decodePage: (pageIndex: number, page: LancePageMetadata) => Promise<readonly T[]>;
+  readonly decodePage: (pageIndex: number, page: LancePageMetadata) => Promise<ColumnPage<T>>;
 }): Promise<(row: bigint) => Promise<T | undefined>> {
   const column = await input.reader.readColumn(input.columnIndex);
   const locations = pageLocations(column.pages, input.rowCount, input.label);
-  const cachedPages = new Map<number, readonly T[]>();
+  const cachedPages = new Map<number, ColumnPage<T>>();
   return async (row) => {
     if (row < 0n || row >= input.rowCount) {
       throw new LanceError('CORRUPT_FILE', `${input.label} row is outside the column`);
@@ -449,17 +457,19 @@ async function cachedColumnReader<T>(input: {
       else {
         let pageValues = cachedPages.get(middle);
         if (pageValues === undefined) {
-          pageValues = await input.decodePage(middle, column.pages[middle]!);
+          const shared = input.shared?.get(middle);
+          pageValues = shared ?? await input.decodePage(middle, column.pages[middle]!);
           if (BigInt(pageValues.length) !== column.pages[middle]!.numRows) {
             throw new LanceError('CORRUPT_FILE', `${input.label} page has an invalid row count`);
           }
+          if (!shared) input.shared?.set(middle, pageValues, pageValues.byteLength ?? 0);
           cachedPages.set(middle, pageValues);
           if (cachedPages.size > 8) cachedPages.delete(cachedPages.keys().next().value!);
         } else {
           cachedPages.delete(middle);
           cachedPages.set(middle, pageValues);
         }
-        return pageValues[Number(row - location.start)];
+        return pageValues.at(Number(row - location.start));
       }
     }
     throw new LanceError('CORRUPT_FILE', `${input.label} pages do not cover a selected row`);
@@ -1782,25 +1792,50 @@ async function readLanceIvfRqCandidates(input: {
 
 // An open dataset owns immutable index metadata. Keep only decoded data here,
 // so visibility, distances and query options are evaluated on every search.
-interface HnswPartition {
-  levels: Map<number, readonly number[]>[];
-  vectors?: Map<number, readonly number[]>;
-  graphWeight: number;
-  vectorWeight: number;
+class HnswCache {
+  readonly graphs = new VectorPageCache<Map<number, readonly number[]>[]>(4_000_000);
+  readonly addresses = new VectorPageCache<ColumnPage<LancePrimitiveValue>>(4 * 1024 ** 2);
+  readonly values = new VectorPageCache<ColumnPage<LanceFixedSizeListValue>>(16 * 1024 ** 2);
+
+  constructor(readonly version: bigint) {}
 }
 
-const hnswCaches = new WeakMap<LanceStorage, WeakMap<LanceIndexMetadata, Map<number, HnswPartition>>>();
+const hnswCaches = new WeakMap<LanceStorage, WeakMap<LanceIndexMetadata, HnswCache>>();
 
-function hnswCache(storage: LanceStorage, metadata: LanceIndexMetadata) {
+function hnswCache(storage: LanceStorage, metadata: LanceIndexMetadata, version: bigint) {
   let indices = hnswCaches.get(storage);
   if (!indices) hnswCaches.set(storage, indices = new WeakMap());
-  let partitions = indices.get(metadata);
-  if (!partitions) indices.set(metadata, partitions = new Map());
-  return partitions;
+  let cached = indices.get(metadata);
+  if (!cached || cached.version !== version) indices.set(metadata, cached = new HnswCache(version));
+  return cached;
+}
+
+function flatVectorPage(
+  page: FixedSizeListPage, dimension: number, itemType: string,
+): ColumnPage<LanceFixedSizeListValue> {
+  if (page instanceof DenseFloatPage) {
+    return { length: page.length, byteLength: page.values.buffer.byteLength, at: (index) => page.row(index) };
+  }
+  // Mini-block and planar readers produce nested arrays. Pack only lossless, dense float rows.
+  if (itemType !== 'float' && itemType !== 'float32' && itemType !== 'double' && itemType !== 'float64') return page;
+  const ArrayType = itemType === 'float' || itemType === 'float32' ? Float32Array : Float64Array;
+  if (page.length * dimension * ArrayType.BYTES_PER_ELEMENT > 16 * 1024 ** 2) return page;
+  const values = new ArrayType(page.length * dimension);
+  let offset = 0;
+  for (const row of page) {
+    if (!row || row.length !== dimension) return page;
+    for (const value of row) {
+      if (typeof value !== 'number') return page;
+      values[offset] = value;
+      if (values[offset++] !== value) return page;
+    }
+  }
+  const packed = new DenseFloatPage(values, dimension);
+  return { length: packed.length, byteLength: values.byteLength, at: (index) => packed.row(index) };
 }
 
 async function readLanceIvfHnswCandidates(input: {
-  readonly cache: Map<number, HnswPartition>;
+  readonly cache: HnswCache;
   readonly indexType: 'IVF_HNSW_FLAT' | 'IVF_HNSW_PQ' | 'IVF_HNSW_SQ';
   readonly manifest: LanceManifest;
   readonly metadata: LanceIndexMetadata;
@@ -1966,19 +2001,22 @@ async function readLanceIvfHnswCandidates(input: {
     columnIndex: rowAddressColumn,
     rowCount: auxiliaryReader.numRows,
     label: `${indexType} row-address column`,
-    decodePage: (pageIndex, page) => auxiliaryReader.decodePrimitivePage(rowAddressColumn, pageIndex, page, 'uint64'),
+    shared: input.cache.addresses,
+    decodePage: async (pageIndex, page) => {
+      const rows = await auxiliaryReader.decodePrimitivePage(rowAddressColumn, pageIndex, page, 'uint64');
+      return { length: rows.length, byteLength: rows.length * 32, at: (index) => rows[index] };
+    },
   });
   const valueAtRow = await cachedColumnReader<LanceFixedSizeListValue>({
     reader: auxiliaryReader,
     columnIndex: valueColumn,
     rowCount: auxiliaryReader.numRows,
     label: `${indexType} ${valueFieldName} column`,
-    decodePage: (pageIndex, page) => auxiliaryReader.decodeFixedSizeListPage(
-      valueColumn,
-      pageIndex,
-      page,
-      valueField.logicalType,
-    ),
+    shared: input.cache.values,
+    decodePage: async (pageIndex, page) => {
+      const values = await readFixedSizeListPage(auxiliaryReader, valueColumn, pageIndex, page, valueField.logicalType);
+      return flatVectorPage(values, valueType!.dimension, valueType!.itemType);
+    },
   });
   const graphVectorIdAt = await cachedColumnReader<LancePrimitiveValue>({
     reader: indexReader,
@@ -2027,8 +2065,8 @@ async function readLanceIvfHnswCandidates(input: {
     const graphStart = graphModel.offsets[partition]!;
     const vectorStart = auxiliaryPartitions.offsets[partition]!;
     const partitionMetadata = hnswPartitions[partition]!;
-    const cachedPartition = input.cache.get(partition);
-    const levelNeighbors = cachedPartition?.levels ?? Array.from(
+    const cachedPartition = input.cache.graphs.get(partition);
+    const levelNeighbors = cachedPartition ?? Array.from(
       { length: partitionMetadata.levelOffsets.length - 1 },
       () => new Map<number, readonly number[]>(),
     );
@@ -2070,36 +2108,7 @@ async function readLanceIvfHnswCandidates(input: {
     if (!levelNeighbors[highestLevel]!.has(partitionMetadata.entryPoint)) {
       throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} entry point is missing from its graph`);
     }
-    // Keep validated graphs when a scan touches more vectors than the cache can hold.
-    // Detach vector maps rather than clearing them while another query is reading.
-    const vectors = cachedPartition?.vectors ?? new Map<number, readonly number[]>();
-    const entry = cachedPartition ?? {
-      levels: levelNeighbors,
-      graphWeight,
-      vectorWeight: indexType === 'IVF_HNSW_FLAT' ? vectorCount * (vectorType.dimension + 16) : 0,
-    };
-    const budget = 4_000_000;
-    if (entry.graphWeight <= budget) {
-      if (entry.vectorWeight) entry.vectors = vectors;
-      input.cache.delete(partition);
-      input.cache.set(partition, entry);
-      let total = 0;
-      for (const item of input.cache.values()) {
-        total += item.graphWeight + (item.vectors ? item.vectorWeight : 0);
-      }
-      for (const item of input.cache.values()) {
-        if (total <= budget) break;
-        if (item.vectors) {
-          total -= item.vectorWeight;
-          delete item.vectors;
-        }
-      }
-      for (const [id, item] of input.cache) {
-        if (total <= budget) break;
-        total -= item.graphWeight;
-        input.cache.delete(id);
-      }
-    }
+    if (!cachedPartition) input.cache.graphs.set(partition, levelNeighbors, graphWeight);
     let transposedPqCodes: readonly (readonly number[])[] | undefined;
     if (pq?.transposed === true) {
       const packedRows: (readonly number[])[] = [];
@@ -2123,13 +2132,9 @@ async function readLanceIvfHnswCandidates(input: {
       const row = vectorStart + BigInt(id);
       let distance: number;
       if (indexType === 'IVF_HNSW_FLAT') {
-        let vector = vectors.get(id);
-        if (!vector) {
-          vector = numericVector(await valueAtRow(row), vectorType.dimension, vectorType.itemType);
-          if (vector === undefined || vector.some((coordinate) => !Number.isFinite(coordinate))) {
-            throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} has an invalid vector`);
-          }
-          vectors.set(id, vector);
+        const vector = numericVector(await valueAtRow(row), vectorType.dimension, vectorType.itemType);
+        if (vector === undefined) {
+          throw new LanceError('CORRUPT_FILE', `${indexType} partition ${partition} has an invalid vector`);
         }
         distance = lanceVectorDistance(query, vector, metric);
       } else if (pq !== undefined && pqCodebook !== undefined) {
@@ -2330,7 +2335,7 @@ export async function readLanceIvfFlatCandidates(
 
     if (config.type === 'IVF_HNSW_FLAT' || config.type === 'IVF_HNSW_PQ' || config.type === 'IVF_HNSW_SQ') {
       return await readLanceIvfHnswCandidates({
-        cache: hnswCache(storage, metadata),
+        cache: hnswCache(storage, metadata, manifest.version),
         indexType: config.type,
         manifest,
         metadata,

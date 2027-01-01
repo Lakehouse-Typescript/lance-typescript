@@ -47,6 +47,17 @@ test('validates catalog manifest columns and namespace metadata', async () => {
   });
 });
 
+test('validates the entire catalog schema before starting column reads', async (t) => {
+  const row = { object_id: 'team', object_type: 'namespace', location: null };
+  await withManifest([row], async (catalog) => {
+    const scan = t.mock.method(LanceDataset.prototype, 'scanPrimitiveColumn');
+    await assert.rejects(() => catalog.listNamespaces(), {
+      lanceCode: 'CORRUPT_FILE', message: /metadata must be a string/,
+    });
+    assert.equal(scan.mock.callCount(), 0);
+  }, Object.keys(row));
+});
+
 test('requires string catalog columns', async () => {
   const row = { object_id: 'team', object_type: 'namespace', location: null, metadata: null };
   for (const name of ['object_id', 'object_type', 'location', 'metadata']) {
