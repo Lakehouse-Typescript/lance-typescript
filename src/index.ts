@@ -58,7 +58,7 @@ export type {
   LanceExternalManifestTagVersion,
   LanceExternalManifestVersion,
 } from './table/external-manifest-store.js';
-export { LanceDataset } from './table/dataset.js';
+export { LanceDataset, type LanceScanValue } from './table/dataset.js';
 export { lanceEmbeddingTable, type LanceEmbeddingMatrix } from './table/embeddings.js';
 export { LanceQueryEngine } from './table/query-engine.js';
 export type { LanceQueryEngineOptions, LanceQueryOptions } from './table/query-engine.js';
@@ -359,3 +359,7 @@ export type {
   ResolveLanceV1FragmentTreeLeafSchemaRequest,
 } from './table/fragment-tree-reader.js';
 export { isLanceError } from './error-catalog.js';
+export type { LanceDeletionVector } from './table/deletion-vector.js';
+export type { ArrowStreamInput } from './table/arrow-stream.js';
+export type { LanceFixedSizeListDecodeOptions, LanceLegacyListPageRanges } from './file/primitive-reader/types.js';
+export type { LanceBufferRange } from './file/writer.js';
