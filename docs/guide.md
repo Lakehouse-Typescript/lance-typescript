@@ -1,5 +1,7 @@
 # lance-typescript
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Read and write Lance data from TypeScript and JavaScript. The package includes
 runtime-neutral storage APIs and adapters for Node.js, HTTP, S3, and Google Cloud
 Storage.

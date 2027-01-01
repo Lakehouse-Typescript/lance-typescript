@@ -1,6 +1,6 @@
 # Lance TypeScript features
 
-[Quick start](README.md#quick-start) · [lance-typescript](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [Guide](GUIDE.md)
 
 ## Work with datasets
 

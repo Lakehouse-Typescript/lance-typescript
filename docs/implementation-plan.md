@@ -1,5 +1,7 @@
 # Implementation plan
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Lance is a set of interoperable specifications. This project implements the
 storage-facing layers in TypeScript, with each layer built on shared protobuf
 and random-access I/O primitives.

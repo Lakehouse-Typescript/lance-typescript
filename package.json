@@ -72,6 +72,7 @@
     "docs"
   ],
   "scripts": {
+    "demo": "npm run build && node --experimental-strip-types examples/quickstart.mts",
     "lint": "node scripts/lint.mjs && npm run lint:errors",
     "lint:folders": "node scripts/lint.mjs --folders",
     "lint:code": "oxlint . --disable-nested-config --format unix",

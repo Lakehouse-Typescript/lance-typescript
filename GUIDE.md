@@ -1,6 +1,6 @@
 # Lance storage, column scans and file integrity
 
-[Project overview and quick start](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [Features](FEATURES.md)
 
 - [Arrow columns](#arrow-columns)
 - [Read compressed objects from S3](#read-compressed-objects-from-s3)

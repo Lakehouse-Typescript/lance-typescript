@@ -1,5 +1,7 @@
 # Lance TypeScript documentation
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 The [guide](guide.md) contains runnable examples for the public APIs. Start
 with the [local table example](guide.md#read-a-table) or use the sections below
 to find a topic.

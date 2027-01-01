@@ -2,15 +2,17 @@
 
 Write Arrow columns to a Lance dataset, then query it with SQL or search by text and vector similarity. From Node.js, you can scan one column at a time, build indexes and manage datasets in a catalog.
 
-Node.js 22.15+ · [`lance-typescript` on npm](https://www.npmjs.com/package/lance-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Next step](#verify-a-nearest-neighbor) · [Features](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES)
+Node.js 22.15+ · [`lance-typescript` on npm](https://www.npmjs.com/package/lance-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Verify a nearest neighbor](#verify-a-nearest-neighbor) · [Features](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/lance-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES)
 
 ## Quick start
+
+Store two scores in a temporary Lance dataset and calculate their sum.
 
 ```sh
 npm install lance-typescript arrow-typescript
 ```
 
-Save this as `scores.mts`. It stores two scores in a temporary dataset, adds them up and removes the temporary directory.
+Save this as `scores.mts`. The script removes the temporary directory when it finishes.
 
 ```ts
 import { mkdtemp, rm } from "node:fs/promises";
@@ -49,9 +51,13 @@ For large results, [stream an HTTP response body or Arrow batches](docs/guide.md
 
 In the [ledger search example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/ledger-search.md), Lance and Doris read the same ClickHouse export. Compare the nearest result with the SQL calculation using the original ledger ID.
 
+## Run the example locally
+
+From the repository root, run `npm run demo` after installing dependencies to try the [local example](examples/quickstart.mts). The two rows total 46.
+
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command imports `createLanceDataset` from the archive and prints its name.
+Run these commands from the repository root to test the package in a temporary project. The final command prints `createLanceDataset`, confirming that the installed package exports it.
 
 ```sh
 npm install
