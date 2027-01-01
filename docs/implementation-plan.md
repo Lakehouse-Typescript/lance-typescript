@@ -27,7 +27,7 @@ and random-access I/O primitives.
   and search with deterministic sample training, validated Float32 model
   storage, and original-dimension query projection. V3 vector indices rank with
   L2/cosine/dot distance; all paths apply deletion filtering, exact scans for
-  fragments without index coverage, and exact rescoring of live overlay-updated
+  unindexed fragments, and exact rescoring of live overlay-updated
   vectors in indexed fragments. Results are projected Arrow batches containing
   `_distance`.
 - `LanceDataset.searchVectorBatch` for grouped multi-query vector results with
@@ -401,7 +401,7 @@ and random-access I/O primitives.
   against raw Chunked pages.
 - Dense Lance 2.3 Planar Chunked List/Struct/Map paths preserve repetition and
   definition streams while using Pcodec for nested float scalar leaves and
-  FixedSizeList leaves without nullable child items. Null value slots retain
+  FixedSizeList leaves with non-nullable child items. Null value slots retain
   their structural levels, and Pcodec candidates compete by complete serialized
   page size.
 - Lance 2.3 Planar Chunked shared-dictionary reads for nested FixedSizeList

@@ -337,8 +337,8 @@ The search supports floating-point and `lance.bfloat16` FixedSizeList vectors.
 It uses compatible V3 IVF_FLAT, IVF_PQ, IVF_SQ, IVF_RQ, IVF_HNSW_FLAT,
 IVF_HNSW_PQ, or IVF_HNSW_SQ indexes, plus V4 IVF_RQ indexes with a PCA
 pre-transform for L2 search,
-probes covered partitions, and searches fragments without
-coverage exactly. IVF_PQ, IVF_SQ, IVF_RQ, IVF_HNSW_PQ, and IVF_HNSW_SQ rank
+probes covered partitions, and uses exact search for
+unindexed fragments. IVF_PQ, IVF_SQ, IVF_RQ, IVF_HNSW_PQ, and IVF_HNSW_SQ rank
 covered rows with approximate distances; IVF_FLAT and IVF_HNSW_FLAT score
 reached candidates with the stored vectors.
 
@@ -1143,7 +1143,7 @@ items with primitive leaves. Struct fields are assembled from child columns or
 PackedStruct root columns into Arrow Struct vectors; Lance 2.0 `SimpleStruct`
 parent pages are validated during the scan. Stable Lance 2.1/2.2 MiniBlock
 pages support PackedStruct values with primitive children, including nullable
-schemas when the packed values contain no child nulls. Lance 2.0 PackedStruct
+schemas when all packed child values are present. Lance 2.0 PackedStruct
 values also preserve FixedSizeList item validity across nested dimensions. Stable
 Lance 2.2 FullZip pages also support
 fixed and variable-width scalar children, including strings, binary values, and
@@ -1784,7 +1784,7 @@ optional null positions.
 `addLanceColumns` adds fields with a Merge transaction. Pass an Arrow schema
 containing only the new fields. Optional backfills are Arrow tables keyed by
 fragment ID; each table has one value for every physical row in that fragment,
-including deleted row offsets. A nullable field without a backfill reads as
+including deleted row offsets. A nullable field awaiting backfill reads as
 NULL for that fragment. Non-nullable fields need a backfill for every fragment.
 Schema metadata from the added Arrow schema is merged into the existing schema
 metadata, with the added values taking precedence for matching keys.
@@ -2253,8 +2253,8 @@ To compare two builds, build an earlier checkout in `../lance-base` and run
 `node benchmarks/vector-search.mjs 16384 128 --baseline=../lance-base`.
 Both builds read the same data and IVF_FLAT index. The benchmark alternates
 the run order and checks all result columns. After three warmups it reports
-the median of 11 runs for exact search with and without vectors in the
-output, eight-query batches, ten-row vector selection and IVF_FLAT search
+the median of 11 runs for exact search with vectors included and omitted
+from the output, eight-query batches, ten-row vector selection and IVF_FLAT search
 with 8 or 32 probes.
 
 For a closer look at one workload, run
