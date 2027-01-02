@@ -1,4 +1,4 @@
-# Lance TypeScript
+# Lance TypeScript - Search Lance datasets with SQL, text and vectors
 
 Write Arrow columns to a Lance dataset, then query it with SQL or search by text and vector similarity. From Node.js, you can scan one column at a time, build indexes and manage datasets in a catalog.
 

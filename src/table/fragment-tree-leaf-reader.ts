@@ -3,7 +3,7 @@ import type { LanceFileReader } from '../file/reader.js';
 import type { LanceFieldDescriptor } from '../file/descriptor.js';
 import type { LanceManifestDataFile, LanceManifestFragment } from './manifest.js';
 import { parseLanceManifestTreeFragment } from './manifest.js';
-import { decodeListPage, type LanceScanValue } from './dataset.js';
+import { decodeListPage, type LanceScanValue } from './list-page.js';
 import {
   decodeLegacyListPageRanges,
   validateLegacySimpleStructColumn,
